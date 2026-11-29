@@ -85,9 +85,15 @@ jobs:
   # signature yet.
   # ─────────────────────────────────────────────────────────────────────────
 
+  # Self-hosted pool first (ci-route); the publish job needs no macOS.
+  route:
+    uses: OpenEssentials/ci-actions/.github/workflows/ci-route.yml@v1
+    with:
+      requires: ''
+
   publish:
-    needs: [build-linux, build-macos]
-    runs-on: ubuntu-latest
+    needs: [route, build-linux, build-macos]
+    runs-on: ${{ fromJSON(needs.route.outputs.pool) }}
     permissions:
       contents: write # create the release
       id-token: write # OIDC token for the attestations
@@ -113,6 +119,12 @@ jobs:
             dist/install.sh
             dist/manifest.json
             dist/SHA256SUMS
+      - name: ensure gh CLI (bare runner has none)
+        run: |
+          command -v gh >/dev/null && exit 0
+          v=2.63.2
+          curl -fsSL "https://github.com/cli/cli/releases/download/v${v}/gh_${v}_linux_amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gh_${v}_linux_amd64/bin" >> "$GITHUB_PATH"
       - name: GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
