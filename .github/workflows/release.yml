@@ -20,15 +20,25 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
 jobs:
+  # Linux jobs run on GitHub's standard hosted runners: this repository is PUBLIC,
+  # and those are free and unmetered for public repositories (owner, 2026-11-29:
+  # "can't the tmuxedo-runner ones all use github hosted for free because it's a
+  # public repo?"). Not the cortex router: ci-actions is a private repository, and
+  # GitHub does not let a public repository call a private one's reusable workflow
+  # (the run starts no jobs at all). The lab pool stays free for the private repos.
+
   build-linux:
     # Both Linux targets are static musl builds through cargo-zigbuild, the
     # same recipe as runner/Dockerfile.downloads.
-    # hangar-big, NOT hangar: two full musl release builds (x86_64 and
+    # Heavy: two full musl release builds (x86_64 and
     # aarch64) through cargo-zigbuild, from a toolchain installed in-job.
-    # The shared pool is 6Gi memory and a 4Gi work volume; this one gets
-    # 16Gi and 80Gi. Nothing here is private either -- see above.
-    runs-on: hangar-big
+    # GitHub-hosted (free here); it frees disk first. Was hangar-big (16Gi/80Gi).
+    runs-on: ubuntu-latest
     steps:
+      # A hosted runner starts with ~14 GB free; the dind Rust builds need more.
+      # Removing toolchains this job never uses frees ~30 GB. 
+      - name: free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
