@@ -6,11 +6,16 @@
 //! bytes of JSON (`{"schema": [...], "value": [...]}`, see
 //! `tmuxedo_schema::Outcome::to_json`). Every buffer is given back with
 //! [`tsx_free`] and its whole length.
+//!
+//! Workflow files use the same shape of call: [`tsx_workflow_validate`] takes
+//! the file's text and a JSON context, and [`tsx_workflow_edit`] the file's
+//! text and a JSON list of edits.
 
 use std::ptr;
 use std::slice;
 
 const NOT_UTF8: &str = r#"{"schema":[{"path":"","code":"json","message":"not UTF-8"}],"value":[]}"#;
+const WORKFLOW_NOT_UTF8: &str = r#"{"workflow":null,"unknown":[],"text":null,"problems":[{"severity":"error","code":"utf8","path":"","message":"This file is not UTF-8 text. Save it as UTF-8 and try again.","fixes":[]}]}"#;
 
 /// The answer for two JSON texts as bytes.
 pub fn validate_bytes(schema: &[u8], value: &[u8]) -> String {
@@ -54,11 +59,54 @@ pub unsafe extern "C" fn tsx_free(ptr: *mut u8, len: usize) {
 pub unsafe extern "C" fn tsx_validate(s: *const u8, s_len: usize, v: *const u8, v_len: usize) -> *mut u8 {
     let schema = slice::from_raw_parts(s, s_len);
     let value = slice::from_raw_parts(v, v_len);
-    let text = validate_bytes(schema, value);
+    answer(validate_bytes(schema, value))
+}
+
+fn answer(text: String) -> *mut u8 {
     let mut buf = Vec::with_capacity(4 + text.len());
     buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
     buf.extend_from_slice(text.as_bytes());
     leak(buf)
+}
+
+/// The answer for a workflow file and its context, as bytes.
+pub fn workflow_validate_bytes(text: &[u8], context: &[u8]) -> String {
+    match (std::str::from_utf8(text), std::str::from_utf8(context)) {
+        (Ok(t), Ok(c)) => tmuxedo_schema::validate_workflow_text(t, c).to_string(),
+        _ => WORKFLOW_NOT_UTF8.to_string(),
+    }
+}
+
+/// The answer for a workflow file and its edits, as bytes.
+pub fn workflow_edit_bytes(text: &[u8], edits: &[u8]) -> String {
+    match (std::str::from_utf8(text), std::str::from_utf8(edits)) {
+        (Ok(t), Ok(e)) => tmuxedo_schema::edit_workflow_text(t, e).to_string(),
+        _ => WORKFLOW_NOT_UTF8.to_string(),
+    }
+}
+
+/// Check a workflow file (TOML text) against a context (JSON text).
+///
+/// # Safety
+/// As [`tsx_validate`].
+#[no_mangle]
+pub unsafe extern "C" fn tsx_workflow_validate(t: *const u8, t_len: usize, c: *const u8, c_len: usize) -> *mut u8 {
+    answer(workflow_validate_bytes(
+        slice::from_raw_parts(t, t_len),
+        slice::from_raw_parts(c, c_len),
+    ))
+}
+
+/// Apply edits (JSON text) to a workflow file (TOML text).
+///
+/// # Safety
+/// As [`tsx_validate`].
+#[no_mangle]
+pub unsafe extern "C" fn tsx_workflow_edit(t: *const u8, t_len: usize, e: *const u8, e_len: usize) -> *mut u8 {
+    answer(workflow_edit_bytes(
+        slice::from_raw_parts(t, t_len),
+        slice::from_raw_parts(e, e_len),
+    ))
 }
 
 #[cfg(test)]
@@ -98,5 +146,29 @@ mod tests {
     fn bytes_that_are_not_text_are_refused() {
         assert_eq!(validate_bytes(&[0xff], b"{}"), NOT_UTF8);
         assert_eq!(validate_bytes(b"{}", &[0xff]), NOT_UTF8);
+    }
+
+    #[test]
+    fn workflow_calls_answer_through_the_abi_shape() {
+        let text =
+            "name = \"T\"\n[[step]]\nid = \"build\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nextra = 1\n";
+        let out: serde_json::Value = serde_json::from_str(&workflow_validate_bytes(text.as_bytes(), b"{}")).unwrap();
+        assert_eq!(out["workflow"]["steps"][0]["id"], "build");
+        assert_eq!(out["unknown"][0], "step.0.extra");
+        let out: serde_json::Value = serde_json::from_str(&workflow_edit_bytes(
+            text.as_bytes(),
+            br#"[{"op":"set_step","step":"build","key":"prompt","value":"stop"}]"#,
+        ))
+        .unwrap();
+        assert!(out["text"].as_str().unwrap().contains("prompt = \"stop\""));
+        assert!(out["text"].as_str().unwrap().contains("extra = 1"));
+    }
+
+    #[test]
+    fn workflow_bytes_that_are_not_text_are_refused() {
+        let v: serde_json::Value = serde_json::from_str(WORKFLOW_NOT_UTF8).unwrap();
+        assert_eq!(v["problems"][0]["code"], "utf8");
+        assert_eq!(workflow_validate_bytes(&[0xff], b"{}"), WORKFLOW_NOT_UTF8);
+        assert_eq!(workflow_edit_bytes(b"", &[0xff]), WORKFLOW_NOT_UTF8);
     }
 }

@@ -15,6 +15,7 @@ tmuxedo-schema.workspace = true
 tmuxedo-emu.workspace = true
 tmuxedo-holder.workspace = true
 tmuxedo-detect.workspace = true
+tmuxedo-shim.workspace = true
 regex = "1"
 ring = "0.17"
 serde.workspace = true
@@ -46,6 +47,86 @@ qrcode.workspace = true
 # The per-project search history (docs/design/navigation.md D-N3): SQLite with FTS5,
 # compiled in (no system library; the musl builds link it statically).
 rusqlite = { version = "0.40", features = ["bundled", "hooks"] }
+# PNG screenshots for the Live tools (docs/design/live-view.md §6); MIT OR Apache-2.0.
+png = { version = "0.17", default-features = false }
+
+# Live window share on Linux X11 (docs/design/live-view.md §4): the X protocol
+# in pure Rust (no libX11/libXtst linked), with the Composite and XTEST
+# extensions. MIT OR Apache-2.0.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false, features = ["composite", "xtest"] }
+# Window share on Wayland (src/live_wayland.rs): the xdg-desktop-portal
+# ScreenCast interface over the session bus. Pure Rust (no libdbus linked).
+# MIT. Optional: feature `wayland`.
+zbus = { version = "5", optional = true, default-features = false, features = ["blocking-api", "async-io"] }
+
+# The Windows platform layer (src/platform/windows.rs). MIT OR Apache-2.0.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+# Window share and hardware H.264 on Windows (src/live_window_win*.rs,
+# src/live_mf.rs): Windows.Graphics.Capture (WinRT), Direct3D 11, SendInput
+# and the Media Foundation encoder transforms. Nothing outside the system is
+# linked. MIT OR Apache-2.0.
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# Software VP8/VP9 for live view through libvpx (BSD), found by pkg-config at
+# build time (build.rs). Off by default; without it (or without libvpx) live
+# view sends still pictures. Release builds turn it on and link a static
+# libvpx built per target (runner/Dockerfile.downloads, stage `vpx`), with
+# TMUXEDO_REQUIRE_VPX=1 so a missing libvpx fails the build instead of
+# shipping stills only. docs/design/live-view.md §3.2, D-LV8.
+vpx = ["dep:cc", "dep:pkg-config"]
+# Window share on Wayland desktops through the xdg-desktop-portal ScreenCast
+# picker (src/live_wayland.rs; zbus, pure Rust, MIT). Frames come through
+# GStreamer's pipewiresrc in a gst-launch-1.0 child at run time, so nothing
+# is linked. Off by default; without it a Wayland desktop says why in
+# live.sources.unavailable. docs/design/live-view.md §4.
+wayland = ["dep:zbus"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
 
 [dev-dependencies]
 jsonschema = { version = "0.58", default-features = false }

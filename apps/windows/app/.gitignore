@@ -1,0 +1,4 @@
+/target/
+/gen/schemas/
+# Your signing values (apps/windows/README.md, "Signing your own build").
+/tauri.signing.local.json

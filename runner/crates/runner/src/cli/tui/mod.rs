@@ -35,8 +35,10 @@ pub mod net;
 pub mod overlay;
 pub mod palette;
 pub mod plugins;
+pub mod runs;
 pub mod search;
 pub mod shares;
+pub mod snap;
 pub mod view;
 pub mod wake;
 
@@ -53,7 +55,11 @@ mod needs_tests;
 #[cfg(test)]
 mod plugins_tests;
 #[cfg(test)]
+mod runs_tests;
+#[cfg(test)]
 mod search_tests;
+#[cfg(test)]
+mod snap_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

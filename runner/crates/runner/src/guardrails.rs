@@ -19,6 +19,10 @@ pub const READ_ONLY_METHODS: &[&str] = &[
     "pane.current",
     "pane.read",
     "pane.process_info",
+    "workflow.plan",
+    "workflow.list",
+    "workflow.get",
+    "workflow.repo_list",
     "agent.list",
     "agent.get",
     "agent.read",
@@ -55,6 +59,13 @@ pub const READ_ONLY_METHODS: &[&str] = &[
     "session.summary",
     "replay.list",
     "replay.read",
+    "live.sources",
+    "live.open",
+    "live.keyframe",
+    "live.adapt",
+    // Ends a stream this viewer opened: it stops a capture, it changes nothing
+    // on the machine. Without it an observer's stream ran on for 2 minutes.
+    "live.close",
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,6 +130,9 @@ mod tests {
             "agent.send_keys",
             "pane.split",
             "worktree.create",
+            "workflow.start",
+            "workflow.cancel",
+            "workflow.approve",
             "plugin.action.invoke",
             "plugin.enable",
             "pane.rename",
@@ -128,6 +142,9 @@ mod tests {
         for m in READ_ONLY_METHODS {
             assert!(g.allows_method(m), "{m}");
         }
+        // An observer can stop watching (the stream must not outlive the viewer).
+        assert!(g.allows_method("live.close"));
+        assert!(!g.allows_method("live.input") && !g.allows_method("live.control"));
         let open = Guardrails::default();
         assert!(open.allows_control());
         assert!(open.allows_method("pane.send_input"));
@@ -141,6 +158,8 @@ mod tests {
             if *m == "ping" {
                 continue;
             }
+            // Closing a stream only stops a capture (see the list).
+            let named = if *m == "live.close" { "live.view" } else { m };
             assert!(
                 schema.contains(&format!("\"{m}\"")),
                 "{m} is not in the runner API schema"
@@ -151,7 +170,7 @@ mod tests {
                     "enable", "invoke"
                 ]
                 .iter()
-                .any(|w| m.contains(w)),
+                .any(|w| named.contains(w)),
                 "{m}"
             );
         }

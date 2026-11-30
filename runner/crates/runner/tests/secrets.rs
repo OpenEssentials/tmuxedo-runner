@@ -2,6 +2,10 @@
 //! sealed delivery and the mechanisms, the hook guard and exposure scan, the shared
 //! fixtures, the ssh-agent against real sshd, and project env.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 #[path = "secrets/delivery.rs"]

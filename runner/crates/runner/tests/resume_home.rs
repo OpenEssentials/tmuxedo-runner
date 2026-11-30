@@ -12,6 +12,10 @@
 //!    `resume.leave_home` stays in `$HOME`. A fake `claude` records the cwd
 //!    and argv it was resumed with.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, FakeGateway, H, TOKEN};
@@ -130,7 +134,7 @@ async fn new_panes_start_in_the_work_dir_and_config_moves_it() {
     let r = h.ok("workspace.create", json!({})).await;
     assert_eq!(root(&h, r).await, s(&work));
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }
 
 struct Killer(Child);
@@ -149,7 +153,7 @@ fn holder(sock: &Path, log: &Path) -> Killer {
         .stderr(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap();
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while std::os::unix::net::UnixStream::connect(sock).is_err() {
         assert!(Instant::now() < until, "holder did not start");
         std::thread::sleep(Duration::from_millis(50));

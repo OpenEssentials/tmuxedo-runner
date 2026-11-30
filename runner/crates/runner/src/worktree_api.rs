@@ -14,11 +14,11 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 /// The repository a request works on and the workspace it came from.
-struct Source {
+pub(crate) struct Source {
     workspace: Option<String>,
     key: String,
-    repo_name: String,
-    repo_root: PathBuf,
+    pub(crate) repo_name: String,
+    pub(crate) repo_root: PathBuf,
 }
 
 fn opt_str<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
@@ -60,7 +60,7 @@ impl Daemon {
         })
     }
 
-    fn worktree_source(&self, p: &Value, trust: bool) -> Result<Source, ApiErr> {
+    pub(crate) fn worktree_source(&self, p: &Value, trust: bool) -> Result<Source, ApiErr> {
         let ws = opt_str(p, "workspace_id");
         let cwd = opt_str(p, "cwd");
         if ws.is_some() && cwd.is_some() {
@@ -245,7 +245,7 @@ impl Daemon {
             })
     }
 
-    async fn worktree_create(&mut self, p: &Value, trust: bool) -> ApiResult {
+    pub(crate) async fn worktree_create(&mut self, p: &Value, trust: bool) -> ApiResult {
         let branch = match p.get("branch").and_then(Value::as_str) {
             Some(b) => b.trim().to_string(),
             None => {

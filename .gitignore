@@ -1,4 +1,6 @@
 /runner/target/
+/apps/windows/target/
+/apps/windows/app/target/
 /packages/protocol/node_modules/
 /packages/protocol/dist/
 /dist/

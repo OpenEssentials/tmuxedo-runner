@@ -5,6 +5,10 @@
 //! step-up, a fake hook from a process that is not the agent ignored, and
 //! `open_url` verified or not.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, FakeGateway, H};
@@ -44,6 +48,16 @@ ask() {
   if IFS= read -rsn1 -t 8 key; then echo "GOT:[$key]"; else echo "NOKEY"; fi
   hook '{"hook_event_name":"Stop","session_id":"'$sid'"}' >/dev/null
 }
+# The hook first, the question a moment later (a loaded machine reads the pane's output late).
+late() {
+  printf '\033[H\033[2J'
+  hook '{"hook_event_name":"UserPromptSubmit","session_id":"'$sid'","prompt":"x"}' >/dev/null
+  hook '{"hook_event_name":"Notification","session_id":"'$sid'","notification_type":"elicitation_dialog","message":"Claude has a question"}' >/dev/null
+  sleep 1.5
+  printf '\n? Which shape should the logo be?\n  1. Round\n  2. Square\nEsc to cancel\n'
+  if IFS= read -rsn1 -t 8 key; then echo "SHAPE:[$key]"; else echo "NOKEY"; fi
+  hook '{"hook_event_name":"Stop","session_id":"'$sid'"}' >/dev/null
+}
 while true; do
   printf 'prompt> '
   IFS= read -r line || break
@@ -52,6 +66,7 @@ while true; do
     push) perm "git push origin main" ;;
     ask) ask ;;
     scroll) ask scroll ;;
+    late) late ;;
     open) "$BROWSER" "https://claude.ai/oauth/authorize?code=true&client_id=x" ;;
     phish) "$BROWSER" "https://claude-login.example/oauth" ;;
   esac
@@ -69,10 +84,7 @@ async fn needs_you_through_the_contract() {
     std::fs::create_dir_all(&real).unwrap();
     std::fs::write(real.join("claude"), FAKE_CLAUDE).unwrap();
     std::fs::set_permissions(real.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::set_var(
-        "PATH",
-        format!("{}:{}", real.display(), std::env::var("PATH").unwrap_or_default()),
-    );
+    common::prepend_path(&real);
 
     let holder = start_holder(dir.path());
     let gw = FakeGateway::start().await;
@@ -205,7 +217,11 @@ async fn needs_you_through_the_contract() {
         .await;
     let f = c
         .text(S, |v| {
-            v["t"] == "needs" && needs_of(v).iter().any(|i| i["kind"] == "question")
+            // The question once read (an item made before it reached the screen is read again).
+            v["t"] == "needs"
+                && needs_of(v)
+                    .iter()
+                    .any(|i| i["title"] == "? Which colour should the button be?")
         })
         .await;
     let q = needs_of(&f).remove(0);
@@ -234,12 +250,44 @@ async fn needs_you_through_the_contract() {
         (Some("remote"), Some("question"))
     );
 
+    // ── a question read before it reached the screen is read again once it shows ──
+    h.ok("pane.send_text", json!({"pane_id": "w1:p1", "text": "late\n"}))
+        .await;
+    let f = c
+        .text(S, |v| {
+            v["t"] == "needs"
+                && needs_of(v)
+                    .iter()
+                    .any(|i| i["title"] == "? Which shape should the logo be?")
+        })
+        .await;
+    let q = needs_of(&f).remove(0);
+    let choose = q["responses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "choose")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        choose["options"],
+        json!([{"id": "1", "label": "Round"}, {"id": "2", "label": "Square"}])
+    );
+    c.send(json!({"t": "req", "id": "r6b", "method": "needs.respond", "params": {"itemId": q["id"], "responseId": "choose", "optionId": "1"}})).await;
+    assert_eq!(c.res("r6b").await["result"]["outcome"], "accepted");
+    h.wait_text("w1:p1", "SHAPE:[1]").await;
+    c.text(S, |v| v["t"] == "event" && v["type"] == "needs_resolved").await;
+
     // ── a stale keystroke: the screen changed after the question ──
     h.ok("pane.send_text", json!({"pane_id": "w1:p1", "text": "scroll\n"}))
         .await;
     let f = c
         .text(S, |v| {
-            v["t"] == "needs" && needs_of(v).iter().any(|i| i["kind"] == "question")
+            // The question once read (an item made before it reached the screen is read again).
+            v["t"] == "needs"
+                && needs_of(v)
+                    .iter()
+                    .any(|i| i["title"] == "? Which colour should the button be?")
         })
         .await;
     let q = needs_of(&f).remove(0);
@@ -259,7 +307,10 @@ async fn needs_you_through_the_contract() {
         .await;
     let f = c
         .text(S, |v| {
-            v["t"] == "needs" && needs_of(v).iter().any(|i| i["kind"] == "question")
+            v["t"] == "needs"
+                && needs_of(v)
+                    .iter()
+                    .any(|i| i["kind"] == "question" && i["answerVia"] == "none")
         })
         .await;
     let q = needs_of(&f).remove(0);
@@ -276,5 +327,98 @@ async fn needs_you_through_the_contract() {
     h.wait_text("w1:p1", "NOKEY").await;
 
     c.close(4001).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
+}
+
+/// Phase 18c: an agent on this machine never types into a pane whose agent is waiting on
+/// the person (a held approval or a question), whichever typing method it uses; the
+/// person, through the gateway, still can, and local typing works again once answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_typing_waits_while_the_agent_asks_the_person() {
+    let dir = common::tempdir();
+    let real = dir.path().join("real-bin");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("claude"), FAKE_CLAUDE).unwrap();
+    std::fs::set_permissions(real.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::prepend_path(&real);
+
+    let holder = start_holder(dir.path());
+    let gw = FakeGateway::start().await;
+    let mut o = options(dir.path(), &gw.url, holder);
+    o.verify_hook_callers = true;
+    // As every real runner: the local socket is not the person.
+    o.local_answers = false;
+    let sock = o.runner_socket.clone();
+    let task = tokio::spawn(daemon::run(o));
+    let mut c = gw.accept(S).await.unwrap();
+    c.text_t(S, "hello").await;
+    c.send(json!({"t": "welcome", "machineId": "m1", "userId": "u1", "lastEventSeq": 0, "features": ["ui", "needs"]}))
+        .await;
+    c.text_t(S, "topology").await;
+    let h = H::attach_to(&sock).await;
+
+    h.ok("pane.send_text", json!({"pane_id": "w1:p1", "text": "claude\n"}))
+        .await;
+    h.wait_text("w1:p1", "prompt>").await;
+    c.text(S, |v| v["t"] == "status" && v["agent"]["source"] == "reported")
+        .await;
+
+    async fn refused(h: &H) {
+        {
+            for (m, p) in [
+                ("pane.send_text", json!({"pane_id": "w1:p1", "text": "1\n"})),
+                ("pane.send_keys", json!({"pane_id": "w1:p1", "keys": ["1", "Enter"]})),
+                ("pane.send_input", json!({"pane_id": "w1:p1", "keys": ["Enter"]})),
+                ("agent.prompt", json!({"target": "w1:p1", "text": "yes"})),
+                ("agent.send_keys", json!({"target": "w1:p1", "keys": ["Enter"]})),
+            ] {
+                assert_eq!(h.fails(m, p).await["code"], "awaiting_person", "{m}");
+            }
+        }
+    }
+
+    // ── a held approval ──
+    h.ok("pane.send_text", json!({"pane_id": "w1:p1", "text": "perm\n"}))
+        .await;
+    let f = c.text(S, |v| v["t"] == "needs" && !needs_of(v).is_empty()).await;
+    let it = needs_of(&f).remove(0);
+    refused(&h).await;
+    // Reading still works.
+    h.ok("pane.read", json!({"pane_id": "w1:p1"})).await;
+    // The person types through the gateway.
+    c.send(json!({"t": "req", "id": "g1", "method": "pane.send_text", "params": {"pane_id": "w1:p1", "text": "\n"}}))
+        .await;
+    assert!(c.res("g1").await["error"].is_null());
+    c.send(json!({"t": "req", "id": "g2", "method": "needs.respond", "params": {"itemId": it["id"], "paneId": "w1:p1", "responseId": "approve"}})).await;
+    assert_eq!(c.res("g2").await["result"]["outcome"], "accepted");
+    h.wait_text("w1:p1", "DECISION:").await;
+    c.text(S, |v| v["t"] == "event" && v["type"] == "needs_resolved").await;
+    for _ in 0..100 {
+        let a = h.ok("agent.get", json!({"target": "w1:p1"})).await;
+        if a["agent"]["agent_status"] != "blocked" && a["agent"]["agent_status"] != "working" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Answered: an agent may type again.
+    h.ok("pane.send_text", json!({"pane_id": "w1:p1", "text": "ask\n"}))
+        .await;
+
+    // ── a question, answered by keys ──
+    let f = c
+        .text(S, |v| {
+            v["t"] == "needs"
+                && needs_of(v)
+                    .iter()
+                    .any(|i| i["title"] == "? Which colour should the button be?")
+        })
+        .await;
+    let q = needs_of(&f).remove(0);
+    refused(&h).await;
+    c.send(json!({"t": "req", "id": "g3", "method": "needs.respond", "params": {"itemId": q["id"], "responseId": "choose", "optionId": "3"}})).await;
+    assert_eq!(c.res("g3").await["result"]["outcome"], "accepted");
+    h.wait_text("w1:p1", "GOT:[3]").await;
+    c.text(S, |v| v["t"] == "event" && v["type"] == "needs_resolved").await;
+
+    task.abort();
 }

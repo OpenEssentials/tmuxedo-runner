@@ -12,6 +12,8 @@ use serde_json::json;
 use std::path::PathBuf;
 use tmuxedo_runner::cli::widget::{self, Data, Glyphs, MachineData, Opts, Tier};
 
+mod common;
+
 const SIZES: &[(u16, u16)] = &[
     (1, 1),
     (7, 2),
@@ -409,4 +411,427 @@ fn the_paused_note_shows_in_the_footer() {
     };
     let t = widget::text(&draw(&machine(), 80, 24, &o));
     assert!(t.contains("paused · any key wakes · q quit"), "{t}");
+}
+
+// ---- plugin widgets (widget.v1) ----------------------------------------------------------------
+
+use tmuxedo_runner::plugin::manifest::{Manifest, WidgetDecl};
+
+/// A fixture plugin with two widgets: plan limits from the usage channel (its own records only)
+/// and a machine panel using every v1 primitive.
+const FIXTURE: &str = r#"
+schema = 1
+id = "fixture-agent"
+name = "Fixture agent"
+version = "0.1.0"
+contract = "1"
+
+[agent]
+labels = ["fixture"]
+
+[[widget]]
+name = "limits"
+title = "Plan limits"
+data = "usage"
+min = [12, 1]
+preferred = { cols = "full", rows = [1, 3] }
+items = [
+  { kind = "gauge", bind = "records[plugin=claude].windows[*]", label = "{label}", short = "{id}", value = "{usedPct}", reset = "{resetsAt}", priority = 1 },
+  { kind = "text", bind = "records[plugin=claude]", text = "Plan: {name}", priority = 3 },
+]
+
+[[widget]]
+name = "box"
+title = "This box"
+data = "machine"
+items = [
+  { kind = "gauge", bind = "mem", label = "Memory", short = "mem", value = "{pct}", priority = 1 },
+  { kind = "sparkline", label = "CPU", value = "{cpuHist}", priority = 2 },
+  { kind = "value", bind = "disk", label = "Disk free", short = "disk", value = "{free}", unit = " B", priority = 4 },
+  { kind = "table", bind = "rows[*]", columns = ["{name}", "{state}", "{note}"], priority = 5 },
+  { kind = "list", bind = "rows[*]", text = "- {name} is {state}", priority = 6 },
+  { kind = "ring", text = "{cpu.pct}% busy", priority = 3 },
+]
+"#;
+
+fn fixture() -> Vec<WidgetDecl> {
+    let m = Manifest::parse(FIXTURE).unwrap();
+    assert_eq!(widget_lint(&m), "");
+    m.widget
+}
+
+/// The linter's widget problems (the fixture names no real agent CLI, which the linter notes apart).
+fn widget_lint(m: &Manifest) -> String {
+    m.lint()
+        .into_iter()
+        .filter(|p| p.contains("widget"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn box_data() -> serde_json::Value {
+    let Data::Machine(m) = machine() else { unreachable!() };
+    let mut v = widget::machine_json(&m);
+    // A channel answer may carry more than the widget shows; a table over a list.
+    v["rows"] = json!([
+        { "name": "api", "state": "busy", "note": "a long note that a narrow pane drops" },
+        { "name": "web\u{1b}[2J", "state": "idle" }
+    ]);
+    v
+}
+
+fn plugin_all() -> Vec<(&'static str, Data)> {
+    let w = fixture();
+    vec![
+        (
+            "plugin-limits",
+            Data::Plugin(widget::plugin_view(&w[0], &usage_list(), NOW)),
+        ),
+        ("plugin-box", Data::Plugin(widget::plugin_view(&w[1], &box_data(), NOW))),
+    ]
+}
+
+#[test]
+fn plugin_widget_snapshots_at_every_tier() {
+    for (name, data) in plugin_all() {
+        snapshot(&format!("{name}-blocks.txt"), &sheet(&data, Glyphs::Blocks));
+        snapshot(&format!("{name}-ascii.txt"), &sheet(&data, Glyphs::Ascii));
+    }
+}
+
+#[test]
+fn a_plugin_widget_reads_only_what_it_binds() {
+    let w = fixture();
+    let v = widget::plugin_view(&w[0], &usage_list(), NOW);
+    // Only the Claude record: Codex's 100 % is not this plugin's.
+    let t = widget::text(&draw(&Data::Plugin(v.clone()), 80, 24, &opts(Glyphs::Blocks, false)));
+    assert!(
+        t.contains("Plan limits") && t.contains("5-hour") && t.contains("81%"),
+        "{t}"
+    );
+    assert!(
+        t.contains("resets in 2 h 15 m") && t.contains("Plan: Claude Code"),
+        "{t}"
+    );
+    assert!(!t.contains("100%"), "{t}");
+    let off = widget::plugin_view(&w[0], &json!({ "enabled": false, "records": [] }), NOW);
+    assert!(widget::text(&draw(&Data::Plugin(off), 80, 24, &opts(Glyphs::Blocks, false))).contains("AI usage is off"));
+    let empty = widget::plugin_view(&w[0], &json!({ "enabled": true, "records": [] }), NOW);
+    assert!(
+        widget::text(&draw(&Data::Plugin(empty), 40, 8, &opts(Glyphs::Blocks, false))).contains("Nothing to show yet")
+    );
+}
+
+#[test]
+fn a_plugin_widget_keeps_to_its_pane_and_never_sends_control_characters() {
+    let mut cols: Vec<u16> = (1..=60).collect();
+    cols.extend([72, 99, 120, 300]);
+    let rows: Vec<u16> = (1..=20).chain([30, 36, 40, 80]).collect();
+    for (name, data) in plugin_all() {
+        for g in [Glyphs::Blocks, Glyphs::Ascii] {
+            for &c in &cols {
+                for &r in &rows {
+                    let lines = widget::lines(&data, c, r, &opts(g, true));
+                    assert!(lines.len() <= r as usize, "{name} {c}x{r}");
+                    for l in &lines {
+                        assert!(l.width() <= c as usize, "{name} {c}x{r}: {:?}", l.to_string());
+                        assert!(!l.to_string().chars().any(char::is_control), "{name} {c}x{r}");
+                    }
+                    assert!(
+                        !widget::text(&draw(&data, c, r, &opts(g, true))).trim().is_empty(),
+                        "{name} {c}x{r}"
+                    );
+                }
+            }
+        }
+    }
+    // Too many matches are capped; a value longer than the cap is dropped whole, never cut.
+    let many: Vec<_> = (0..500)
+        .map(|i| json!({ "name": format!("n{i}"), "state": "x" }))
+        .collect();
+    let w = &fixture()[1];
+    let v = widget::plugin_view(w, &json!({ "rows": many }), NOW);
+    assert!(v.rows.len() <= 2 * widget::PLUGIN_MAX_ROWS);
+    let long = "y".repeat(widget::PLUGIN_MAX_VALUE + 1);
+    assert_eq!(widget::fill("{a}", &json!({ "a": long })), None);
+    assert_eq!(
+        widget::fill("{a} {b}", &json!({ "a": 1 })),
+        None,
+        "a missing field drops the value"
+    );
+    assert_eq!(
+        widget::fill("{a.b}%", &json!({ "a": { "b": 62.0 } })).as_deref(),
+        Some("62%")
+    );
+}
+
+#[test]
+fn bind_paths_pick_fields_lists_and_matches() {
+    let d = json!({ "a": { "b": [ { "k": "x", "v": 1 }, { "k": "y", "v": 2 }, { "k": 3, "v": 3 } ] } });
+    assert_eq!(widget::select(&d, "a.b[*]").len(), 3);
+    assert_eq!(widget::select(&d, "a.b[k=y]")[0]["v"], 2);
+    assert_eq!(widget::select(&d, "a.b[k=3]")[0]["v"], 3);
+    assert!(widget::select(&d, "a.nope[*]").is_empty());
+    assert_eq!(widget::select(&d, "").len(), 1);
+}
+
+#[test]
+fn the_linter_refuses_what_a_widget_may_not_say() {
+    let bad = |items: &str, extra: &str| {
+        let t = format!(
+            "schema = 1\nid = \"x-plugin\"\nname = \"X\"\nversion = \"1.0.0\"\ncontract = \"1\"\n[agent]\nlabels = [\"x\"]\n[[widget]]\nname = \"w\"\ntitle = \"W\"\ndata = \"usage\"\n{extra}\nitems = [{items}]\n"
+        );
+        Manifest::parse(&t).map(|m| widget_lint(&m)).unwrap_or_else(|e| e)
+    };
+    assert_eq!(bad(r#"{ kind = "text", text = "ok {a.b}" }"#, ""), "");
+    assert!(
+        bad(r#"{ kind = "text", text = "$(rm -rf {a})" }"#, "").is_empty(),
+        "text is never run; it is only shown"
+    );
+    assert!(bad(r#"{ kind = "text", text = "{a b}" }"#, "").contains("not a field name"));
+    assert!(bad(r#"{ kind = "text", text = "{a" }"#, "").contains("without }"));
+    assert!(bad(r#"{ kind = "text", bind = "a/../b", text = "x" }"#, "").contains("not a field path"));
+    assert!(bad(r#"{ kind = "gauge", label = "x" }"#, "").contains("needs value"));
+    assert!(bad(r#"{ kind = "table", columns = [] }"#, "").contains("columns"));
+    assert!(bad(r#"{ kind = "hologram" }"#, "").contains("no text to show instead"));
+    assert_eq!(
+        bad(r#"{ kind = "hologram", text = "{x}" }"#, ""),
+        "",
+        "a newer kind with a fallback is fine"
+    );
+    assert!(bad(r#"{ kind = "text", text = "x", priority = 0 }"#, "").contains("priority"));
+    assert!(bad(r#"{ kind = "text", text = "x" }"#, "preferred = { cols = \"half\" }").contains("preferred"));
+    assert!(bad("", "").contains("no items"));
+    let t = FIXTURE.replace("data = \"machine\"", "data = \"shell\"");
+    assert!(widget_lint(&Manifest::parse(&t).unwrap()).contains("data \"shell\""));
+    let dup = FIXTURE.replace("name = \"box\"", "name = \"limits\"");
+    assert!(widget_lint(&Manifest::parse(&dup).unwrap()).contains("duplicate widget"));
+}
+
+#[test]
+fn plugin_widgets_come_from_the_runner_plugin_list() {
+    let w = fixture();
+    let list = json!({ "type": "plugin_list", "plugins": [
+        { "plugin_id": "fixture-agent", "enabled": true, "widgets": serde_json::to_value(&w).unwrap() },
+        { "plugin_id": "off-agent", "enabled": false, "widgets": serde_json::to_value(&w).unwrap() },
+        { "plugin_id": "bad-agent", "enabled": true, "widgets": [{ "name": "x", "title": "X", "data": "shell", "items": [] }] },
+        { "plugin_id": "old-runner", "enabled": true }
+    ]});
+    let got: Vec<String> = widget::plugin_widgets(&list).into_iter().map(|(n, _, _)| n).collect();
+    assert_eq!(got, ["fixture-agent:limits", "fixture-agent:box"]);
+    assert_eq!(widget::plugin_ref("fixture-agent:box"), Some(("fixture-agent", "box")));
+    assert_eq!(widget::plugin_ref("usage"), None);
+    assert_eq!(widget::plugin_ref(":box"), None);
+}
+
+// ---- the `custom` channel: a plugin's helper feeds it with widget_data frames ------------------
+
+/// A local plugin whose `queue` widget is fed by its helper; `limits` reads the usage channel.
+const QUEUE_PLUGIN: &str = r#"
+schema = 1
+id = "queue-fixture"
+name = "Queue fixture"
+version = "1.0.0"
+contract = ">=1.0, <2"
+[agent]
+labels = ["codex"]
+binaries = ["codex"]
+
+[[widget]]
+name = "queue"
+title = "Build queue"
+data = "custom"
+min = [12, 1]
+items = [
+  { kind = "gauge", bind = "jobs[*]", label = "{name}", short = "{short}", value = "{pct}", priority = 1 },
+  { kind = "value", label = "Done today", short = "done", value = "{done}", priority = 2 },
+  { kind = "sparkline", label = "Per hour", value = "{hist}", priority = 3 },
+  { kind = "table", bind = "jobs[*]", columns = ["{name}", "{state}"], priority = 4 },
+]
+
+[[widget]]
+name = "limits"
+title = "Plan limits"
+data = "usage"
+items = [{ kind = "text", bind = "records[*]", text = "{name}", priority = 1 }]
+"#;
+
+/// What the fake helper sends (and the pure tests feed in directly).
+fn queue_data() -> serde_json::Value {
+    json!({
+        "jobs": [
+            { "name": "build", "short": "b", "state": "running", "pct": 40 },
+            { "name": "lint", "short": "l", "state": "queued", "pct": 0 },
+            { "name": "deploy", "short": "d", "state": "waiting", "pct": 95 }
+        ],
+        "done": 12,
+        "hist": [10, 30, 20, 50, 40, 60, 30, 20, 70, 50]
+    })
+}
+
+fn queue_decl() -> WidgetDecl {
+    let m = Manifest::parse(QUEUE_PLUGIN).unwrap();
+    assert_eq!(m.lint(), Vec::<String>::new());
+    m.widget[0].clone()
+}
+
+#[test]
+fn custom_widget_snapshots_at_every_tier() {
+    let d = queue_decl();
+    let read = json!({ "type": "widget_data", "helper": "running", "data": queue_data(), "at_unix_ms": NOW });
+    let data = Data::Plugin(widget::custom_view(&d, Ok(&read), NOW));
+    snapshot("plugin-queue-blocks.txt", &sheet(&data, Glyphs::Blocks));
+    snapshot("plugin-queue-ascii.txt", &sheet(&data, Glyphs::Ascii));
+    // Every tier is reached by the sheet.
+    let tiers: std::collections::BTreeSet<&str> = SIZES.iter().map(|&(c, r)| widget::tier(c, r).name()).collect();
+    assert_eq!(tiers.len(), 6, "{tiers:?}");
+}
+
+#[test]
+fn a_custom_widget_says_plainly_what_it_waits_for() {
+    let d = queue_decl();
+    let o = opts(Glyphs::Blocks, false);
+    let at = |read: Result<&serde_json::Value, &str>| {
+        widget::text(&draw(&Data::Plugin(widget::custom_view(&d, read, NOW)), 80, 24, &o))
+    };
+    assert!(at(Ok(&json!({ "helper": "starting", "data": null }))).contains("Waiting for the plugin's helper"));
+    assert!(at(Ok(&json!({ "helper": "failed", "data": null }))).contains("The plugin's helper stopped"));
+    assert!(at(Err("no helper")).contains("This plugin has no helper on this machine"));
+    // Data that is not an object is not drawn.
+    assert!(at(Ok(&json!({ "helper": "running", "data": [1, 2] }))).contains("Waiting"));
+}
+
+#[cfg(unix)]
+/// A dev plugins folder with the queue plugin and a fake helper (a shell script) per
+/// `helper/<os>-<arch>`; `crash` makes a helper that exits at once.
+fn dev_plugins(dir: &std::path::Path, crash: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = dir.join("queue-fixture");
+    std::fs::create_dir_all(root.join("helper")).unwrap();
+    std::fs::write(root.join("plugin.toml"), QUEUE_PLUGIN).unwrap();
+    let frame = |w: &str, d: &serde_json::Value| {
+        json!({ "method": "widget_data", "params": { "widget": w, "data": d } }).to_string()
+    };
+    let mut good = queue_data();
+    good["init"] = json!("INIT");
+    let script = if crash {
+        "#!/bin/sh\nexit 3\n".to_string()
+    } else {
+        format!(
+            "#!/bin/sh\nread -r first\ncase \"$first\" in *'\"method\":\"init\"'*'\"widgets\":[\"queue\"]'*) init=yes;; *) init=no;; esac\n\
+             echo '{}'\necho '{}'\necho 'not json'\necho '{}' | sed \"s/INIT/$init/\"\n\
+             while read -r line; do case \"$line\" in *shutdown*) exit 0;; esac; done\n",
+            frame("limits", &json!({ "records": [] })),
+            frame("nope", &json!({ "x": 1 })),
+            frame("queue", &good),
+        )
+    };
+    let exe = tmuxedo_runner::plugin_helper::helper_path(&root);
+    std::fs::write(&exe, script).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Both daemon tests set the dev plugins variable: one at a time.
+#[cfg(unix)]
+static DEV_DIR: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(unix)]
+async fn read_until(h: &common::H, pred: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+    let mut last = serde_json::Value::Null;
+    for _ in 0..200 {
+        last = h
+            .raw(
+                "plugin.widget_read",
+                json!({ "plugin_id": "queue-fixture", "widget": "queue" }),
+            )
+            .await;
+        if pred(&last) {
+            return last;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("plugin.widget_read never matched: {last}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fake_helper_feeds_a_custom_widget_through_the_runner() {
+    let plugins = common::tempdir();
+    dev_plugins(plugins.path(), false);
+    let _g = DEV_DIR.lock().await;
+    std::env::set_var("TMUXEDO_PLUGIN_DEV_DIR", plugins.path());
+    let h = common::H::start().await;
+    std::env::remove_var("TMUXEDO_PLUGIN_DEV_DIR");
+
+    let r = read_until(&h, |r| r["result"]["data"].is_object()).await;
+    let res = &r["result"];
+    assert_eq!(res["type"], "widget_data");
+    assert_eq!(res["helper"], "running");
+    assert_eq!(
+        res["data"]["init"], "yes",
+        "the helper got init with its custom widgets"
+    );
+    assert!(res["at_unix_ms"].as_u64().is_some());
+    common::schema_check("success_response", &r).unwrap();
+
+    // What the runner hands the CLI draws exactly as the frame the helper sent.
+    let d = queue_decl();
+    let o = opts(Glyphs::Blocks, false);
+    let via_runner = Data::Plugin(widget::custom_view(&d, Ok(res), NOW));
+    let read = json!({ "data": queue_data() });
+    let direct = Data::Plugin(widget::custom_view(&d, Ok(&read), NOW));
+    for &(c, rows) in SIZES {
+        assert_eq!(
+            widget::text(&draw(&via_runner, c, rows, &o)),
+            widget::text(&draw(&direct, c, rows, &o)),
+            "{c}x{rows}"
+        );
+    }
+
+    // A widget on a standard channel, an undeclared one, or another plugin: refused.
+    let e = h
+        .fails(
+            "plugin.widget_read",
+            json!({ "plugin_id": "queue-fixture", "widget": "limits" }),
+        )
+        .await;
+    assert_eq!(e["code"], "not_found");
+    let e = h
+        .fails(
+            "plugin.widget_read",
+            json!({ "plugin_id": "claude", "widget": "queue" }),
+        )
+        .await;
+    assert_eq!(e["code"], "not_found");
+    let e = h
+        .fails("plugin.widget_read", json!({ "plugin_id": "queue-fixture" }))
+        .await;
+    assert_eq!(e["code"], "invalid_params");
+
+    // Disabled: no data, and the helper is stopped; enabled again, it starts afresh.
+    h.ok("plugin.disable", json!({ "plugin_id": "queue-fixture" })).await;
+    let e = h
+        .fails(
+            "plugin.widget_read",
+            json!({ "plugin_id": "queue-fixture", "widget": "queue" }),
+        )
+        .await;
+    assert_eq!(e["code"], "plugin_disabled");
+    h.ok("plugin.enable", json!({ "plugin_id": "queue-fixture" })).await;
+    let r = read_until(&h, |r| r["result"]["data"].is_object()).await;
+    assert_eq!(r["result"]["helper"], "running");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_that_keeps_crashing_is_stopped() {
+    let plugins = common::tempdir();
+    dev_plugins(plugins.path(), true);
+    let _g = DEV_DIR.lock().await;
+    std::env::set_var("TMUXEDO_PLUGIN_DEV_DIR", plugins.path());
+    let h = common::H::start().await;
+    std::env::remove_var("TMUXEDO_PLUGIN_DEV_DIR");
+    let r = read_until(&h, |r| r["result"]["helper"] == "failed").await;
+    assert!(r["result"]["data"].is_null());
+    assert!(r["result"]["reason"].as_str().unwrap().contains("3 times"), "{r}");
 }

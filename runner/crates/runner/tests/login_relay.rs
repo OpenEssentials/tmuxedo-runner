@@ -3,6 +3,10 @@
 //! callback server standing in for Claude Code's `/login` and `codex login`.
 //! Expiry (15 minutes) is covered by the unit tests in login_relay.rs.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, Conn, FakeGateway, H};
@@ -178,7 +182,7 @@ async fn claude_shaped_callback_is_delivered_once_with_its_own_state() {
     assert_eq!(r["error"]["code"], "already_used", "replay: {r}");
     assert_eq!(srv.requests().len(), 1, "a replay never reaches the callback");
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -245,7 +249,7 @@ async fn codex_shaped_callback_not_listening_and_error_excerpt() {
         let r = relay(&mut c, &format!("r{i}"), "w1:p1", "http://127.0.0.1:1/x?state=z").await;
         if r["error"]["code"] == "rate_limited" {
             c.close(4003).await;
-            let _ = tokio::time::timeout(S, task).await;
+            let _ = tokio::time::timeout(common::patience(S), task).await;
             return;
         }
     }

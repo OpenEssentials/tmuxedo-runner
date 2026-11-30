@@ -58,6 +58,31 @@ pub fn too_broad(real: &Path, guard: &Guard) -> bool {
     if !real.is_absolute() {
         return true;
     }
+    #[cfg(windows)]
+    {
+        windows_too_broad(real, guard)
+    }
+    #[cfg(not(windows))]
+    {
+        unix_too_broad(real, guard)
+    }
+}
+
+/// The Windows table (docs/design/windows.md §6): a drive root, the profile
+/// folder or above it, the system folders, the runner's own folders, any
+/// network or device path ([`tmuxedo_holder::platform::paths::root_refusal`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_too_broad(real: &Path, guard: &Guard) -> bool {
+    let text = |p: &Path| p.to_str().map(str::to_string);
+    let Some(root) = text(real) else { return true };
+    let profile = guard.home.as_deref().and_then(text).unwrap_or_default();
+    let own: Vec<String> = guard.own.iter().filter_map(|o| text(o)).collect();
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    tmuxedo_holder::platform::paths::root_refusal(&root, &profile, &own).is_some()
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn unix_too_broad(real: &Path, guard: &Guard) -> bool {
     let s = real.to_string_lossy();
     if EXACT.iter().any(|e| Path::new(e) == real) {
         return true;
@@ -87,4 +112,34 @@ pub fn too_broad(real: &Path, guard: &Guard) -> bool {
         return true;
     }
     s.contains('\0')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Windows table, through the same function the Windows build calls.
+    #[test]
+    fn windows_roots_use_the_windows_table() {
+        let guard = Guard {
+            home: Some(PathBuf::from(r"C:\Users\u")),
+            own: vec![PathBuf::from(r"C:\Users\u\AppData\Local\tmuxedo")],
+        };
+        for p in [
+            r"C:\",
+            r"C:\Users",
+            r"C:\Users\u",
+            r"c:\users\U",
+            r"C:\Windows\System32",
+            r"C:\Program Files\x",
+            r"C:\ProgramData",
+            r"C:\Users\u\AppData\Local\tmuxedo\state",
+            r"\\server\share\code",
+        ] {
+            assert!(windows_too_broad(Path::new(p), &guard), "{p}");
+        }
+        for p in [r"C:\Users\u\code", r"D:\work\repo"] {
+            assert!(!windows_too_broad(Path::new(p), &guard), "{p}");
+        }
+    }
 }

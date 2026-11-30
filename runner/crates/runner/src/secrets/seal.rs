@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn key_file_is_private_and_stable() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("secret-key");
         let a = RunnerKey::load_or_create(&p).unwrap();

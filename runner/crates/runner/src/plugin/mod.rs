@@ -17,10 +17,15 @@
 //! - lists and runs its actions and keeps a log (runner API `plugin.*`, §13).
 
 pub mod conformance;
+mod conformance_live;
 pub mod events;
 pub mod manifest;
+mod manifest_events;
+mod manifest_live;
 mod manifest_usage;
+mod manifest_widget;
 pub mod sign;
+pub mod winshim;
 
 pub use events::{AgentEvent, HookOutcome};
 pub use manifest::Manifest;
@@ -44,6 +49,20 @@ pub const LOG_CAP: usize = 200;
 /// POSIX single-quoted literal.
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The program at the head of a hook command line: POSIX-quoted, or on
+/// Windows double-quoted (docs/design/windows.md §9.3), which `cmd /c`,
+/// Git Bash and a direct `CreateProcessW` all read as one word (a Windows
+/// path cannot hold `"`). No `sh` is involved either way. Which shell each
+/// agent CLI runs hook commands through on Windows is still open (§9.3);
+/// this is the quoting those three share.
+pub fn hook_program(exe: &str, windows: bool) -> String {
+    if windows {
+        format!("\"{exe}\"")
+    } else {
+        sh_quote(exe)
+    }
 }
 
 // ── built-in packages ────────────────────────────────────────────────────
@@ -112,6 +131,21 @@ pub mod builtin {
 
     pub fn package(id: &str) -> Option<Files> {
         packages().into_iter().find(|(i, _)| *i == id).map(|(_, f)| f)
+    }
+
+    /// Built-in live sources (`kind = "live-source"`, live-view.md §7). Kept
+    /// apart from the agent plugins: they are run by the live manager
+    /// (crate::live_source), never by the agent host.
+    pub fn live_packages() -> Vec<(&'static str, Files)> {
+        vec![
+            pkg!("test-pattern", ["plugin.toml"]),
+            pkg!("window-share", ["plugin.toml"]),
+            pkg!("devices", ["plugin.toml"]),
+        ]
+    }
+
+    pub fn live_package(id: &str) -> Option<Files> {
+        live_packages().into_iter().find(|(i, _)| *i == id).map(|(_, f)| f)
     }
 }
 
@@ -250,7 +284,7 @@ pub trait AgentPlugin: Send + Sync {
         if !m.generate.values().any(|g| g.builder == "hook-settings") {
             return None;
         }
-        let mut command = format!("{} hook", sh_quote(&hook_exe.to_string_lossy()));
+        let mut command = format!("{} hook", hook_program(&hook_exe.to_string_lossy(), cfg!(windows)));
         if m.id != DEFAULT_PLUGIN {
             command.push_str(&format!(" --plugin {}", m.id));
         }
@@ -285,19 +319,29 @@ pub trait AgentPlugin: Send + Sync {
 
     /// The whole generated settings document: [`AgentPlugin::hook_settings`],
     /// plus the status line when `usage` is on.
-    fn settings_doc(&self, hook_exe: &Path, usage: bool) -> Option<Value> {
+    fn settings_doc(&self, hook_exe: &Path, usage: bool, otlp: Option<&crate::usage::otlp::Target>) -> Option<Value> {
         let mut out = self.hook_settings(hook_exe)?;
         if usage {
             if let Some(line) = self.status_line(hook_exe) {
                 out["statusLine"] = line;
             }
         }
+        if let Some(env) = otlp.and_then(|t| self.otlp_env(t)) {
+            out["env"] = Value::Object(env);
+        }
         Some(out)
+    }
+
+    /// The `env` that points this agent's metrics at the runner's receiver
+    /// (its `otlp` usage source), or None when it has no such source.
+    fn otlp_env(&self, t: &crate::usage::otlp::Target) -> Option<serde_json::Map<String, Value>> {
+        let o = self.manifest().usage.as_ref()?.source("otlp")?.otlp.as_ref()?;
+        Some(crate::usage::otlp::launch_env(o, t))
     }
 
     /// The hook command line the agent runs (`'<exe>' hook [--plugin <id>]`).
     fn hook_command(&self, hook_exe: &Path) -> String {
-        let mut command = format!("{} hook", sh_quote(&hook_exe.to_string_lossy()));
+        let mut command = format!("{} hook", hook_program(&hook_exe.to_string_lossy(), cfg!(windows)));
         if self.manifest().id != DEFAULT_PLUGIN {
             command.push_str(&format!(" --plugin {}", self.manifest().id));
         }
@@ -414,20 +458,22 @@ pub trait AgentPlugin: Send + Sync {
                 hosted: false,
                 set: None,
                 usage: false,
+                otlp: None,
             },
             None,
         )
     }
 
-    /// The shim for `name` (the launch shim, or one of `launch.aliases`).
-    /// The Claude shim is byte-identical to the one before the plugin host
-    /// (tests/claude_baseline.rs): every addition below is only rendered
-    /// when its manifest field is set.
-    fn shim_script_for(&self, e: &ShimEnv, name: Option<&str>) -> Option<String> {
+    /// The words a launch shim puts before the person's own arguments, as
+    /// the Unix script quotes them and as they are (the Windows shim's
+    /// [`tmuxedo_shim::Spec`]), and the hook settings file the plugin set
+    /// may replace (only with a set).
+    fn shim_words(&self, e: &ShimEnv) -> Option<(Vec<PreWord>, Option<String>)> {
         let (gen, args, skill) = (e.gen, e.args, e.skill);
         let m = self.manifest();
         let l = m.launch.as_ref()?;
-        let mut pre = String::new();
+        let mut pre = vec![];
+        let word = |sh: String, raw: String| PreWord::Word { sh, raw };
         let hosted_extra: &[String] = if e.hosted { &l.hosted_prepend } else { &[] };
         // With a plugin set, the hook settings are a variable: the set's
         // `argv.sh` may point it at its own copy (crate::addon_gen).
@@ -445,22 +491,20 @@ pub trait AgentPlugin: Send + Sync {
                     ..Ctx::default()
                 };
                 settings_default = Some(resolve(tok, &ctx));
-                pre.push_str("\"$tmuxedo_hook_settings\" ");
+                pre.push(PreWord::HookSettings);
                 continue;
             }
             if tok == "{hooks.argv...}" {
                 if let Some(exe) = e.hook_exe {
                     for a in self.hooks_argv(exe) {
-                        pre.push_str(&shell_token(&a, &a));
-                        pre.push(' ');
+                        pre.push(word(shell_token(&a, &a), a));
                     }
                 }
                 continue;
             }
             if tok == "{settings.launch.args...}" {
                 for a in args {
-                    pre.push_str(&sh_quote(a));
-                    pre.push(' ');
+                    pre.push(word(sh_quote(a), a.clone()));
                 }
                 continue;
             }
@@ -470,8 +514,7 @@ pub trait AgentPlugin: Send + Sync {
                     g.insert("skill".into(), dir.to_path_buf());
                     for t in &sk.argv {
                         if let Some(r) = resolve_skill_toml(t, dir) {
-                            pre.push_str(&sh_quote(&r));
-                            pre.push(' ');
+                            pre.push(word(sh_quote(&r), r));
                             continue;
                         }
                         let r = resolve(
@@ -481,8 +524,7 @@ pub trait AgentPlugin: Send + Sync {
                                 ..Ctx::default()
                             },
                         );
-                        pre.push_str(&shell_token(t, &r));
-                        pre.push(' ');
+                        pre.push(word(shell_token(t, &r), r));
                     }
                 }
                 continue;
@@ -494,7 +536,62 @@ pub trait AgentPlugin: Send + Sync {
                     ..Ctx::default()
                 },
             );
-            pre.push_str(&shell_token(tok, &resolved));
+            pre.push(word(shell_token(tok, &resolved), resolved));
+        }
+        Some((pre, settings_default))
+    }
+
+    /// The Windows shim's data for `name` (docs/design/windows.md §9.3): what
+    /// [`AgentPlugin::shim_script_for`] says, for `tmuxedo-shim.exe`.
+    fn shim_spec_for(&self, e: &ShimEnv, name: Option<&str>) -> Option<tmuxedo_shim::Spec> {
+        let m = self.manifest();
+        let l = m.launch.as_ref()?;
+        let (words, settings_default) = self.shim_words(e)?;
+        let prepend = words
+            .into_iter()
+            .map(|w| match w {
+                PreWord::Word { raw, .. } => tmuxedo_shim::Word::Plain(raw),
+                PreWord::HookSettings => tmuxedo_shim::Word::HookSettings {
+                    hook_settings: settings_default.clone().unwrap_or_default(),
+                },
+            })
+            .collect();
+        Some(tmuxedo_shim::Spec {
+            v: tmuxedo_shim::VERSION,
+            bin: name.unwrap_or(&l.shim).to_string(),
+            opener: None,
+            env: l.env.clone(),
+            passthrough: l.passthrough.clone(),
+            target_contains: l.target_contains.clone(),
+            files: l.files.as_ref().map(|f| tmuxedo_shim::Files {
+                add_dir: f.add_dir.clone(),
+                instructions: f.instructions.clone(),
+                instructions_file: crate::files::INSTRUCTIONS_FILE.to_string(),
+            }),
+            prepend,
+            set: e.set.and_then(crate::plugin_gen::set_source),
+            join_prompt: l.join_prompt.as_ref().map(|j| tmuxedo_shim::JoinPrompt {
+                text: j.text.clone(),
+                file: j.file.clone(),
+            }),
+            agent_env: None,
+        })
+    }
+
+    /// The shim for `name` (the launch shim, or one of `launch.aliases`).
+    /// The Claude shim is byte-identical to the one before the plugin host
+    /// (tests/claude_baseline.rs): every addition below is only rendered
+    /// when its manifest field is set.
+    fn shim_script_for(&self, e: &ShimEnv, name: Option<&str>) -> Option<String> {
+        let m = self.manifest();
+        let l = m.launch.as_ref()?;
+        let (words, settings_default) = self.shim_words(e)?;
+        let mut pre = String::new();
+        for w in &words {
+            match w {
+                PreWord::Word { sh, .. } => pre.push_str(sh),
+                PreWord::HookSettings => pre.push_str("\"$tmuxedo_hook_settings\""),
+            }
             pre.push(' ');
         }
         // Files first: their flags end before the next option (`--add-dir` takes several values).
@@ -719,6 +816,14 @@ exit 127
     }
 }
 
+/// One word a launch shim puts before the person's arguments.
+pub enum PreWord {
+    /// `sh`: as the Unix script has it (quoted when resolved); `raw`: the word.
+    Word { sh: String, raw: String },
+    /// The hook settings file, which the plugin set may replace.
+    HookSettings,
+}
+
 /// What a shim is rendered with.
 pub struct ShimEnv<'a> {
     pub gen: &'a BTreeMap<String, PathBuf>,
@@ -736,6 +841,10 @@ pub struct ShimEnv<'a> {
     /// AI usage is on for this plugin: the generated settings name the
     /// runner's status-line command. Off = no `statusLine` key at all.
     pub usage: bool,
+    /// The local OTLP receiver, while AI usage is on for this plugin and the
+    /// person has no telemetry of their own (crate::usage::otlp): the
+    /// generated settings' `env` points the agent's metrics at it.
+    pub otlp: Option<&'a crate::usage::otlp::Target>,
 }
 
 /// A TOML basic string.
@@ -934,6 +1043,10 @@ pub struct Host {
     set_lines: BTreeMap<String, String>,
     /// Plugins whose AI usage is on (none until web's config says so).
     usage_on: std::collections::BTreeSet<String>,
+    /// The local OTLP receiver (crate::usage::otlp), once it listens.
+    pub otlp: Option<crate::usage::otlp::Target>,
+    /// Plugins whose person sends the agent's telemetry somewhere of their own.
+    pub otlp_theirs: std::collections::BTreeSet<String>,
     state_path: Option<PathBuf>,
     log: VecDeque<LogEntry>,
     next_log: u64,
@@ -962,6 +1075,8 @@ impl Host {
             skill_on: Default::default(),
             set_lines: Default::default(),
             usage_on: Default::default(),
+            otlp: None,
+            otlp_theirs: Default::default(),
             state_path: None,
             log: VecDeque::new(),
             next_log: 1,
@@ -1016,7 +1131,8 @@ impl Host {
                     continue;
                 }
             };
-            let problems = m.lint();
+            let mut problems = m.lint();
+            problems.extend(m.tier_refusals("local"));
             if !problems.is_empty() {
                 notes.push(format!("dev plugin {}: {}", m.id, problems.join("; ")));
                 continue;
@@ -1170,11 +1286,16 @@ impl Host {
                     hosted: self.hosted,
                     set: self.set_lines.get(p.id()).map(String::as_str),
                     usage: self.usage_enabled(p.id()),
+                    otlp: self.otlp_for(p.id()),
                 },
             )?;
         }
         for name in OPENERS {
-            write_exec(&shim.join(name), &opener_script(hook_exe, name))?;
+            if cfg!(windows) {
+                winshim::write(&shim, name, &winshim::opener_spec(hook_exe, name), &winshim::shipped()?)?;
+            } else {
+                write_exec(&shim.join(name), &opener_script(hook_exe, name))?;
+            }
         }
         Ok(shim)
     }
@@ -1191,6 +1312,7 @@ impl Host {
                 hosted: self.hosted,
                 set: self.set_lines.get(p.id()).map(String::as_str),
                 usage: self.usage_enabled(p.id()),
+                otlp: self.otlp_for(p.id()),
             };
             // Directory builders carry the skill (Cursor's rule): refresh them.
             if self.hook_exe.is_some() {
@@ -1248,6 +1370,20 @@ impl Host {
         self.usage_on.contains(id)
     }
 
+    /// The receiver an agent of `id` is pointed at: only while its AI usage
+    /// is on and its person has no telemetry of their own.
+    pub fn otlp_for(&self, id: &str) -> Option<&crate::usage::otlp::Target> {
+        (self.usage_enabled(id) && !self.otlp_theirs.contains(id))
+            .then_some(self.otlp.as_ref())
+            .flatten()
+    }
+
+    /// The `env` for a chat's settings (crate::chat), as for the panes.
+    pub fn otlp_env_for(&self, id: &str) -> Option<serde_json::Map<String, Value>> {
+        let t = self.otlp_for(id)?;
+        self.get(id)?.otlp_env(t)
+    }
+
     /// Rewrite the generated settings files (AI usage went on or off). An
     /// agent already running keeps the settings it started with.
     pub fn write_settings(&self, dir: &Path) -> std::io::Result<()> {
@@ -1262,6 +1398,7 @@ impl Host {
                     hosted: self.hosted,
                     set: self.set_lines.get(p.id()).map(String::as_str),
                     usage: self.usage_enabled(p.id()),
+                    otlp: self.otlp_for(p.id()),
                 },
             )?;
         }
@@ -1278,6 +1415,10 @@ impl Host {
     pub fn remove_shim(&self, id: &str, dir: &Path) -> std::io::Result<()> {
         if let Some(l) = self.loaded(id).and_then(|l| l.plugin.manifest().launch.clone()) {
             for name in std::iter::once(&l.shim).chain(&l.aliases) {
+                if cfg!(windows) {
+                    winshim::remove(&dir.join("shim"), name)?;
+                    continue;
+                }
                 match std::fs::remove_file(dir.join("shim").join(name)) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
                     _ => {}
@@ -1320,6 +1461,8 @@ impl Host {
             "contract": m.contract,
             "capabilities": m.capabilities,
             "agent": m.agent.labels,
+            // Plugin widgets (widget.v1), drawn by `tmuxedo widget <plugin>:<name>`.
+            "widgets": m.widget,
         })
     }
 
@@ -1382,10 +1525,9 @@ pub fn opener_script(exe: &Path, name: &str) -> String {
 }
 
 pub fn write_exec(path: &Path, body: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    crate::platform::set_mode(&tmp, 0o755)?;
     std::fs::rename(&tmp, path)
 }
 
@@ -1417,6 +1559,7 @@ pub fn install_plugin(
             hosted: false,
             set: None,
             usage: false,
+            otlp: None,
         },
     )
 }
@@ -1435,16 +1578,15 @@ pub fn install_plugin_env(plugin: &dyn AgentPlugin, dir: &Path, e: &ShimEnv) -> 
 /// line as [`ShimEnv::usage`] says.
 pub fn write_settings(plugin: &dyn AgentPlugin, e: &ShimEnv) -> std::io::Result<()> {
     let Some(hook_exe) = e.hook_exe else { return Ok(()) };
-    let Some(settings) = plugin.settings_doc(hook_exe, e.usage) else {
+    let Some(settings) = plugin.settings_doc(hook_exe, e.usage, e.otlp) else {
         return Ok(());
     };
     for (name, g) in &plugin.manifest().generate {
         if g.builder == "hook-settings" {
             // Atomically: a running agent (or a reader) never sees a half-written file.
-            let path = &e.gen[name];
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, serde_json::to_vec_pretty(&settings)?)?;
-            std::fs::rename(&tmp, path)?;
+            // Owner-only: with usage on it holds the receiver's token.
+            crate::config::write_private(&e.gen[name], &serde_json::to_vec_pretty(&settings)?)
+                .map_err(std::io::Error::other)?;
         }
     }
     Ok(())
@@ -1485,6 +1627,7 @@ pub fn write_shim(plugin: &dyn AgentPlugin, dir: &Path, args: &[String], skill: 
             hosted: false,
             set: None,
             usage: false,
+            otlp: None,
         },
     )
 }
@@ -1493,6 +1636,13 @@ pub fn write_shim(plugin: &dyn AgentPlugin, dir: &Path, args: &[String], skill: 
 pub fn write_shim_env(plugin: &dyn AgentPlugin, dir: &Path, e: &ShimEnv) -> std::io::Result<()> {
     if let Some(l) = &plugin.manifest().launch {
         for name in std::iter::once(&l.shim).chain(&l.aliases) {
+            // Windows: no `sh`; the shim program and its data (§9.3).
+            if cfg!(windows) {
+                if let Some(spec) = plugin.shim_spec_for(e, Some(name)) {
+                    winshim::write(&dir.join("shim"), name, &spec, &winshim::shipped()?)?;
+                }
+                continue;
+            }
             if let Some(body) = plugin.shim_script_for(e, Some(name)) {
                 write_exec(&dir.join("shim").join(name), &body)?;
             }
@@ -1588,6 +1738,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hook_programs_are_quoted_for_the_platform_without_sh() {
+        assert_eq!(
+            hook_program("/st/bin/tmuxedo-runner", false),
+            "'/st/bin/tmuxedo-runner'"
+        );
+        assert_eq!(hook_program("/a b/it's", false), "'/a b/it'\\''s'");
+        assert_eq!(
+            hook_program(r"C:\Users\a b\AppData\Local\tmuxedo\app-1.2.3\tmuxedo-runner.exe", true),
+            r#""C:\Users\a b\AppData\Local\tmuxedo\app-1.2.3\tmuxedo-runner.exe""#
+        );
+    }
+
+    #[test]
     fn builtin_manifests_lint_clean() {
         let h = Host::builtin();
         assert_eq!(h.ids(), ["claude", "codex", "cursor"]);
@@ -1595,6 +1758,47 @@ mod tests {
             assert_eq!(l.warnings, Vec::<String>::new(), "{}", l.plugin.id());
         }
         assert_eq!(claude().agent_label(), "claude");
+        for (id, files) in builtin::live_packages() {
+            let m = Manifest::parse(&String::from_utf8_lossy(&files["plugin.toml"])).unwrap();
+            assert_eq!((m.id.as_str(), m.kind()), (id, "live-source"));
+            assert_eq!(m.lint(), Vec::<String>::new(), "{id}");
+            assert_eq!(m.tier_refusals("builtin"), Vec::<String>::new(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_local_live_source_is_not_loaded_and_says_why() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("sims");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("plugin.toml"),
+            "schema = 1\nid = \"sims\"\nname = \"Sims\"\nversion = \"1.0.0\"\ncontract = \"1\"\n\
+             kind = \"live-source\"\ncapabilities = [\"live.capture\", \"live.devices\"]\n[live]\nkinds = [\"simulator\"]\n",
+        )
+        .unwrap();
+        let mut h = Host::builtin();
+        let notes = h.load_dev(d.path()).join("\n");
+        assert!(h.loaded("sims").is_none());
+        assert!(notes.contains("live.devices is built-in only in v1"), "{notes}");
+    }
+
+    /// The names `tmuxedo-schema`'s `workflow_check::Context` reads.
+    #[test]
+    fn hello_says_what_multi_agent_says_under_the_validators_names() {
+        let h = Host::builtin();
+        let of = |id: &str| {
+            let l = h.plugins.iter().find(|l| l.plugin.id() == id).unwrap();
+            serde_json::to_value(l.plugin.manifest().multi_agent.as_ref().unwrap().wire()).unwrap()
+        };
+        assert_eq!(
+            of("codex"),
+            json!({ "subagents": "native", "role_fields": ["purpose", "model"], "hosts": ["codex"],
+                    "limits": { "max_concurrency": "agents.max_concurrent_threads_per_session", "max_depth": "agents.max_depth" } })
+        );
+        assert_eq!(of("claude")["limits"], json!({}));
+        assert_eq!(of("claude")["role_fields"][5], "mcp?");
+        assert_eq!(of("cursor")["hosts"], json!(["cursor"]));
     }
 
     #[test]
@@ -1609,7 +1813,7 @@ mod tests {
         // A role fixed to another CLI is never a helper: it has to be a step.
         assert!(claude.hosts_role("claude") && claude.hosts_role("any") && !claude.hosts_role("codex"));
         assert!(codex.hosts_role("codex") && codex.hosts_role("any") && !codex.hosts_role("claude"));
-        assert!(!cursor.hosts_role("cursor") && !cursor.hosts_role("any"));
+        assert!(cursor.hosts_role("cursor") && cursor.hosts_role("any") && !cursor.hosts_role("claude"));
         assert_eq!(
             ["instructions", "mcp", "skills"].map(|f| claude.role_field(f)),
             [Yes, SomeVersions, SomeVersions]
@@ -1937,6 +2141,7 @@ mod tests {
                     hosted: false,
                     set: None,
                     usage: false,
+                    otlp: None,
                 },
                 None,
             )
@@ -1944,6 +2149,74 @@ mod tests {
         assert!(
             s.contains(r##"-c 'developer_instructions="# tmuxedo\nSay \"hi\".\n"' "$@""##),
             "{s}"
+        );
+    }
+
+    #[test]
+    fn the_windows_shim_spec_says_what_the_script_does() {
+        let h = host();
+        let claude = h.get("claude").unwrap();
+        let gen: BTreeMap<String, PathBuf> = gen_paths(claude.as_ref(), Path::new("/s"));
+        let line = serde_json::to_string(&tmuxedo_shim::SetSource {
+            exe: PathBuf::from("/r/tmuxedo-runner"),
+            root: PathBuf::from("/s/plugins/claude/gen"),
+        })
+        .unwrap();
+        let args = vec!["--model".to_string(), "it's".to_string()];
+        let env = |set| ShimEnv {
+            gen: &gen,
+            args: &args,
+            skill: None,
+            hook_exe: Some(Path::new("/r/tmuxedo-runner")),
+            hosted: false,
+            set,
+            usage: false,
+            otlp: None,
+        };
+        let spec = claude.shim_spec_for(&env(None), None).unwrap();
+        assert_eq!(spec.bin, "claude");
+        assert!(spec.set.is_none());
+        let script = claude.shim_script_for(&env(None), None).unwrap();
+        // Every word the script passes, unquoted, in the same order.
+        let words: Vec<String> = spec
+            .prepend
+            .iter()
+            .map(|w| match w {
+                tmuxedo_shim::Word::Plain(s) => s.clone(),
+                tmuxedo_shim::Word::HookSettings { .. } => panic!("no set: a plain path"),
+            })
+            .collect();
+        assert_eq!(words, ["--model", "it's", "--settings", "/s/claude-settings.json"]);
+        assert!(
+            script.contains("'--model' 'it'\\''s' --settings '/s/claude-settings.json' \"$@\""),
+            "{script}"
+        );
+        assert_eq!(
+            spec.join_prompt.is_some(),
+            claude.manifest().launch.as_ref().unwrap().join_prompt.is_some()
+        );
+        assert_eq!(
+            spec.files.as_ref().unwrap().instructions_file,
+            crate::files::INSTRUCTIONS_FILE
+        );
+
+        // With a plugin set: the settings word is the one the set may replace.
+        let spec = claude.shim_spec_for(&env(Some(&line)), None).unwrap();
+        assert_eq!(spec.set.as_ref().unwrap().root, PathBuf::from("/s/plugins/claude/gen"));
+        assert!(spec.prepend.iter().any(|w| matches!(w,
+            tmuxedo_shim::Word::HookSettings { hook_settings } if hook_settings.starts_with("/s/"))));
+        // A Unix line is not a source.
+        let unix = "    tmuxedo_set=$(x) && . \"$tmuxedo_set\"\n";
+        assert!(claude.shim_spec_for(&env(Some(unix)), None).unwrap().set.is_none());
+
+        // Cursor's guards are carried over.
+        let cursor = h.get("cursor").unwrap();
+        let spec = cursor.shim_spec_for(&env(None), Some("cursor-agent")).unwrap();
+        let l = cursor.manifest().launch.clone().unwrap();
+        assert_eq!(spec.bin, "cursor-agent");
+        assert_eq!(
+            (spec.passthrough, spec.target_contains, spec.env),
+            (l.passthrough, l.target_contains, l.env)
         );
     }
 

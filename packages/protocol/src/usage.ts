@@ -16,10 +16,18 @@ export const USAGE_MIN_INTERVAL_MS = 2000;
 export const USAGE_MAX_BYTES = 4096;
 /** A gateway keeps at most this many accounts per machine (the newest record of each). */
 export const USAGE_ACCOUNTS_MAX = 16;
-export const USAGE_SOURCES = ['statusline', 'jsonl'] as const;
+export const USAGE_SOURCES = ['statusline', 'jsonl', 'otlp'] as const;
 export const USAGE_MODES = ['plan', 'metered'] as const;
 export type UsageSource = (typeof USAGE_SOURCES)[number];
 export type UsageMode = (typeof USAGE_MODES)[number];
+/** What a `metered` total covers: `today` = since the runner's local midnight. */
+export const USAGE_PERIODS = ['today'] as const;
+export type UsagePeriod = (typeof USAGE_PERIODS)[number];
+export const METERED_TOKENS_MAX = 1_000_000_000_000;
+export const METERED_COST_MAX = 1_000_000;
+
+/** An API-key login's tokens and cost from the agent's own telemetry: an estimate at list price, never a bill. */
+export interface UsageMetered { tokens: number; costUsd: number; estimate: true; period: UsagePeriod }
 
 /** One limit window: `id` is `5h`, `7d` or `<minutes>m`. `resetsAt` is Unix seconds. */
 export interface UsageWindow {
@@ -47,6 +55,8 @@ export interface UsageRecord {
   context?: UsageContext;
   /** The id of a window that is used up. */
   reached?: string;
+  /** An API-key login's tokens and cost (the runner's OTLP receiver). */
+  metered?: UsageMetered;
   source: UsageSource;
   observedAt: number;
 }
@@ -91,6 +101,12 @@ export function parseUsage(v: unknown): UsageRecord | null {
     if (c.size !== undefined) { if (!int(c.size, 0, 1_000_000_000)) return null; out.context.size = c.size; }
   }
   if (v.reached !== undefined) { if (!str(v.reached, ID)) return null; out.reached = v.reached; }
+  if (v.metered !== undefined) {
+    const m = v.metered;
+    if (!obj(m) || !int(m.tokens, 0, METERED_TOKENS_MAX) || !num(m.costUsd, 0, METERED_COST_MAX) || m.estimate !== true) return null;
+    if (!(USAGE_PERIODS as readonly unknown[]).includes(m.period)) return null;
+    out.metered = { tokens: m.tokens, costUsd: m.costUsd, estimate: true, period: m.period as UsagePeriod };
+  }
   return out;
 }
 

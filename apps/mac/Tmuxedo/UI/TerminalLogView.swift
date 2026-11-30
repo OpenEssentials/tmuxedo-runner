@@ -3,8 +3,11 @@ import SwiftUI
 /// The runner's log, as a terminal: always dark, monospaced, coloured by what a
 /// line IS (LogKind, decided when it is written): red to read, amber to notice,
 /// green for connected and paired, cyan for lifecycle, purple for the key.
+///
+/// It observes the RunnerLog, not the Supervisor: a busy runner re-renders this view at
+/// most once per flush, and nothing else in the window.
 struct TerminalLogView: View {
-    @EnvironmentObject var supervisor: Supervisor
+    @EnvironmentObject var runnerLog: RunnerLog
     @EnvironmentObject var settings: Settings
 
     var body: some View {
@@ -13,10 +16,10 @@ struct TerminalLogView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        if supervisor.log.isEmpty {
+                        if runnerLog.lines.isEmpty {
                             Text("# nothing yet: what the runner does appears here").foregroundStyle(Terminal.dim)
                         }
-                        ForEach(supervisor.log) { TerminalLine(line: $0) }
+                        ForEach(runnerLog.lines) { TerminalLine(line: $0) }
                         Color.clear.frame(height: 1).id(Self.bottom)
                     }
                     .font(Terminal.font)
@@ -26,8 +29,11 @@ struct TerminalLogView: View {
                 }
                 // Deferred a turn: scrolling a LazyVStack before layout leaves it scrolled past rows it never draws.
                 .onAppear { DispatchQueue.main.async { proxy.scrollTo(Self.bottom, anchor: .bottom) } }
-                .onChange(of: supervisor.log.count) { _, _ in
-                    withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+                // Follow the newest line WITHOUT animation: a flush can bring hundreds of lines,
+                // and an animated scroll per flush keeps the main thread busy animating.
+                // `last?.id`, not the count: at the cap the count stops changing.
+                .onChange(of: runnerLog.lines.last?.id) { _, _ in
+                    proxy.scrollTo(Self.bottom, anchor: .bottom)
                 }
             }
         }
@@ -45,14 +51,14 @@ struct TerminalLogView: View {
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundStyle(Terminal.dim)
             Spacer()
-            Text("\(supervisor.log.count) line\(supervisor.log.count == 1 ? "" : "s")")
+            Text("\(runnerLog.lines.count) line\(runnerLog.lines.count == 1 ? "" : "s")")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(Terminal.dim)
             Button("Copy") {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(supervisor.logText, forType: .string)
+                NSPasteboard.general.setString(runnerLog.text, forType: .string)
             }
-            Button("Clear") { supervisor.clearLog() }
+            Button("Clear") { runnerLog.clear() }
         }
         .buttonStyle(.borderless)
         .controlSize(.small)

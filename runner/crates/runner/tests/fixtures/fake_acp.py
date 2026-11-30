@@ -22,6 +22,16 @@ message:
                request, a 5 MiB line, a response to nothing, then a message
   exit         a call starts, then the process prints to stderr and exits 3
 
+Cursor's extension methods (https://cursor.com/docs/cli/acp; shapes from its
+docs, not from a recording):
+
+  ask          `cursor/ask_question` with two questions (one multi-select);
+               says back what it got
+  propose      `cursor/create_plan` with a plan and two to-dos; says back the
+               outcome (and the reason when sent back)
+  todos        `cursor/update_todos`: a list, then a merge that finishes one
+  task         `cursor/task` for an explore helper, then its end (durationMs)
+
 FAKE_ACP_NO_LOAD=1: the agent does not advertise session/load.
 Every message it reads is appended to $FAKE_LOG/acp-rpc.log, and each start's
 argv to $FAKE_LOG/acp-argv.log.
@@ -69,19 +79,20 @@ class Agent:
         for c in chunks:
             self.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": c}})
 
-    def ask(self, call, options):
-        """A permission request; blocks until the client answers."""
+    def request(self, method, params):
+        """A request to the client; blocks until it answers, returns `result.outcome`."""
         self.asks += 1
         rid = self.asks
-        out({
-            "id": rid,
-            "method": "session/request_permission",
-            "params": {"sessionId": self.session, "toolCall": call, "options": options},
-        })
+        out({"id": rid, "method": method, "params": params})
         with self.answered:
             while rid not in self.answers:
                 self.answered.wait(0.05)
-            o = self.answers.pop(rid).get("outcome") or {}
+            return self.answers.pop(rid).get("outcome") or {}
+
+    def ask(self, call, options):
+        """A permission request; blocks until the client answers."""
+        o = self.request("session/request_permission",
+                         {"sessionId": self.session, "toolCall": call, "options": options})
         if o.get("outcome") != "selected":
             return None
         return o.get("optionId")
@@ -158,13 +169,51 @@ class Agent:
                 {"content": "Test it", "priority": "low", "status": "pending"},
             ]})
             self.say("planned")
+        elif word == "ask":
+            o = self.request("cursor/ask_question", {
+                "toolCallId": "call_ask", "title": "Need input", "questions": [
+                    {"id": "q_db", "prompt": "Which database?",
+                     "options": [{"id": "pg", "label": "Postgres"}, {"id": "sq", "label": "SQLite"}]},
+                    {"id": "q_os", "prompt": "Which platforms?", "allowMultiple": True,
+                     "options": [{"id": "mac", "label": "macOS"}, {"id": "lin", "label": "Linux"},
+                                 {"id": "win", "label": "Windows"}]},
+                ]})
+            if o.get("outcome") == "answered":
+                picked = ["%s=%s" % (a["questionId"], "+".join(a["selectedOptionIds"]))
+                          for a in o.get("answers", [])]
+                self.say("answered " + " ".join(picked))
+            else:
+                self.say(o.get("outcome", "?"))
+        elif word == "propose":
+            o = self.request("cursor/create_plan", {
+                "toolCallId": "call_plan", "name": "Refactor tabs", "overview": "Split the tab bar.",
+                "plan": "1. Move the tabs\n2. Test them",
+                "todos": [{"id": "t1", "content": "Move the tabs", "status": "pending"},
+                          {"id": "t2", "content": "Test them", "status": "pending"}]})
+            self.say(o.get("outcome", "?") + (": " + o["reason"] if o.get("reason") else ""))
+        elif word == "todos":
+            out({"method": "cursor/update_todos", "params": {"toolCallId": "call_td", "merge": False, "todos": [
+                {"id": "t1", "content": "Read the code", "status": "in_progress"},
+                {"id": "t2", "content": "Change it", "status": "pending"},
+                {"id": "t3", "content": "Drop it", "status": "pending"}]}})
+            out({"method": "cursor/update_todos", "params": {"toolCallId": "call_td", "merge": True, "todos": [
+                {"id": "t1", "content": "Read the code", "status": "completed"},
+                {"id": "t3", "content": "Drop it", "status": "cancelled"}]}})
+            self.say("listed")
+        elif word == "task":
+            task = {"toolCallId": "call_task", "description": "Find the tab code",
+                    "prompt": "Look for the tab bar", "subagentType": "explore"}
+            out({"method": "cursor/task", "params": task})
+            time.sleep(0.05)
+            out({"method": "cursor/task", "params": dict(task, agentId="sub-1", durationMs=1200)})
+            self.say("helped")
         elif word == "fail":
             out({"id": rid, "error": {"code": -32603, "message": "model overloaded"}})
             return
         elif word == "junk":
             raw("this is not json")
             out({"method": "future/thing", "params": {"x": 1}})
-            out({"id": "q-1", "method": "cursor/ask_question", "params": {"questions": []}})
+            out({"id": "q-1", "method": "elicitation/create", "params": {"message": "?"}})
             raw(json.dumps({"method": "session/update", "params": {"pad": "x" * (5 * 1024 * 1024)}}))
             out({"id": 9999, "result": {}})
             self.say("after junk")

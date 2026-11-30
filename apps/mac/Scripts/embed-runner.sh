@@ -10,7 +10,11 @@
 #                           runner/Cargo.toml) at THIS commit for both architectures and lipo them;
 #   3. the download         <TMUXEDO_DL_SERVER, default https://tmuxedo.dev>/dl/manifest.json,
 #                           darwin-aarch64 + darwin-x86_64, each checked against the manifest's
-#                           sha256 before use, then lipo'd.
+#                           sha256 before use, then lipo'd. The manifest's version names the commit it was
+#                           built at (main-r<run>-<sha7>); the download is refused unless that commit's runner
+#                           sources (runner/, packages/protocol/fixtures/) are identical to THIS commit's, so a
+#                           build never embeds a stale runner (build 1524872 shipped r341 that way, 11-25).
+#                           TMUXEDO_RUNNER_ANY_VERSION=1 skips the check, for a local build only.
 # The result must offer the features this app needs (`version --json`), or the build fails:
 # an app whose runner cannot be supervised must never ship.
 #
@@ -45,11 +49,37 @@ from_cargo() {
   lipo -create "${outs[@]}" -output "$WORK/tmuxedo-runner"
 }
 
+# The runner sources the Mac app's runner is built from (runner.yml publishes a manifest on any change to them).
+RUNNER_SOURCES="runner packages/protocol/fixtures"
+
+# Fail unless the downloaded manifest was built from this commit's runner sources (by comparing git tree ids:
+# no blobs needed, so Motorcade's blobless clone answers it offline).
+same_commit_runner() {
+  local version sha head built p
+  version="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$WORK/manifest.json" | head -n 1)"
+  if [ "${TMUXEDO_RUNNER_ANY_VERSION:-}" = 1 ]; then
+    say "WARNING: TMUXEDO_RUNNER_ANY_VERSION=1: embedding runner $version without checking it was built from this commit"
+    return 0
+  fi
+  sha="${version##*-}"
+  [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]] || die "the manifest's version '$version' names no commit (want main-r<run>-<sha7>)"
+  head="$(git -C "$REPO" rev-parse --verify -q HEAD 2>/dev/null)" || die "not a git checkout: cannot prove the downloaded runner $version matches this commit"
+  case "$head" in "$sha"*) say "manifest $version is this commit"; return 0 ;; esac
+  built="$(git -C "$REPO" rev-parse --verify -q "$sha^{commit}" 2>/dev/null)" \
+    || die "the manifest's runner $version was built at $sha, which this checkout does not have: cannot prove it matches ${head:0:7}"
+  for p in $RUNNER_SOURCES; do
+    [ "$(git -C "$REPO" rev-parse -q --verify "$built:$p" 2>/dev/null)" = "$(git -C "$REPO" rev-parse -q --verify "HEAD:$p" 2>/dev/null)" ] \
+      || die "the downloaded runner $version was built at ${sha:0:7}, whose $p/ differs from this commit ${head:0:7}: stale. Wait for runner.yml to publish this commit's runner (motorcade-mac builds after it on main), or pass TMUXEDO_RUNNER_BIN built here"
+  done
+  say "manifest $version: built at ${sha:0:7}, whose runner sources are identical to this commit ${head:0:7}"
+}
+
 from_download() {
   local server="${TMUXEDO_DL_SERVER:-https://tmuxedo.dev}" outs=()
   server="${server%/}"
   say "downloading the runner from $server/dl/"
   curl -fsSL "$server/dl/manifest.json" -o "$WORK/manifest.json" || die "cannot fetch $server/dl/manifest.json"
+  same_commit_runner
   for key in darwin-aarch64 darwin-x86_64; do
     local line want url
     line="$(grep "\"$key\"" "$WORK/manifest.json" | head -n 1)"

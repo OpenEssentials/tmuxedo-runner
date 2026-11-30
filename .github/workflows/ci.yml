@@ -1,7 +1,9 @@
 # CI on pull requests and on `main`: the runner on Linux (fmt, clippy, tests,
 # the agent-detection coverage gate) and natively on macOS (Apple Silicon
 # always, Intel off the pull-request path), tmuxedo for Mac (apps/mac:
-# unsigned build, XCTest, launchd and isolation checks), the TypeScript
+# unsigned build, XCTest, launchd and isolation checks), tmuxedo for Windows
+# (apps/windows: the core on Linux and Windows, the runner and the app built
+# unsigned on windows-latest), the TypeScript
 # protocol package and its fixtures, the publication gate (scripts/scrub.py)
 # and two secret scanners over the whole history. GitHub-hosted runners only.
 # The one secret, SCRUB_PRIVATE_PATTERNS, holds the operator's scrub gates
@@ -72,11 +74,7 @@ env:
   CARGO_TERM_COLOR: never
 jobs:
   runner-linux:
-    # hangar-big, NOT hangar: it builds the Rust workspace inside dind
-    # (cargo fmt, clippy, tests through runner/Dockerfile.downloads).
-    # The shared pool is 6Gi memory and a 4Gi work volume; this one gets
-    # 16Gi and 80Gi. Nothing here is private either -- see above.
-    runs-on: hangar-big
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,9 +90,7 @@ jobs:
   # macOS minutes (~1,550 included-equivalent, 3.1% of the organisation's
   # month). See the header for why this is a deny list and not an allow list.
   changes:
-    # hangar (ARC, cluster B). Nothing in this job is private -- the
-    # reason is the organisation's Actions budget, not a lab dependency.
-    runs-on: ${{ vars.CI_RUNS_ON || 'hangar' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       native: ${{ steps.decide.outputs.native }}
@@ -163,7 +159,7 @@ jobs:
               .github/*) ;;
               # Everything else, named or not. `runner/**` is the Rust
               # workspace both macOS jobs build; `apps/mac/**` is the app and
-              # its end-to-end scripts; `packages/protocol/**` holds fixtures
+              # its end-to-end scripts; `apps/windows/**` is the Windows app; `packages/protocol/**` holds fixtures
               # the Rust tests read directly (runner/crates/schema/tests,
               # runner/crates/runner/tests/plugin_*.rs), so a protocol change
               # really can turn the native tests red.
@@ -220,11 +216,7 @@ jobs:
 
   # crates/detect: every line and every branch covered (runner/scripts/detect-coverage.sh).
   detect-coverage:
-    # hangar-big, NOT hangar: cargo-llvm-cov instruments and builds the
-    # whole Rust workspace twice inside dind, on a nightly toolchain.
-    # The shared pool is 6Gi memory and a 4Gi work volume; this one gets
-    # 16Gi and 80Gi. Nothing here is private either -- see above.
-    runs-on: hangar-big
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -233,9 +225,7 @@ jobs:
         run: docker build -f runner/Dockerfile.downloads --target coverage .
 
   protocol:
-    # hangar (ARC, cluster B). Nothing in this job is private -- the
-    # reason is the organisation's Actions budget, not a lab dependency.
-    runs-on: ${{ vars.CI_RUNS_ON || 'hangar' }}
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: packages/protocol
@@ -253,9 +243,7 @@ jobs:
         run: npm run fixtures && git diff --exit-code -- fixtures
 
   secrets:
-    # hangar (ARC, cluster B). Nothing in this job is private -- the
-    # reason is the organisation's Actions budget, not a lab dependency.
-    runs-on: ${{ vars.CI_RUNS_ON || 'hangar' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -273,9 +261,7 @@ jobs:
   # The publication gate: nothing internal (hosts, accounts, identifiers, private names) in the
   # tree or anywhere in the history (scripts/scrub.py, scripts/scrub-allow.txt).
   scrub:
-    # hangar (ARC, cluster B). Nothing in this job is private -- the
-    # reason is the organisation's Actions budget, not a lab dependency.
-    runs-on: ${{ vars.CI_RUNS_ON || 'hangar' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -388,3 +374,69 @@ jobs:
             cat apps/mac/build/coverage.txt 2>/dev/null || echo "no coverage report"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # tmuxedo for Windows (apps/windows): the core on Linux, where its pure parts are tested.
+  windows-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST_VERSION"
+      - name: fmt + clippy + tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+
+  # tmuxedo for Windows on windows-latest. UNSIGNED: signing is whoever releases it
+  # (apps/windows/README.md, "Signing your own build"). The core's checks again, now with its
+  # Windows implementations (core/src/win), the runner from this commit, and the Tauri app.
+  # Behind Linux like the macOS jobs: a hosted Windows minute costs more than a Linux one.
+  windows-app:
+    needs: [changes, runner-linux, windows-core]
+    if: needs.changes.outputs.native == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$env:RUST_VERSION" --profile minimal --component clippy
+          rustup default "$env:RUST_VERSION"
+          cargo --version
+      - name: Core (clippy + tests, Windows implementations included)
+        working-directory: apps/windows
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: The runner from this commit (unsigned)
+        working-directory: runner
+        run: |
+          cargo build --locked --release --bin tmuxedo-runner
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\target\release\tmuxedo-runner.exe version --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: The app (unsigned, runner beside it)
+        working-directory: apps/windows/app
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item ..\..\..\runner\target\release\tmuxedo-runner.exe target\release\
+          Get-ChildItem target\release\*.exe | Format-Table Name, Length
+          $sig = Get-AuthenticodeSignature target\release\tmuxedo-windows.exe
+          if ($sig.Status -ne 'NotSigned') { Write-Error "expected an unsigned build, got $($sig.Status)"; exit 1 }

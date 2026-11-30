@@ -4,9 +4,9 @@
 MEM -
 CPU -
 === 12x1 (strip) ===
-+3
+MEM -  +2
 === 20x1 (strip) ===
-Memory - ·  +2
+Memory - ·   C - +1
 === 20x3 (tiny) ===
 CPU     -
 MEM     -

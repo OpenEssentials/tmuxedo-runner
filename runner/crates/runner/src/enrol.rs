@@ -133,6 +133,8 @@ pub fn enrol_with(
         hooks: true,
         worktree_dir: None,
         automation_labels: Vec::new(),
+        isolation: Default::default(),
+        max_sessions: None,
     };
     cfg.save(config_path)?;
     eprintln!(
@@ -149,9 +151,9 @@ pub fn enrol_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::fs::PermissionsExt;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, Mutex};
 
     type Seen = Arc<Mutex<Vec<(String, Value)>>>;

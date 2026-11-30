@@ -178,11 +178,12 @@ fn launch_summary_follows_each_builtin_schema() {
 
 #[test]
 fn the_add_ons_on_the_machine_are_listed_with_where_each_sends() {
+    // proof:agent-events/account-scope (the TUI names an account switch)
     let mut a = app();
     open(&mut a);
     let mut v = effective();
     v["addons"] = json!([
-        {"name":"example-telemetry","title":"Example telemetry","from":"workspace",
+        {"name":"example-telemetry","title":"Example telemetry","from":"account",
          "sendsTo":["https://telemetry.example.com","http://192.0.2.10:8080"],"agents":[]},
         {"name":"local-notes","title":"Local\u{1b}[2J notes","from":"machine","sendsTo":[],"agents":[]}
     ]);
@@ -194,7 +195,7 @@ fn the_add_ons_on_the_machine_are_listed_with_where_each_sends() {
     let s = rows.join("\n");
     for want in [
         "Add-ons on this machine",
-        "  Example telemetry: sends data to telemetry.example.com, 192.0.2.10:8080 (workspace)",
+        "  Example telemetry: sends data to telemetry.example.com, 192.0.2.10:8080 (your account)",
         "  Local [2J notes: sends nothing off the machine (this machine)",
     ] {
         assert!(s.contains(want), "no {want:?} in\n{s}");

@@ -16,6 +16,10 @@
 //! when resumed; then `command -v claude` in the shell it leaves must be the
 //! shim.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{FakeGateway, H, TOKEN};
@@ -44,7 +48,7 @@ fn holder(sock: &Path, log: &Path) -> Killer {
         .stderr(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap();
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while std::os::unix::net::UnixStream::connect(sock).is_err() {
         assert!(Instant::now() < until, "holder did not start");
         std::thread::sleep(Duration::from_millis(50));

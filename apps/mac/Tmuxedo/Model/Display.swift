@@ -25,6 +25,12 @@ enum Display: Equatable {
     case stopping
 
     /// One sentence, shown verbatim everywhere the state is described.
+    /// The menu-bar tooltip and spoken label: the state, then who watches a live stream.
+    func sentence(watchedBy: String?) -> String {
+        guard let w = watchedBy else { return sentence }
+        return "\(sentence) \(w)."
+    }
+
     var sentence: String {
         switch self {
         case .notPaired:

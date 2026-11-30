@@ -10,6 +10,10 @@
 //!   and a bell after that work is `done`;
 //! - a synchronized-output frame left open is not read until it closes.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{subscribe, H};

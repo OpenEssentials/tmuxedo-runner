@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::jail::Guard;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use crate::platform::fs::symlink;
 use std::process::Command;
 
 struct Repo {
@@ -188,6 +188,24 @@ async fn not_a_repository_and_too_broad_are_refused_plainly() {
     assert_eq!(status(&c).await.unwrap_err().code, "folder_gone");
 }
 
+/// A git that fails for its own reason is not "no repository here": that reading sends the
+/// reader to look at the folder when the fault is the repository or the machine (a git the
+/// out-of-memory killer stopped leaves no exit code at all, and used to read the same way).
+#[tokio::test]
+async fn a_git_that_failed_for_another_reason_says_so() {
+    let r = repo();
+    let cfg = r.top.join(".git/config");
+    let body = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        body.replace("repositoryformatversion = 0", "repositoryformatversion = 99"),
+    )
+    .unwrap();
+    let e = status(&ctx(&r)).await.unwrap_err();
+    assert_eq!(e.code, "git_failed", "{e:?}");
+    assert!(e.message.contains("git could not read this folder"), "{e:?}");
+}
+
 /// The repository's own config names programs for fsmonitor, a pager, an
 /// external diff, a textconv driver, a clean filter and hooks. Plain git
 /// runs at least some of them (checked first, so the test means something);
@@ -201,7 +219,7 @@ async fn a_hostile_repository_config_runs_nothing() {
         &script,
         format!("#!/bin/sh\necho \"$0 $*\" >> '{}'\ncat\n", marker.display()),
     );
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::platform::set_mode(&script, 0o755).unwrap();
     let s = script.display().to_string();
     for (k, v) in [
         ("core.fsmonitor", s.as_str()),

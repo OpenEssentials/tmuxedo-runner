@@ -12,6 +12,10 @@
 //! Snapshots live in tests/snapshots/skill/; `UPDATE_SNAPSHOTS=1 cargo test
 //! --test skill` rewrites them (review the diff).
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use std::collections::BTreeSet;
@@ -58,6 +62,8 @@ fn all_on() -> Facts {
         ssh_keys: false,
         files: true,
         files_max: 2 * 1024 * 1024 * 1024,
+        // `preview` is added to the hello at start-up (Linux, macOS), not in RUNNER_FEATURES.
+        previews: false,
     }
 }
 
@@ -279,6 +285,7 @@ fn sections_follow_capabilities() {
             "login",
             "files",
             "chat",
+            "other-agents",
             "limits"
         ]
     );
@@ -291,7 +298,14 @@ fn sections_follow_capabilities() {
         files: false,
         ..all_on()
     };
-    assert_eq!(ids(&none), ["where", "limits"]);
+    // Other agents in terminals are always there; chats only with the chat feature.
+    assert_eq!(ids(&none), ["where", "other-agents", "limits"]);
+    let md = skill::markdown(&none);
+    assert!(
+        md.contains("tmuxedo agent read") && !md.contains("tmuxedo chat"),
+        "{md}"
+    );
+    assert!(skill::markdown(&all_on()).contains("`tmuxedo chat wait <session> --until turn-done`"));
     // The hold time is the manifest's.
     let md = skill::markdown(&Facts {
         hold_secs: 120,
@@ -313,4 +327,29 @@ fn write_replaces_the_skill_dir_atomically() {
     assert!(!dir.join("skills").exists());
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+#[test]
+fn previews_section_when_the_runner_offers_previews() {
+    let claude = tmuxedo_runner::plugin::claude().manifest().clone();
+    let mut feats: Vec<String> = tmuxedo_runner::daemon::RUNNER_FEATURES
+        .iter()
+        .map(|f| f.to_string())
+        .collect();
+    let state = "/home/dev/.local/state/tmuxedo";
+    let off = skill::facts(&claude, &feats, false, "~/work", state);
+    assert!(!skill::markdown(&off).contains("tmuxedo preview ask"));
+    feats.push(tmuxedo_protocol::preview::FEATURE.into());
+    let on = skill::facts(&claude, &feats, false, "~/work", state);
+    assert!(on.previews);
+    let md = skill::markdown(&on);
+    assert!(md.contains("## Showing the person a dev server"), "{md}");
+    assert!(md.contains("tmuxedo preview ask 5173 --name \"web\""), "{md}");
+    // Offered, never opened by the agent.
+    assert!(md.contains("Never open a preview"), "{md}");
+    // Every command named exists (the staleness guard's rule).
+    for c in skill::named_commands(&md) {
+        let args: Vec<String> = c.split_whitespace().skip(1).map(str::to_owned).collect();
+        assert!(tmuxedo_runner::cli::names_a_command(&args), "{c}");
+    }
 }

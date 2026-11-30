@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::jail::{Guard, Root};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::symlink;
+use crate::platform::fs::symlink;
+use crate::platform::fs::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AO};
 

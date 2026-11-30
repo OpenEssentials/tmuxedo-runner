@@ -49,6 +49,18 @@ pub enum Binding {
         hosts: Vec<String>,
     },
     Pane,
+    /// A headless task of a service account (web checks which accounts).
+    Task {
+        #[serde(default)]
+        accounts: Vec<String>,
+    },
+    /// One setup-profile script (docs/design/setup-profiles.md §8.2): web
+    /// derives it from the machine's effective profile; only that script's
+    /// process gets the value.
+    Script {
+        #[serde(rename = "scriptId")]
+        script_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -59,6 +71,10 @@ pub struct Purpose {
     pub mcp: Option<String>,
     pub program: Option<String>,
     pub host: Option<String>,
+    pub task_id: Option<String>,
+    /// Setup-profile script (kind `script`) and the profile hash it ran under.
+    pub script_id: Option<String>,
+    pub profile_hash: Option<String>,
 }
 
 impl Purpose {
@@ -70,6 +86,9 @@ impl Purpose {
             ("mcp", &self.mcp),
             ("program", &self.program),
             ("host", &self.host),
+            ("taskId", &self.task_id),
+            ("scriptId", &self.script_id),
+            ("profileHash", &self.profile_hash),
         ] {
             if let Some(x) = f {
                 v[k] = json!(x);
@@ -90,12 +109,18 @@ impl Binding {
                 p.plugin.as_deref() == Some(plugin.as_str())
                     && (server == "*" || p.mcp.as_deref() == Some(server.as_str()))
             }
-            (Binding::Agent { plugin }, "agent") => p.plugin.as_deref() == Some(plugin.as_str()),
+            // `*`: every agent (a setup profile's `to: ["agent"]`).
+            (Binding::Agent { plugin }, "agent") => {
+                p.plugin.is_some() && (plugin == "*" || p.plugin.as_deref() == Some(plugin.as_str()))
+            }
             (Binding::Git { hosts }, "git") => p
                 .host
                 .as_deref()
                 .is_some_and(|h| hosts.iter().any(|x| x.eq_ignore_ascii_case(h))),
             (Binding::Pane, "pane") => true,
+            // Which account's tasks, and that the task runs here, web decides.
+            (Binding::Task { .. }, "task") => p.task_id.is_some(),
+            (Binding::Script { script_id }, "script") => p.script_id.as_deref() == Some(script_id.as_str()),
             _ => false,
         }
     }
@@ -164,6 +189,8 @@ struct Pending {
     names: Vec<String>,
     since: Instant,
     waiters: Vec<Waiter>,
+    /// Keep the values in the shared cache (not a task's own SSH key).
+    keep: bool,
 }
 
 #[derive(Default)]
@@ -287,6 +314,10 @@ impl Daemon {
             self.delivery.policy = next;
             if changed {
                 self.delivery.cache.clear();
+                // A setup script waiting for a binding the new policy may carry (crate::profile).
+                if self.profile.secret_retry.is_some() {
+                    let _ = self.internal_tx.send(crate::daemon::Internal::ProfileSecrets);
+                }
             }
             if self.delivery.policy.offline_cache && self.delivery.cache.is_empty() {
                 offline::load(&mut self.delivery);
@@ -367,7 +398,7 @@ impl Daemon {
         };
         let res = match (result, error) {
             (_, Some(e)) => Err(err(&e.code, e.message.unwrap_or_else(|| "refused".into()))),
-            (Some(r), None) => self.open_answer(&id, &p.names, &r),
+            (Some(r), None) => self.open_answer(&id, &p.names, &r, p.keep),
             (None, None) => Err(err("bad_answer", "empty answer")),
         };
         for w in p.waiters {
@@ -375,7 +406,7 @@ impl Daemon {
         }
     }
 
-    fn open_answer(&mut self, id: &str, names: &[String], r: &Value) -> Result<Values, ApiErr> {
+    fn open_answer(&mut self, id: &str, names: &[String], r: &Value, keep: bool) -> Result<Values, ApiErr> {
         let Some(k) = &self.delivery.key else {
             return Err(err("no_key", "this runner has no secret key"));
         };
@@ -395,6 +426,10 @@ impl Daemon {
             grew |= self
                 .secrets
                 .insert(super::Source::Delivered, &format!("{n}@{version}"), z.clone());
+            if !keep {
+                out.push((n.clone(), z));
+                continue;
+            }
             self.delivery.cache.insert(
                 n.clone(),
                 Cached {
@@ -448,8 +483,15 @@ impl Daemon {
             );
             return w(self, Err(err("not_allowed", msg)));
         }
-        if let Some(v) = self.delivery.cached(&names) {
-            return w(self, Ok(v));
+        // A task's SSH key is fetched for that task every time (web checks the
+        // task) and never kept in the shared cache: the task holds its own copy.
+        // So is a setup script's secret: it lives in that script's env only,
+        // never in the cache (nor its sealed offline copy on disk).
+        let keep = !(purpose.kind == "ssh" && purpose.task_id.is_some()) && purpose.kind != "script";
+        if keep {
+            if let Some(v) = self.delivery.cached(&names) {
+                return w(self, Ok(v));
+            }
         }
         if self.delivery.key.is_none() {
             return w(self, Err(err("no_key", "this runner has no secret key")));
@@ -473,6 +515,7 @@ impl Daemon {
                 names,
                 since: Instant::now(),
                 waiters: vec![w],
+                keep,
             },
         );
     }
@@ -557,14 +600,49 @@ impl Daemon {
             .collect()
     }
 
+    /// The setup profile's pane env refs (§8.1): (env name, value, locked),
+    /// from the pane-bound values the runner already holds. Spawn time only,
+    /// never written to shell-init.sh.
+    pub(crate) fn profile_pane_secret_env(&self) -> Vec<(String, String, bool)> {
+        self.profile_secret_refs(crate::profile::RefTarget::Pane)
+            .into_iter()
+            .filter(|(_, secret, _)| {
+                self.delivery.policy.allows(
+                    secret,
+                    &Purpose {
+                        kind: "pane".into(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .filter_map(|(env, secret, locked)| {
+                let c = self.delivery.cache.get(&secret)?;
+                Some((env, String::from_utf8_lossy(&c.value).into_owned(), locked))
+            })
+            .collect()
+    }
+
+    /// The pane a process belongs to. Windows: the holder answers from the
+    /// panes' job objects (docs/design/windows.md §4.3), which only it holds;
+    /// a short blocking round trip on the local pipe, as these requests are
+    /// rare (a hook, a secret, an ssh signature).
+    #[cfg(windows)]
+    pub(crate) fn pane_of_pid(&self, pid: i32) -> Option<String> {
+        let pid = u32::try_from(pid).ok()?;
+        let hid = tmuxedo_holder::client::pane_of_blocking(&self.opts.holder_socket, pid, Duration::from_millis(500))
+            .map_err(|e| crate::log!("pane of pid {pid}: {e}"))
+            .ok()??;
+        self.panes
+            .iter()
+            .find(|(_, rt)| rt.alive && rt.hid == hid)
+            .map(|(id, _)| id.clone())
+    }
+
     /// The pane a process belongs to: its session leader is the pane's
     /// process (the holder starts each pane in its own session).
+    #[cfg(unix)]
     pub(crate) fn pane_of_pid(&self, pid: i32) -> Option<String> {
-        // SAFETY: getsid only reads.
-        let sid = unsafe { libc::getsid(pid) };
-        if sid <= 0 {
-            return None;
-        }
+        let sid = crate::platform::session_of(pid)?;
         self.panes
             .iter()
             .find(|(_, rt)| rt.alive && rt.pid as i32 == sid)
@@ -573,6 +651,7 @@ impl Daemon {
     }
 
     /// A process that started its own session (a daemonising tool): walk its parents.
+    #[cfg(unix)]
     fn pane_by_ancestry(&self, pid: i32) -> Option<String> {
         let mut p = pid;
         for _ in 0..64 {
@@ -637,6 +716,8 @@ impl Daemon {
                 crate::api::respond(reply, Ok(json!({"secrets": names})), self);
             }
             "secret.git_credential" | "secret.agent_env" => {
+                // (env name, secret name) pairs a setup profile asks for.
+                let mut renames: Vec<(String, String)> = vec![];
                 let Some(pane) = pane else {
                     return crate::api::respond(reply, Err(err("forbidden", "only from a tmuxedo pane")), self);
                 };
@@ -671,7 +752,7 @@ impl Daemon {
                     let only: Option<Vec<&str>> = params["names"]
                         .as_array()
                         .map(|a| a.iter().filter_map(Value::as_str).collect());
-                    let names: Vec<String> = self
+                    let mut names: Vec<String> = self
                         .delivery
                         .policy
                         .names
@@ -680,6 +761,16 @@ impl Daemon {
                         .filter(|n| self.delivery.policy.allows(n, &p))
                         .cloned()
                         .collect();
+                    // The setup profile's env refs for this agent, under their env names (§8.1).
+                    if only.is_none() {
+                        let plugin = p.plugin.clone().unwrap_or_default();
+                        for (env, secret, _) in self.profile_secret_refs(crate::profile::RefTarget::Agent(&plugin)) {
+                            if self.delivery.policy.allows(&secret, &p) && !names.contains(&secret) {
+                                names.push(secret.clone());
+                            }
+                            renames.push((env, secret));
+                        }
+                    }
                     (names, p)
                 };
                 if names.is_empty() {
@@ -690,10 +781,15 @@ impl Daemon {
                     purpose,
                     Box::new(move |d, r| {
                         let res = r.map(|vals| {
-                            let m: serde_json::Map<String, Value> = vals
+                            let mut m: serde_json::Map<String, Value> = vals
                                 .iter()
                                 .map(|(n, v)| (n.clone(), Value::String(String::from_utf8_lossy(v).into_owned())))
                                 .collect();
+                            for (env, secret) in &renames {
+                                if let Some((_, v)) = vals.iter().find(|(n, _)| n == secret) {
+                                    m.insert(env.clone(), Value::String(String::from_utf8_lossy(v).into_owned()));
+                                }
+                            }
                             json!({"values": m})
                         });
                         crate::api::respond(reply, res, d);
@@ -790,7 +886,7 @@ impl Daemon {
                     .names
                     .values()
                     .flatten()
-                    .any(|b| matches!(b, Binding::Agent { plugin } if *plugin == id));
+                    .any(|b| matches!(b, Binding::Agent { plugin } if *plugin == id || plugin == "*"));
                 let shim = dir.join("shim").join(&l.shim);
                 if super::guard::patch_shim(&shim, &exe, &id, agent_env).unwrap_or(false) {
                     changed.push(format!("{id} agent env {}", if agent_env { "on" } else { "off" }));
@@ -814,6 +910,8 @@ pub fn binding_label(b: &Binding) -> String {
         Binding::Agent { plugin } => format!("{plugin} agent env"),
         Binding::Git { hosts } => format!("git credential: {}", hosts.join(", ")),
         Binding::Pane => "pane env".into(),
+        Binding::Task { .. } => "service account tasks".into(),
+        Binding::Script { script_id } => format!("setup script {script_id}"),
     }
 }
 
@@ -884,5 +982,55 @@ mod tests {
         assert!(!pol.allows("LINEAR", &mcp("github")));
         assert!(!pol.allows("BAD", &agent("claude")));
         assert!(!pol.allows("MISSING", &agent("codex")));
+    }
+
+    #[test]
+    fn script_and_every_agent_bindings_proof_setup_profiles_secret_refs() {
+        let script: Binding = serde_json::from_value(json!({"kind": "script", "scriptId": "install"})).unwrap();
+        let p = |kind: &str, script: Option<&str>, plugin: Option<&str>| Purpose {
+            kind: kind.into(),
+            script_id: script.map(Into::into),
+            plugin: plugin.map(Into::into),
+            ..Default::default()
+        };
+        assert!(script.allows(&p("script", Some("install"), None)));
+        assert!(!script.allows(&p("script", Some("other"), None)));
+        assert!(!script.allows(&p("script", None, None)));
+        // A script binding is for that script only: not a pane, an agent or exec.
+        assert!(!script.allows(&p("pane", None, None)));
+        assert!(!script.allows(&p("agent", None, Some("claude"))));
+        let every: Binding = serde_json::from_value(json!({"kind": "agent", "plugin": "*"})).unwrap();
+        assert!(every.allows(&p("agent", None, Some("claude"))) && every.allows(&p("agent", None, Some("codex"))));
+        assert!(!every.allows(&p("agent", None, None)) && !every.allows(&p("pane", None, None)));
+        assert_eq!(
+            p("script", Some("install"), None).to_json(),
+            json!({"kind": "script", "scriptId": "install"})
+        );
+    }
+
+    #[test]
+    fn task_bindings_allow_tasks_only() {
+        let pol = Policy::parse(&json!({"names": [
+            {"name": "DEPLOY", "bindings": [{"kind": "task", "accounts": ["sa1"]}]},
+            {"name": "ANY", "bindings": [{"kind": "task"}]},
+        ]}));
+        let task = Purpose {
+            kind: "task".into(),
+            task_id: Some("t1".into()),
+            ..Default::default()
+        };
+        assert!(pol.allows("DEPLOY", &task));
+        assert!(pol.allows("ANY", &task));
+        assert_eq!(task.to_json(), json!({"kind": "task", "taskId": "t1"}));
+        let no_id = Purpose {
+            kind: "task".into(),
+            ..Default::default()
+        };
+        assert!(!pol.allows("ANY", &no_id));
+        let pane = Purpose {
+            kind: "pane".into(),
+            ..Default::default()
+        };
+        assert!(!pol.allows("DEPLOY", &pane));
     }
 }

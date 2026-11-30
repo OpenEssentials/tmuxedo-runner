@@ -11,6 +11,10 @@
 //!   every caller gets an answer, and the last one is what everyone sees;
 //! - a missing `label` is still refused (unchanged API).
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, FakeGateway, H};

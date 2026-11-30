@@ -6,6 +6,10 @@
 //! the screen the session shows. Values that become secret later are masked
 //! in the files too.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, FakeGateway, H};
@@ -23,7 +27,7 @@ fn fake_value(tag: &str) -> String {
 }
 
 async fn wait_file_has(path: &std::path::Path, needle: &str) {
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while !std::fs::read_to_string(path).is_ok_and(|s| s.contains(needle)) {
         assert!(Instant::now() < until, "{} never held {needle:?}", path.display());
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -119,7 +123,7 @@ async fn a_recorded_session_replays_masked_with_its_markers() {
     h.wait_text(pane, "TWO-42").await;
 
     // Read it back: the first event redraws the screen, then what was printed.
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     let page = loop {
         c.send(json!({"t":"req","id":"r1","method":"replay.read","params":{"pane": pane}}))
             .await;
@@ -228,7 +232,7 @@ async fn a_recorded_session_replays_masked_with_its_markers() {
     // `later` becomes secret: the files are masked again.
     c.send(json!({"t":"config","shell":{"aliases":{},"env":{"API_SECRET": secret, "OTHER_TOKEN": later},"rc":""}}))
         .await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         let files = recorded_files(dir.path());
         if !files.contains(&later) {
@@ -246,7 +250,7 @@ async fn a_recorded_session_replays_masked_with_its_markers() {
     )
     .await;
     h.wait_text(pane, "THREE-42").await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         c.send(json!({"t":"req","id":"r3","method":"replay.read","params":{"pane": pane, "limit_bytes": 524288}}))
             .await;

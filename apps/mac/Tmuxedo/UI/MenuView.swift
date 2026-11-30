@@ -18,9 +18,14 @@ struct MenuView: View {
                         .font(.system(size: 12))
                         .fixedSize(horizontal: false, vertical: true)
                         .foregroundStyle(supervisor.display.isFault ? Color.orange : Color.primary)
+                    if !awayLine.isEmpty {
+                        Text(awayLine)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
                     if !model.snapshot.needsYou.isEmpty { NeedsYouList(agents: model.snapshot.needsYou) }
                     if !model.snapshot.workspaces.isEmpty { WorkspaceList(workspaces: model.snapshot.workspaces, compact: true) }
-                    recent
+                    RecentLog()
                 }
                 .padding(12)
             }
@@ -30,6 +35,11 @@ struct MenuView: View {
         .frame(width: 360)
         .frame(maxHeight: 480)
     }
+
+    /// "Since you were away: 2 finished, 1 needs you" (all the owner's machines), else this
+    /// Mac's "2 finished, 1 needs you"; empty (and not shown) when nothing happened.
+    /// Recomputed whenever the snapshot changes, and the popover refreshes it each time it opens.
+    private var awayLine: String { AwayLine.text(away: model.snapshot.away, agents: model.snapshot.agents) }
 
     private var header: some View {
         HStack(spacing: 8) {
@@ -46,20 +56,6 @@ struct MenuView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-    }
-
-    private var recent: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(supervisor.log.suffix(6)) { line in
-                Text(line.text).font(.system(size: 10, design: .monospaced)).foregroundStyle(line.kind.color).lineLimit(2)
-            }
-            if supervisor.log.isEmpty {
-                Text("$ nothing yet").font(.system(size: 10, design: .monospaced)).foregroundStyle(Terminal.dim)
-            }
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Terminal.background, in: RoundedRectangle(cornerRadius: 6))
     }
 
     private var footer: some View {
@@ -89,6 +85,26 @@ struct MenuView: View {
         .controlSize(.small)
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+    }
+}
+
+/// The last few log lines: its own view observing the RunnerLog, so a log flush
+/// re-renders these six lines and not the whole popover.
+private struct RecentLog: View {
+    @EnvironmentObject var runnerLog: RunnerLog
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(runnerLog.lines.suffix(6)) { line in
+                Text(line.text).font(.system(size: 10, design: .monospaced)).foregroundStyle(line.kind.color).lineLimit(2)
+            }
+            if runnerLog.lines.isEmpty {
+                Text("$ nothing yet").font(.system(size: 10, design: .monospaced)).foregroundStyle(Terminal.dim)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Terminal.background, in: RoundedRectangle(cornerRadius: 6))
     }
 }
 

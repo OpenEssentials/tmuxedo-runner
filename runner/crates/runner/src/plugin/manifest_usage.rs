@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 /// Capability a manifest with `[usage]` must declare.
 pub const USAGE_CAPABILITY: &str = "usage.report";
 /// Source kinds this host reads (a closed set).
-pub const USAGE_SOURCE_KINDS: &[&str] = &["statusline", "jsonl_tail"];
+pub const USAGE_SOURCE_KINDS: &[&str] = &["statusline", "jsonl_tail", "otlp"];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +53,52 @@ pub struct UsageSource {
     /// `jsonl_tail`: field → the text it must equal for a line to count.
     #[serde(default)]
     pub select: BTreeMap<String, String>,
+    /// `otlp`: the agent's OpenTelemetry metrics, sent to the runner's local
+    /// receiver (crate::usage::otlp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otlp: Option<UsageOtlp>,
+}
+
+/// Where an agent's OpenTelemetry metrics say tokens and cost, and how its
+/// launch is pointed at the runner's receiver.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageOtlp {
+    /// The cost counter's metric name (US dollars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<String>,
+    /// The token counter's metric name (every token type is added up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<String>,
+    /// The data point attribute naming the agent's session (the id its hooks give).
+    pub session: String,
+    /// Set for the agent (the generated settings' `env`). `{otlp.endpoint}`
+    /// and `{otlp.token}` are the receiver's; nothing else is filled in.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Any of these set by the person (the runner's environment, the
+    /// terminal's, or an `env` object in `own_settings`): their telemetry
+    /// is theirs, nothing is set and usage shows as unavailable.
+    #[serde(default)]
+    pub own_env: Vec<String>,
+    /// The agent's own settings files (`{home}/…`) whose `env` object is looked at.
+    #[serde(default)]
+    pub own_settings: Vec<String>,
+    /// Any of these set means the login is an API key (pay per use), so the
+    /// cost counts against a run's spend cap.
+    #[serde(default)]
+    pub metered_env: Vec<String>,
+}
+
+/// The placeholders an `otlp.env` value may hold.
+pub const OTLP_PLACEHOLDERS: &[&str] = &["{otlp.endpoint}", "{otlp.token}"];
+
+fn env_name_ok(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 64
+        && k.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && !k.as_bytes()[0].is_ascii_digit()
 }
 
 /// One limit window: the object at `at`, and the fields in it.
@@ -87,6 +133,7 @@ impl UsageSource {
     pub fn wire_name(&self) -> &'static str {
         match self.kind.as_str() {
             "jsonl_tail" => "jsonl",
+            "otlp" => "otlp",
             _ => "statusline",
         }
     }
@@ -184,6 +231,13 @@ impl Manifest {
                     e.push(format!("{w}.{name} {f:?} is not a field path"));
                 }
             }
+            if s.kind == "otlp" {
+                self.lint_otlp(&w, s, e);
+                continue;
+            }
+            if s.otlp.is_some() {
+                e.push(format!("{w}: otlp belongs to an otlp source"));
+            }
             if s.kind == "statusline" {
                 if s.path_field.is_some() || s.root.is_some() || !s.select.is_empty() {
                     e.push(format!("{w}: path_field, root and select belong to jsonl_tail"));
@@ -210,6 +264,66 @@ impl Manifest {
                 if s.select.is_empty() {
                     e.push(format!("{w}: jsonl_tail needs select"));
                 }
+            }
+        }
+    }
+
+    fn lint_otlp(&self, w: &str, s: &UsageSource, e: &mut Vec<String>) {
+        let Some(o) = &s.otlp else {
+            e.push(format!("{w}: an otlp source needs [otlp]"));
+            return;
+        };
+        if !s.windows.is_empty()
+            || s.context.is_some()
+            || s.plan.is_some()
+            || !s.tokens.is_empty()
+            || s.model.is_some()
+            || s.path_field.is_some()
+            || s.root.is_some()
+            || !s.select.is_empty()
+        {
+            e.push(format!("{w}: an otlp source takes only [otlp]"));
+        }
+        if o.cost.is_none() && o.tokens.is_none() {
+            e.push(format!("{w}.otlp needs cost or tokens"));
+        }
+        let name_ok = |n: &str| {
+            !n.is_empty() && n.len() <= 128 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        for (k, n) in [("cost", &o.cost), ("tokens", &o.tokens)] {
+            if n.as_deref().is_some_and(|n| !name_ok(n)) {
+                e.push(format!("{w}.otlp.{k} is not a metric name"));
+            }
+        }
+        if !name_ok(&o.session) {
+            e.push(format!("{w}.otlp.session is not an attribute name"));
+        }
+        if o.env.is_empty() || !self.generate.values().any(|g| g.builder == "hook-settings") {
+            e.push(format!("{w}.otlp: env and a hook-settings generator are needed"));
+        }
+        for (k, v) in &o.env {
+            if !env_name_ok(k) {
+                e.push(format!("{w}.otlp.env name {k:?} is not an env name"));
+            }
+            let mut rest = v.clone();
+            for p in OTLP_PLACEHOLDERS {
+                rest = rest.replace(p, "");
+            }
+            if rest.contains('{') || rest.contains('}') || v.len() > 256 || v.chars().any(char::is_control) {
+                e.push(format!("{w}.otlp.env {k}: plain text and {OTLP_PLACEHOLDERS:?} only"));
+            }
+        }
+        for k in o.own_env.iter().chain(&o.metered_env) {
+            if !env_name_ok(k) {
+                e.push(format!("{w}.otlp: {k:?} is not an env name"));
+            }
+        }
+        for f in &o.own_settings {
+            let ok = f
+                .strip_prefix("{home}/")
+                .is_some_and(|rest| !rest.is_empty() && !rest.split('/').any(|p| p == ".." || p.is_empty()));
+            if !ok {
+                e.push(format!("{w}.otlp.own_settings {f:?} must be a file under {{home}}/"));
             }
         }
     }

@@ -6,7 +6,6 @@ use super::super::Ctx;
 use super::*;
 use crate::chat::mask::Masker;
 use crate::jail::Guard;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -91,7 +90,7 @@ fn setup() -> T {
         "[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgSign = false\n[init]\n\tdefaultBranch = main\n",
     );
     put(&base.join("bin/gh"), FAKE_GH);
-    std::fs::set_permissions(base.join("bin/gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::platform::set_mode(base.join("bin/gh"), 0o755).unwrap();
     let env = vec![
         (
             "GIT_CONFIG_GLOBAL".to_string(),

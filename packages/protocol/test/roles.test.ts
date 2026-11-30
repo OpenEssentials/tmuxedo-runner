@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
   ROLE_ACCESS, ROLE_COLORS, ROLE_DELEGATES_MAX, ROLE_INSTRUCTIONS_MAX_BYTES, ROLE_LIST_MAX, ROLE_MAX_DEPTH, ROLE_MAX_SUBAGENTS, ROLE_NAME_MAX,
-  ROLE_SCHEMA, canonicalRole, parseRole, roleFromCanonical,
+  ROLE_SCHEMA, canonicalRole, parseRole, roleFromCanonical, roleToToml,
 } from '../src/roles.js';
 
 // The same file the runner checks (runner/crates/protocol/tests/roles.rs).
@@ -77,4 +77,21 @@ describe('roles', () => {
     expect(r.ok).toBe(true);
     if (r.ok) { r.role.mcp.push('x'); expect(input.mcp).toEqual(['github']); }
   });
+});
+
+// What export writes to `.tmuxedo/roles/`: the runner reads the same texts back (runner/crates/schema/src/repo_trust.rs).
+describe('role files', () => {
+  const files = (JSON.parse(readFileSync(new URL('../fixtures/role-files.json', import.meta.url), 'utf8')) as { files: { name: string; toml: string; hash: string }[] }).files;
+  it('has a file for every valid role', () => {
+    expect(files.map((f) => f.name)).toEqual(fx.valid.map((v) => v.name));
+  });
+  for (const v of fx.valid) {
+    it(`writes ${v.name}`, () => {
+      const r = parseRole(v.input);
+      if (!r.ok) throw new Error('not a role');
+      const f = files.find((x) => x.name === v.name)!;
+      expect(roleToToml(r.role)).toBe(f.toml);
+      expect(f.hash).toBe(sha(canonicalRole(r.role)));
+    });
+  }
 });

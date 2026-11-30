@@ -1,0 +1,6 @@
+# Blobs already public that only a forced push could remove (format in scrub.py, --history only).
+#
+# <blob sha, 40 hex> | <path> | <why it stays>
+
+0eb8ec3d5014b4bf65318bb544ff0d7f84acd54a | .github/workflows/ci.yml | c303759 (#3, 2026-10-28), made only in this repository: its runner comments name the operator's runner pool and cluster letter. Ported into the source (d0ae51eb), the comments removed there (1463a0dc) and the jobs put back on GitHub-hosted runners (dc9ca834); the blob stays in history because main is never force-pushed
+62ca52cd05fd4f5ef2b646d65cb5e681e5b9a228 | .github/workflows/ci.yml | the same comments in the branch versions of c303759 (d68876f, 26de015) still on this repository's refs; same reason as above

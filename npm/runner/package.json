@@ -1,0 +1,30 @@
+{
+  "name": "@tmuxedo/runner",
+  "version": "0.0.0",
+  "description": "The tmuxedo runner: run terminals and coding agents on this machine and reach them from anywhere.",
+  "license": "Apache-2.0",
+  "homepage": "https://tmuxedo.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OpenEssentials/tmuxedo-runner.git"
+  },
+  "bugs": "https://github.com/OpenEssentials/tmuxedo-runner/issues",
+  "bin": {
+    "tmuxedo": "bin/tmuxedo.js",
+    "tmuxedo-runner": "bin/tmuxedo.js"
+  },
+  "files": [
+    "bin/tmuxedo.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@tmuxedo/runner-linux-x64": "0.0.0",
+    "@tmuxedo/runner-linux-arm64": "0.0.0",
+    "@tmuxedo/runner-darwin-x64": "0.0.0",
+    "@tmuxedo/runner-darwin-arm64": "0.0.0"
+  }
+}

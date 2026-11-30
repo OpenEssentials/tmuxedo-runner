@@ -13,6 +13,7 @@ struct TmuxedoApp: App {
                 .environmentObject(appDelegate.model)
                 .environmentObject(appDelegate.settings)
                 .environmentObject(appDelegate.model.supervisor)
+                .environmentObject(appDelegate.model.supervisor.runnerLog)
                 .environmentObject(appDelegate.updates)
         }
     }

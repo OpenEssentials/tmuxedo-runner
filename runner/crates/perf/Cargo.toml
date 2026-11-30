@@ -1,0 +1,24 @@
+[package]
+name = "tmuxedo-perf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "The runner perf gate: drives a real holder + daemon through fixed scenarios and checks perf-budgets.toml"
+
+[[bin]]
+name = "tmuxedo-perf"
+path = "src/main.rs"
+
+[dependencies]
+tmuxedo-runner = { path = "../runner" }
+tmuxedo-holder.workspace = true
+tmuxedo-protocol.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde = { workspace = true }
+serde_json.workspace = true
+toml.workspace = true
+tempfile.workspace = true

@@ -704,7 +704,9 @@ impl ChatState {
                 code: code.clone(),
                 text: text.clone(),
             }),
-            ChatBody::MessageDelta { .. } | ChatBody::FilesChanged { .. } | ChatBody::Usage { .. } => {}
+            ChatBody::MessageDelta { .. } | ChatBody::FilesChanged { .. } | ChatBody::Usage { .. }
+            // Not drawn: a failed or needs-auth MCP server comes with its own notice.
+            | ChatBody::AgentReady(_) => {}
         }
     }
 

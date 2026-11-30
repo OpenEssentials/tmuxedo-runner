@@ -2,6 +2,10 @@
 //! agent CLI, from the shared fixture `packages/protocol/fixtures/plugin-set.json`
 //! and from a set that uses every kind of item.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -517,6 +521,7 @@ fn helpers_for(plugin: &str, set: &PluginSet, rs: &tmuxedo_protocol::role_set::R
     let helpers = gen::Helpers {
         roles: &offered,
         multi_agent: ma.as_ref(),
+        ..Default::default()
     };
     let entry = set.entry(plugin, None).unwrap();
     gen::build_scope(plugin, set, entry, &helpers, &ctx(), dir)
@@ -560,7 +565,7 @@ fn claude_gets_a_helper_file_per_role_and_the_role_wins_a_name() {
 }
 
 #[test]
-fn codex_gets_only_purpose_and_model_and_cursor_gets_nothing() {
+fn codex_gets_only_purpose_and_model_and_cursor_gets_its_own_plugin() {
     let (set, rs) = (every_kind(), roles());
     let dir = Path::new("/g/c1");
     let b = helpers_for("codex", &set, &rs, dir);
@@ -597,12 +602,101 @@ fn codex_gets_only_purpose_and_model_and_cursor_gets_nothing() {
 
     let b = helpers_for("cursor", &set, &rs, Path::new("/g/u1"));
     assert!(!b.argv.iter().any(|a| a.contains("agents")));
-    assert!(b.files.is_empty());
-    for id in ["reviewer", "builder", "tester"] {
-        let row = role_row(&b, id);
-        assert_eq!(row["status"], "skipped");
-        assert!(row["reason"].as_str().unwrap().contains("cannot run helpers"), "{row}");
+    // The role's text is the body; a read-only role says so; a role fixed to another CLI is left out.
+    let file = &b.files["plugin/agents/reviewer.md"];
+    assert!(file.starts_with("---\nname: \"reviewer\"\n"), "{file}");
+    assert!(file.contains("\nreadonly: true\n"), "{file}");
+    assert!(!file.contains("gpt-5-codex"), "{file}");
+    assert!(!b.files["plugin/agents/builder.md"].contains("readonly"));
+    assert!(!b.files.contains_key("plugin/agents/tester.md"));
+    assert!(
+        !b.files.contains_key("plugin/agents/judge.md"),
+        "a built-in nobody copied"
+    );
+    assert!(b.files.contains_key("plugin/.cursor-plugin/plugin.json"));
+    let at = b.argv.iter().position(|a| a == "--plugin-dir").unwrap();
+    assert_eq!(b.argv[at + 1], "/g/u1/plugin");
+    assert_eq!(role_row(&b, "reviewer")["status"], "built");
+    assert_eq!(
+        role_row(&b, "reviewer")["notApplied"],
+        json!(["access", "tools.deny", "secrets"]),
+    );
+    let row = role_row(&b, "tester");
+    assert_eq!(row["status"], "skipped");
+    assert!(row["reason"].as_str().unwrap().contains("written for codex"), "{row}");
+}
+
+/// What `web/src/server/roles-migrate.ts` makes of a `subagent` item writes
+/// the same helper file the item did: migrating changes nothing the agent sees.
+#[test]
+fn a_migrated_item_is_the_same_helper_file_for_claude() {
+    let definition = json!({ "description": "Reads diffs.", "instructions": "Read it.\n\n- then say so\n",
+                             "model": "opus", "tools": ["Read", "Bash(git diff*)"] });
+    for (definition, role) in [
+        (
+            definition.clone(),
+            json!({ "model": { "claude": "opus" }, "tools": { "allow": ["Read", "Bash(git diff*)"] } }),
+        ),
+        (
+            json!({ "description": "Reads diffs.", "instructions": "Read it.\n\n- then say so\n" }),
+            json!({}),
+        ),
+    ] {
+        let set = parse_plugin_set(&json!({
+            "v": 1,
+            "items": [{ "id": "i1", "kind": "subagent", "name": "diff-reader", "version": 1, "definition": definition }],
+            "machine": { "claude": { "items": ["i1"] } }, "projects": {},
+        }))
+        .unwrap();
+        let before = gen::build(
+            "claude",
+            &set,
+            set.entry("claude", None).unwrap(),
+            &ctx(),
+            Path::new("/g"),
+        );
+
+        let mut doc = json!({ "schema": 1, "id": "diff-reader", "name": "Diff reader", "cli": "claude", "access": "full",
+                              "purpose": "Reads diffs.", "instructions": "Read it.\n\n- then say so\n" });
+        for (k, v) in role.as_object().unwrap() {
+            doc[k] = v.clone();
+        }
+        let rs = tmuxedo_protocol::role_set::parse_role_set(&json!({
+            "v": 1, "roles": [role_entry("r1", doc)], "machine": ["r1"], "projects": {},
+        }))
+        .unwrap();
+        let empty =
+            parse_plugin_set(&json!({ "v": 1, "items": [], "machine": { "claude": { "items": [] } }, "projects": {} }))
+                .unwrap();
+        let after = helpers_for("claude", &empty, &rs, Path::new("/g"));
+        assert_eq!(
+            before.files["plugin/agents/diff-reader.md"],
+            after.files["plugin/agents/diff-reader.md"]
+        );
+        assert_eq!(before.argv, after.argv);
     }
+}
+
+#[test]
+fn a_helpers_delegates_and_limits_are_reported_where_they_do_not_reach() {
+    let rs = tmuxedo_protocol::role_set::parse_role_set(&json!({
+        "v": 1,
+        "roles": [
+            role_entry("a", json!({ "schema": 1, "id": "lead", "name": "Lead", "access": "full", "delegates": ["mate"], "limits": { "max_depth": 1 } })),
+            role_entry("b", json!({ "schema": 1, "id": "mate", "name": "Mate", "access": "full", "delegates": ["judge"] })),
+            role_entry("builtin:judge", json!({ "schema": 1, "id": "judge", "name": "Judge" })),
+        ],
+        "machine": ["a", "b", "builtin:judge"], "projects": {},
+    }))
+    .unwrap();
+    let set = parse_plugin_set(&json!({ "v": 1, "items": [], "machine": { "claude": { "items": [] }, "codex": { "items": [] } }, "projects": {} })).unwrap();
+    // Claude's helpers start no helpers of their own.
+    let b = helpers_for("claude", &set, &rs, Path::new("/g"));
+    assert_eq!(role_row(&b, "lead")["notApplied"], json!(["delegates", "limits"]));
+    // Codex's can, but only ones it was told of: a built-in is not, outside a role's pane.
+    let b = helpers_for("codex", &set, &rs, Path::new("/g"));
+    assert_eq!(role_row(&b, "lead")["notApplied"], json!(["limits"]),);
+    assert_eq!(role_row(&b, "mate")["notApplied"], json!(["delegates"]));
 }
 
 #[test]

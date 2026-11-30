@@ -147,13 +147,7 @@ pub fn pick_victim(usages: &[(String, u64)]) -> Option<(String, u64)> {
 }
 
 pub fn page_size() -> u64 {
-    // SAFETY: sysconf is always safe to call.
-    let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if p > 0 {
-        p as u64
-    } else {
-        4096
-    }
+    crate::platform::page_size().unwrap_or(4096)
 }
 
 /// What one check decided to stop.

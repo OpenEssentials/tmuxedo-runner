@@ -61,6 +61,9 @@ pub struct CState {
     pub pending: BTreeMap<u64, String>,
     /// The server's turn id while a turn runs.
     pub turn: Option<String>,
+    /// The last turn that ended: a word about it that comes late (the answer to `turn/start`
+    /// after a turn that failed at once) does not make it the running turn again.
+    pub ended: Option<String>,
     /// A message waiting for the thread (never written to disk: it is not masked).
     #[serde(skip)]
     pub waiting: Option<String>,
@@ -76,6 +79,10 @@ pub struct CState {
     pub asked: Vec<(Value, String)>,
     #[serde(skip)]
     pub now_ms: u64,
+    /// The thread's token use as `thread/tokenUsage/updated` last told it (`total`): the
+    /// published schema (Codex 0.167) has no usage on the turn itself.
+    #[serde(skip)]
+    pub usage: Option<Value>,
 }
 
 /// A decision the server asks for.
@@ -165,6 +172,73 @@ fn changes_of(item: &Value) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// A file change's diff as `(old side, new side, first changed line)`. A unified diff
+/// (`@@` hunks, `+`/`-`/space lines, git headers) is split line by line: context on both
+/// sides, `-` on the old, `+` on the new; hunks follow each other with nothing between.
+/// Anything else is the file's text: the old side of a delete, else the new side.
+pub(crate) fn split_patch(kind: &str, diff: &str) -> (String, String, Option<u64>) {
+    const HEADERS: [&str; 9] = [
+        "diff --git",
+        "index ",
+        "--- ",
+        "+++ ",
+        "new file mode",
+        "deleted file mode",
+        "similarity",
+        "rename ",
+        "\\",
+    ];
+    let lines: Vec<&str> = diff.lines().collect();
+    let unified = !lines.is_empty()
+        && lines.iter().all(|l| {
+            l.is_empty()
+                || l.starts_with("@@")
+                || l.starts_with('+')
+                || l.starts_with('-')
+                || l.starts_with(' ')
+                || HEADERS.iter().any(|h| l.starts_with(h))
+        })
+        && lines
+            .iter()
+            .any(|l| l.starts_with("@@") || l.starts_with('+') || l.starts_with('-'));
+    if !unified {
+        return match kind {
+            "delete" => (diff.to_string(), String::new(), None),
+            _ => (String::new(), diff.to_string(), None),
+        };
+    }
+    let (mut old, mut new, mut line) = (String::new(), String::new(), None);
+    for l in lines {
+        if HEADERS.iter().any(|h| l.starts_with(h)) {
+            continue;
+        }
+        if let Some(h) = l.strip_prefix("@@") {
+            // `@@ -a,b +c,d @@`: the new side's start, from the first hunk.
+            if line.is_none() {
+                line = h
+                    .split_whitespace()
+                    .find_map(|w| w.strip_prefix('+'))
+                    .and_then(|w| w.split(',').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .filter(|n| *n > 0);
+            }
+        } else if let Some(t) = l.strip_prefix('+') {
+            new.push_str(t);
+            new.push('\n');
+        } else if let Some(t) = l.strip_prefix('-') {
+            old.push_str(t);
+            old.push('\n');
+        } else {
+            let t = l.strip_prefix(' ').unwrap_or(l);
+            old.push_str(t);
+            old.push('\n');
+            new.push_str(t);
+            new.push('\n');
+        }
+    }
+    (old, new, line)
+}
+
 fn done(tool_id: String, status: &str, raw: &str, exit_code: Option<i64>, duration_ms: Option<u64>) -> ChatBody {
     ChatBody::ToolDone {
         tool_id,
@@ -241,7 +315,7 @@ impl CState {
 
     /// The server named the running turn (an interrupt asked for before that goes out now).
     fn turn_known(&mut self, t: &str, out: &mut Out) {
-        if t.is_empty() || self.turn.is_some() {
+        if t.is_empty() || self.turn.is_some() || self.ended.as_deref() == Some(t) {
             return;
         }
         self.turn = Some(cut(t, 200));
@@ -431,6 +505,7 @@ impl CState {
                 out.emits
                     .extend(self.close_open(if status == "failed" { "failed" } else { "cancelled" }));
                 self.turn = None;
+                self.ended = Some(cut(s(turn, "id"), 200)).filter(|t| !t.is_empty());
                 self.interrupting = false;
                 self.think_start = None;
                 self.asked.clear();
@@ -443,7 +518,8 @@ impl CState {
                         .get("usage")
                         .or_else(|| p.get("usage"))
                         .filter(|u| u.is_object())
-                        .cloned(),
+                        .cloned()
+                        .or_else(|| self.usage.take()),
                 }));
             }
             "error" => {
@@ -478,9 +554,14 @@ impl CState {
                 }
             }
             // Known and not shown (yet): progress the events above already carry.
+            "thread/tokenUsage/updated" => {
+                let total = &p["tokenUsage"]["total"];
+                if total.is_object() && total.to_string().len() <= 4096 {
+                    self.usage = Some(total.clone());
+                }
+            }
             "thread/started"
             | "thread/status/changed"
-            | "thread/tokenUsage/updated"
             | "turn/diff/updated"
             | "turn/plan/updated"
             | "account/rateLimits/updated" => {}
@@ -550,17 +631,19 @@ impl CState {
             subject: facts.subject,
             variant: facts.variant.map(str::to_owned),
         }));
-        for (path, _, diff) in changes.into_iter().filter(|c| !c.2.is_empty()).take(20) {
-            // Codex gives a unified diff, not the old and new text: it is shown as the new side.
+        for (path, kind, diff) in changes.into_iter().filter(|c| !c.2.is_empty()).take(20) {
+            // Codex gives a unified diff, not the old and new text: split into the two sides, so
+            // every client draws it as it draws any edit (a new file has no old side).
+            let (old_text, new_text, line) = split_patch(&kind, &diff);
             out.emits.push(top(ChatBody::ToolUpdated {
                 tool_id: id.to_string(),
                 status: "in_progress".into(),
                 output: None,
                 diff: Some(Diff {
                     path,
-                    old_text: String::new(),
-                    new_text: cut(&diff, 64 * 1024),
-                    line: None,
+                    old_text: cut(&old_text, 64 * 1024),
+                    new_text: cut(&new_text, 64 * 1024),
+                    line,
                 }),
             }));
         }
@@ -684,6 +767,13 @@ impl CState {
             Some(_) => &["allow_once", "deny"],
             None => &["allow_once", "allow_session", "deny"],
         };
+        let risk_class = match input["paths"].as_array() {
+            Some(paths) => paths
+                .iter()
+                .filter_map(Value::as_str)
+                .find_map(|p| super::claude::risk_class("Edit", &json!({ "file_path": p }), cwd)),
+            None => super::claude::risk_class(tool, &input, cwd),
+        };
         NeedsItem {
             id: id.to_string(),
             kind: "permission".into(),
@@ -695,6 +785,7 @@ impl CState {
             why: why
                 .map(str::to_owned)
                 .or_else(|| Some(cut(s(&ask.params, "reason"), 500)).filter(|r| !r.is_empty())),
+            risk_class,
             questions: vec![],
             markdown: None,
             expires_at: expires_at.to_string(),

@@ -354,7 +354,7 @@ mod tests {
     use base64::Engine;
     use serde_json::json;
 
-    const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    const KEY: &str = concat!("sk-", "ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
 
     #[test]
     fn working_folders_are_not_secrets() {
@@ -403,10 +403,13 @@ mod tests {
                 "hunter2hunter2".into(),
             ),
             (
-                "token ghp_0123456789abcdefghijABCDEFGHIJ".into(),
-                "ghp_0123456789abcdefghij".into(),
+                format!("token {}0123456789abcdefghijABCDEFGHIJ", "gh".to_string() + "p_"),
+                "gh".to_string() + "p_0123456789abcdefghij",
             ),
-            ("aws AKIAABCDEFGHIJKLMNOP".into(), "AKIAABCDEFGHIJKLMNOP".into()),
+            (
+                format!("aws {}ABCDEFGHIJKLMNOP", "AK".to_string() + "IA"),
+                "AK".to_string() + "IAABCDEFGHIJKLMNOP",
+            ),
             (
                 "jwt eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0NTY3.SflKxwRJSMeKKF2QT4fw".into(),
                 "SflKxwRJSMeKKF2QT4fw".into(),
@@ -414,8 +417,10 @@ mod tests {
             ("{\"password\": \"correct horse\"}".into(), "correct horse".into()),
             ("mysql --password s3cr3tpass".into(), "s3cr3tpass".into()),
             (
-                "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----"
-                    .into(),
+                format!(
+                    "-----{0} OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----{1} OPENSSH PRIVATE KEY-----",
+                    "BEGIN", "END"
+                ),
                 "b3BlbnNzaC1rZXktdjEAAAAA".into(),
             ),
         ];

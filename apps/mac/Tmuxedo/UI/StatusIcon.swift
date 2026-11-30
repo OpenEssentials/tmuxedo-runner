@@ -8,12 +8,19 @@ import SwiftUI
 /// a hosting view would otherwise swallow it and the menu would never open.
 struct StatusIcon: View {
     let display: Display
+    /// "Watched by Ada" while someone watches a live stream: a red dot on the icon.
+    var watchedBy: String? = nil
     var body: some View {
         HStack(spacing: 2) { icon }
             .foregroundStyle(tint)
+            .overlay(alignment: .topTrailing) {
+                if watchedBy != nil {
+                    Circle().fill(.red).frame(width: 6, height: 6).offset(x: 2, y: -1)
+                }
+            }
             .padding(.horizontal, 3)
             .allowsHitTesting(false)
-            .accessibilityLabel(display.sentence)
+            .accessibilityLabel(display.sentence(watchedBy: watchedBy))
     }
 
     @ViewBuilder

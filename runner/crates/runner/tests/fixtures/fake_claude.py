@@ -43,7 +43,10 @@ Terminal mode (no -p): calls the SessionStart hook with the session id from
 --continue (source resume) or a new one (source startup), then waits for
 lines: "busy" (UserPromptSubmit), "done" (Stop), "say TEXT" (a whole turn:
 UserPromptSubmit, the answer "You said TEXT", Stop), "orgoff" (prints the
-organization message), "bye" (SessionEnd, then exits).
+organization message), "bye" (SessionEnd, then exits). With
+$FAKE_TUI_FULLSCREEN set it draws on the alternate screen and each turn
+scrolls a screenful past (the answer is drawn, then scrolls off: only the
+transcript keeps it).
 
 The transcript (only when $FAKE_LOG is set, so nothing is written under a
 real home): like Claude Code, the conversation is kept as JSON lines in
@@ -53,7 +56,8 @@ hook names it (`transcript_path`). As Claude Code does, `-p --resume <id>`
 without that file fails ("No conversation found with session ID: <id>"), and
 `--session-id <id>` with it fails ("Session ID <id> is already in use").
 
-Every start appends its argv to $FAKE_LOG/argv.log (one JSON array a line).
+Every start appends its argv to $FAKE_LOG/argv.log (one JSON array a line),
+and the claude.ai connector switch it was given to $FAKE_LOG/connectors.log.
 """
 import base64
 import json
@@ -71,6 +75,8 @@ log_dir = os.environ.get("FAKE_LOG")
 if log_dir:
     with open(os.path.join(log_dir, "argv.log"), "a") as f:
         f.write(json.dumps(argv) + "\n")
+    with open(os.path.join(log_dir, "connectors.log"), "a") as f:
+        f.write(os.environ.get("ENABLE_CLAUDEAI_MCP_SERVERS", "-") + "\n")
 
 
 def arg(name):
@@ -173,6 +179,11 @@ if "-p" not in argv:
     # the last one this fake started; neither starts a new one, as Claude Code does.
     last = os.path.join(log_dir, "last-session") if log_dir else None
     source = "resume"
+    # $FAKE_TUI_FULLSCREEN: draws on the alternate screen, as Claude Code's fullscreen mode
+    # does, and each turn scrolls a screenful past, so the screen never holds the conversation.
+    fullscreen = bool(os.environ.get("FAKE_TUI_FULLSCREEN"))
+    if fullscreen:
+        print("\033[?1049h\033[H", end="", flush=True)
     if arg("--resume"):
         print(f"FAKE TUI resumed {session}", flush=True)
     elif arg("--session-id"):
@@ -194,7 +205,8 @@ if "-p" not in argv:
     hook("SessionStart", {"source": source})
     print("prompt> ", end="", flush=True)
     for line in sys.stdin:
-        line = line.strip()
+        # A pasted prompt (`agent prompt` pastes it) arrives between bracketed-paste marks.
+        line = line.replace("\033[200~", "").replace("\033[201~", "").strip()
         if line == "bye":
             # /exit: Claude Code says the session ended, then exits.
             hook("SessionEnd", {"reason": "prompt_input_exit"})
@@ -212,6 +224,10 @@ if "-p" not in argv:
             hook("UserPromptSubmit", {"prompt": line[4:]})
             record_answer("You said " + line[4:])
             hook("Stop", {})
+            if fullscreen:
+                # The answer is drawn, then scrolls off the alternate screen.
+                print("You said " + line[4:], flush=True)
+                print("\n".join(f"redraw {i}" for i in range(60)), flush=True)
             print("FAKE TUI said", flush=True)
         elif line == "orgoff":
             print("Your organization has disabled Claude subscription access for Claude Code", flush=True)
@@ -248,8 +264,19 @@ if arg("--resume") and log_dir and not has_conversation():
 if arg("--session-id") and has_conversation():
     print(f"Error: Session ID {session} is already in use.", file=sys.stderr, flush=True)
     sys.exit(1)
-out({"type": "system", "subtype": "init", "session_id": session, "model": "fake-opus",
-     "cwd": os.getcwd(), "permissionMode": mode, "tools": ["Bash", "Write"]})
+# Like Claude Code in stream-json input mode, `system/init` comes once the first message has
+# been read, not at start: a fake that printed it on start raced the runner's own
+# message.user / turn.started, so agent.ready landed before or after them by timing.
+init_sent = False
+
+
+def init():
+    global init_sent
+    if init_sent:
+        return
+    init_sent = True
+    out({"type": "system", "subtype": "init", "session_id": session, "model": arg("--model") or "fake-opus",
+         "cwd": os.getcwd(), "permissionMode": mode, "tools": ["Bash", "Write"]})
 
 
 def new_id(prefix):
@@ -309,6 +336,7 @@ for line in sys.stdin:
     if not line:
         continue
     msg = json.loads(line)
+    init()
     content = msg["message"]["content"]
     text = content if isinstance(content, str) else "".join(b.get("text", "") for b in content)
     record_prompt(text)
@@ -507,7 +535,7 @@ for line in sys.stdin:
     elif cmd == "write":
         name = words[1] if len(words) > 1 else "notes.md"
         path = os.path.join(os.getcwd(), name)
-        body = "KEY=sk-ant-api03-notreallyakey000000000000000\n" if name.endswith(".env") else "# Notes\n"
+        body = "KEY=sk-" "ant-api03-notreallyakey000000000000000\n" if name.endswith(".env") else "# Notes\n"
         tid = tool_use("Write", {"file_path": path, "content": body})
         blocked = guard("Write", {"file_path": path, "content": body})
         if blocked:

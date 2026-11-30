@@ -129,6 +129,19 @@ fn a_whole_turn_from_the_fixture() {
     assert_eq!(events[5]["name"], "Edit");
     assert_eq!(events[5]["locations"].as_array().unwrap().len(), 2);
     assert_eq!(events[6]["diff"]["path"], "/work/src/lib.rs");
+    // The unified diff arrives as the two sides, as any edit does.
+    assert_eq!(
+        (
+            &events[6]["diff"]["oldText"],
+            &events[6]["diff"]["newText"],
+            &events[6]["diff"]["line"]
+        ),
+        (&json!("old\n"), &json!("new\n"), &json!(1))
+    );
+    assert_eq!(
+        (&events[7]["diff"]["oldText"], &events[7]["diff"]["newText"]),
+        (&json!(""), &json!("notes\n"))
+    );
     assert_eq!(asks[1].1.title, "Edit `/work/src/lib.rs` and 1 more");
     assert_eq!(
         events[9]["files"],
@@ -296,4 +309,196 @@ fn an_old_cli_gets_no_chat_and_an_unknown_version_is_not_refused() {
     assert!(!old(Some("0.170.0-alpha.2"), "0.160.0"));
     assert!(!old(None, "0.160.0"));
     assert!(!old(Some("0.1.0"), ""));
+}
+
+#[test]
+fn a_turn_that_ends_before_its_answer_is_not_running_again() {
+    // A turn that fails at once: `turn/completed` can come before the answer to `turn/start`.
+    let mut c = opened();
+    let start = parse(&c.send("fail"));
+    assert_eq!(start[0]["method"], "turn/start");
+    let o = c.line(&json!({ "method": "turn/completed", "params": {
+        "threadId": "thr_01", "turn": { "id": "turn_1", "status": "failed", "error": { "message": "overloaded" } } } }));
+    assert!(o
+        .emits
+        .iter()
+        .any(|e| matches!(&e.body, ChatBody::TurnDone { status, .. } if status == "failed")));
+    c.line(&json!({ "id": start[0]["id"], "result": { "turn": { "id": "turn_1" } } }));
+    assert_eq!(c.turn, None);
+    // The next turn is the one that is named, and the one a stop goes to.
+    c.send("again");
+    c.line(&json!({ "method": "turn/started", "params": { "threadId": "thr_01", "turn": { "id": "turn_2" } } }));
+    assert_eq!(c.turn.as_deref(), Some("turn_2"));
+    let w = parse(&c.interrupt());
+    assert_eq!(w[0]["params"]["turnId"], "turn_2");
+}
+
+#[test]
+fn a_unified_diff_splits_into_its_two_sides() {
+    let patch = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -3,3 +3,3 @@ fn x\n keep\n-gone\n+here\n@@ -20,1 +20,2 @@\n tail\n+more\n\\ No newline at end of file\n";
+    let (old, new, line) = split_patch("update", patch);
+    assert_eq!(old, "keep\ngone\ntail\n");
+    assert_eq!(new, "keep\nhere\ntail\nmore\n");
+    assert_eq!(line, Some(3));
+    // Not a diff: the file's own text, on the side its change says.
+    assert_eq!(
+        split_patch("add", "hello\nworld"),
+        (String::new(), "hello\nworld".into(), None)
+    );
+    assert_eq!(split_patch("delete", "bye"), ("bye".into(), String::new(), None));
+    // A new file given as `+` lines.
+    assert_eq!(split_patch("add", "+a\n+b\n"), (String::new(), "a\nb\n".into(), None));
+}
+
+// ── The fixture and the translator's own lines against Codex's published schema ──
+//
+// `tests/fixtures/codex/app-server-schema/schema.json` is the bundle written by
+// `codex app-server generate-json-schema --out DIR` (`codex_app_server_protocol.schemas.json`,
+// the version in `VERSION` next to it; regenerating needs no sign-in). Without the file this
+// test says so and passes: the translator tests above do not depend on it.
+
+const SCHEMA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/codex/app-server-schema");
+
+/// A validator for one definition of the bundle (`v2/ThreadStartResponse` reaches into `definitions.v2`).
+fn definition(bundle: &Value, path: &str) -> jsonschema::Validator {
+    let pointer = path.split('/').collect::<Vec<_>>().join("/");
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$ref": format!("#/definitions/{pointer}"),
+        "definitions": bundle["definitions"],
+    });
+    jsonschema::validator_for(&schema).unwrap_or_else(|e| panic!("{path} compiles: {e}"))
+}
+
+/// A request or notification checked against its own method's entry of `root` (`ServerRequest`,
+/// …): the method must be one Codex has, and the params its params (precise errors, not "no oneOf").
+fn check_rpc(bundle: &Value, root: &str, what: &str, v: &Value, bad: &mut Vec<String>) {
+    let method = v["method"].as_str().unwrap_or("");
+    let variants = bundle["definitions"][root]["oneOf"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let Some(variant) = variants.iter().find(|x| {
+        x["properties"]["method"]["enum"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|m| m == method))
+    }) else {
+        bad.push(format!("{what}: Codex has no {root} `{method}`"));
+        return;
+    };
+    let mut schema = variant.clone();
+    schema["$schema"] = json!("http://json-schema.org/draft-07/schema#");
+    schema["definitions"] = bundle["definitions"].clone();
+    let validator = jsonschema::validator_for(&schema).unwrap_or_else(|e| panic!("{root} {method} compiles: {e}"));
+    let errors: Vec<String> = validator
+        .iter_errors(v)
+        .take(4)
+        .map(|e| format!("at {}: {e}", e.instance_path()))
+        .collect();
+    if !errors.is_empty() {
+        bad.push(format!("{what} ({method}):\n    {}", errors.join("\n    ")));
+    }
+}
+
+fn check(bundle: &Value, path: &str, what: &str, v: &Value, bad: &mut Vec<String>) {
+    let validator = definition(bundle, path);
+    let errors: Vec<String> = validator
+        .iter_errors(v)
+        .take(4)
+        .map(|e| format!("at {}: {e}", e.instance_path()))
+        .collect();
+    if !errors.is_empty() {
+        bad.push(format!(
+            "{what} is not a {path}: {}\n    {}",
+            one_line(&v.to_string(), 200),
+            errors.join("\n    ")
+        ));
+    }
+}
+
+#[test]
+fn the_fixture_and_what_the_translator_writes_match_codexs_schema() {
+    let Ok(text) = std::fs::read_to_string(format!("{SCHEMA_DIR}/schema.json")) else {
+        eprintln!("skipped: no Codex app-server schema in {SCHEMA_DIR} (codex app-server generate-json-schema)");
+        return;
+    };
+    let version = std::fs::read_to_string(format!("{SCHEMA_DIR}/VERSION")).unwrap_or_default();
+    assert!(
+        !version.trim().is_empty(),
+        "the schema's Codex version is kept beside it"
+    );
+    let bundle: Value = serde_json::from_str(&text).expect("the schema is JSON");
+    let mut bad = vec![];
+
+    // Drive the translator through the fixture, answering each approval, and keep what it wrote.
+    let mut c = CState::default();
+    let mut writes = vec![c.begin(None, "/work", Some("untrusted"), "1.0.0")];
+    writes.extend(c.send("fix the test"));
+    // Our request ids → the method they asked, to know which response schema a result is.
+    let mut asked: BTreeMap<u64, String> = BTreeMap::new();
+    let mut theirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut i = 0;
+    let note = |writes: &[Vec<u8>], asked: &mut BTreeMap<u64, String>| {
+        for w in parse(writes) {
+            if let (Some(id), Some(m)) = (w["id"].as_u64(), w["method"].as_str()) {
+                asked.insert(id, m.to_string());
+            }
+        }
+    };
+    note(&writes, &mut asked);
+    for line in TURN.lines() {
+        i += 1;
+        let v: Value = serde_json::from_str(line).unwrap();
+        let what = format!("fixture line {i}");
+        match (v.get("method").and_then(Value::as_str), v.get("id")) {
+            (Some(m), Some(id)) => {
+                check_rpc(&bundle, "ServerRequest", &what, &v, &mut bad);
+                theirs.insert(id.to_string(), m.to_string());
+            }
+            (Some(_), None) => check_rpc(&bundle, "ServerNotification", &what, &v, &mut bad),
+            (None, Some(id)) => {
+                let def = match asked.get(&id.as_u64().unwrap_or(0)).map(String::as_str) {
+                    Some("initialize") => "InitializeResponse",
+                    Some("thread/start") => "v2/ThreadStartResponse",
+                    Some("thread/resume") => "v2/ThreadResumeResponse",
+                    Some("turn/start") => "v2/TurnStartResponse",
+                    Some("turn/interrupt") => "v2/TurnInterruptResponse",
+                    other => panic!("{what}: a response to {other:?}"),
+                };
+                check(&bundle, def, &what, &v["result"], &mut bad);
+            }
+            (None, None) => panic!("{what} is neither"),
+        }
+        let o = c.line(&v);
+        let mut out = o.writes;
+        for ask in &o.asks {
+            c.opened(ask);
+            out.extend(c.answer_one(&ask.rpc, "accept"));
+        }
+        note(&out, &mut asked);
+        writes.extend(out);
+    }
+    writes.extend(c.interrupt());
+    note(&writes, &mut asked);
+
+    let mut answered = 0;
+    for (n, w) in parse(&writes).into_iter().enumerate() {
+        let what = format!("write {}", n + 1);
+        match (w.get("method").and_then(Value::as_str), w.get("id")) {
+            (Some(_), Some(_)) => check_rpc(&bundle, "ClientRequest", &what, &w, &mut bad),
+            (Some(_), None) => check_rpc(&bundle, "ClientNotification", &what, &w, &mut bad),
+            (None, Some(id)) => {
+                answered += 1;
+                let def = match theirs.get(&id.to_string()).map(String::as_str) {
+                    Some("item/commandExecution/requestApproval") => "CommandExecutionRequestApprovalResponse",
+                    Some("item/fileChange/requestApproval") => "FileChangeRequestApprovalResponse",
+                    other => panic!("{what}: an answer to {other:?}"),
+                };
+                check(&bundle, def, &what, &w["result"], &mut bad);
+            }
+            (None, None) => panic!("{what} is neither"),
+        }
+    }
+    assert_eq!(answered, 2, "both approvals were answered");
+    assert!(bad.is_empty(), "against Codex {}:\n{}", version.trim(), bad.join("\n"));
 }

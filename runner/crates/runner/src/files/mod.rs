@@ -163,8 +163,7 @@ pub fn prepare_root(root: &Path) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn set_mode(p: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+    let _ = crate::platform::set_mode(p, mode);
 }
 
 // ── projects ───────────────────────────────────────────────────────────
@@ -396,24 +395,13 @@ impl Limits {
 
 /// (free bytes for an unprivileged user, total bytes) of the filesystem holding `p`.
 pub fn statvfs(p: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: c is a valid C string and s a valid out-pointer.
-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return None;
-    }
-    let frsize = if s.f_frsize > 0 {
-        s.f_frsize as u64
-    } else {
-        s.f_bsize as u64
-    };
-    Some((s.f_bavail as u64 * frsize, s.f_blocks as u64 * frsize))
+    crate::platform::disk_space(p)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::fs::PermissionsExt;
 
     #[test]
     fn remotes_normalise() {
@@ -480,12 +468,11 @@ mod tests {
             "nothing is created inside the repository"
         );
         // A symlink from outside into the repository is refused by its real path.
-        std::os::unix::fs::symlink(t.path().join("repo"), t.path().join("link")).unwrap();
+        crate::platform::fs::symlink(t.path().join("repo"), t.path().join("link")).unwrap();
         std::fs::create_dir_all(t.path().join("repo/files")).unwrap();
         let e = prepare_root(&t.path().join("link/files")).unwrap_err();
         assert!(e.contains("git work tree"), "{e}");
         let ok = prepare_root(&t.path().join("data/tmuxedo/files")).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&ok).unwrap().permissions().mode() & 0o777, 0o700);
         assert!(prepare_root(Path::new("relative/files")).is_err());
     }

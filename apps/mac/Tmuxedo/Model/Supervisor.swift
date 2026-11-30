@@ -33,6 +33,10 @@ struct LaunchSpec: Equatable {
             "TMUXEDO_SERVER": server,
             "TMUXEDO_RUNNER_TOKEN": token,
             "TMUXEDO_LAUNCHED_BY": "tmuxedo.app",
+            // Window share: this app captures the windows and hands them over live.sock (LiveProvider).
+            "TMUXEDO_LIVE_WINDOWS": "1",
+            // Devices: booted iOS Simulators (simctl) and Android emulators/phones (adb) when installed.
+            "TMUXEDO_LIVE_DEVICES": "1",
         ]
         if let user = ProcessInfo.processInfo.environment["USER"] { env["USER"] = user }
         if let shell = ProcessInfo.processInfo.environment["SHELL"] { env["SHELL"] = shell }
@@ -173,16 +177,24 @@ final class Supervisor: ObservableObject {
     }
 
     @Published private(set) var display: Display = .notPaired
-    @Published private(set) var log: [LogLine] = []
     @Published private(set) var signedProofs = 0
     @Published private(set) var restarts = 0
+    /// "Watched by Ada" / "Controlled by Ada" while someone watches a live stream of this
+    /// Mac (the runner's `live:` lines, docs/design/live-view.md §8); nil when nobody does.
+    @Published private(set) var watchedBy: String?
+    /// The runner's log and the local attach log. NOT published here: a busy runner writes
+    /// thousands of lines a second, and every view observing the Supervisor (the whole
+    /// dashboard, the menu) would re-render per line. Only the log views observe this.
+    let runnerLog: RunnerLog
+    /// Every line so far, newest last (including lines the views will see at the next flush).
+    var log: [LogLine] { runnerLog.entries }
     /// The local attach log: every remote attach and decision the runner reported (newest last).
-    @Published private(set) var remoteLog: [LogLine] = []
+    var remoteLog: [LogLine] { runnerLog.remoteEntries }
     /// The account and machine tmuxedo connected this runner as (`welcomed as machine M (user U, …)`).
     var onWelcome: ((_ machineId: String, _ userId: String) -> Void)?
 
     static let exitNoRestart: Int32 = 78
-    static let maxLog = 2000
+    static let maxLog = RunnerLog.maxLines
     static let healthyRun: TimeInterval = 60
 
     private let launcher: ProcessLauncher
@@ -196,7 +208,6 @@ final class Supervisor: ObservableObject {
     private var attempt = 0
     private var backoff = Backoff()
     private var startedAt: Date?
-    private var nextLine = 0
     private var generation = 0
     var onLine: ((String) -> Void)?
     /// Whether the Mac is still paired when the runner stops (Unpair and the kill switch stop it).
@@ -219,11 +230,19 @@ final class Supervisor: ObservableObject {
          schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, f in
              DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { f() } }
          },
+         logSchedule: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)? = nil,
          makeSpec: @escaping () -> Result<(LaunchSpec, SignerEndpoint?), SupervisorError>) {
         self.launcher = launcher
         self.makeSpec = makeSpec
         self.now = now
         self.schedule = schedule
+        // The log's flushes have their own clock (`logSchedule`), so the restart schedule
+        // a test inspects holds only restarts.
+        if let logSchedule {
+            runnerLog = RunnerLog(now: now, schedule: logSchedule)
+        } else {
+            runnerLog = RunnerLog(now: now)
+        }
     }
 
     var isRunning: Bool { process != nil }
@@ -284,8 +303,11 @@ final class Supervisor: ObservableObject {
             let gen = generation
             do {
                 // The main queue is FIFO: every line lands before the exit that follows it.
+                // Lines that arrive together share one hop (LineInbox), not one hop each.
+                let inbox = LineInbox()
                 process = try launcher.launch(spec, line: { [weak self] l in
-                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.runnerLine(l) } }
+                    guard inbox.put(l) else { return }
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.runnerLines(inbox.take()) } }
                 }, exit: { [weak self] code in
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.exited(code, generation: gen) } }
                 })
@@ -298,6 +320,12 @@ final class Supervisor: ObservableObject {
                 scheduleRestart(after: error.localizedDescription)
             }
         }
+    }
+
+    /// Each line is still parsed on its own (state, proofs, the attach log); only the
+    /// log's publishing is batched (RunnerLog).
+    private func runnerLines(_ batch: [String]) {
+        for l in batch { runnerLine(l) }
     }
 
     private func runnerLine(_ raw: String) {
@@ -315,17 +343,31 @@ final class Supervisor: ObservableObject {
             signedProofs += 1
         } else if t.hasPrefix("remote attach:") || t.hasPrefix("remote decision") || t.hasPrefix("remote control")
                     || t.hasPrefix("refused ") {
-            nextLine += 1
-            remoteLog.append(LogLine(id: nextLine, at: now(), text: text, kind: LogKind.classify(text, isError: false)))
-            if remoteLog.count > 500 { remoteLog.removeFirst(remoteLog.count - 500) }
+            runnerLog.appendRemote(text, kind: LogKind.classify(text, isError: false))
         }
         if let (m, u) = Self.parseWelcome(text) { onWelcome?(m, u) }
+        if let w = Self.parseWatched(text) {
+            watchedBy = w.isEmpty ? nil : w
+            runnerLog.appendRemote(text, kind: .security)
+        } else if t.hasPrefix("gateway disconnected") {
+            watchedBy = nil
+        }
+    }
+
+    /// `live: Watched by Ada` → "Watched by Ada"; `live: no one is watching` → "";
+    /// any other line → nil.
+    nonisolated static func parseWatched(_ line: String) -> String? {
+        guard line.hasPrefix("live: ") else { return nil }
+        let rest = String(line.dropFirst("live: ".count))
+        if rest == "no one is watching" { return "" }
+        return rest.hasPrefix("Watched by ") || rest.hasPrefix("Controlled by ") ? rest : nil
     }
 
     private var lastFatal: String?
 
     private func exited(_ code: Int32, generation gen: Int) {
         process = nil
+        watchedBy = nil
         signer?.stop()
         signer = nil
         let ran = startedAt.map { now().timeIntervalSince($0) } ?? 0
@@ -403,21 +445,12 @@ final class Supervisor: ObservableObject {
     }
 
     private func append(_ text: String, kind: LogKind) {
-        nextLine += 1
-        log.append(LogLine(id: nextLine, at: now(), text: text, kind: kind))
-        if log.count > Self.maxLog { log.removeFirst(log.count - Self.maxLog) }
+        runnerLog.append(text, kind: kind)
     }
 
-    func clearLog() { log.removeAll() }
+    func clearLog() { runnerLog.clear() }
 
-    static let clock: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        return f
-    }()
-    var logText: String {
-        log.map { "\(Self.clock.string(from: $0.at)) \($0.text)" }.joined(separator: "\n")
-    }
+    var logText: String { runnerLog.text }
 }
 
 enum SupervisorError: Error, Equatable {

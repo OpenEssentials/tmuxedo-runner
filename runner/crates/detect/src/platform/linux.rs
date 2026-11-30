@@ -1,7 +1,8 @@
 //! Linux: everything from `/proc` (docs/design/agent-detection.md §12).
 
-use super::{Job, Process};
+use super::{Job, JobCache, Process, FULL_SCAN_EVERY};
 use std::path::PathBuf;
+use std::time::Instant;
 
 /// A `/proc` tree; tests point it at a fake one.
 #[derive(Debug, Clone)]
@@ -58,26 +59,111 @@ impl Procfs {
 
     pub fn foreground_job(&self, shell_pid: u32) -> Option<Job> {
         let pgid = self.foreground_pgid(shell_pid)?;
-        let mut processes = vec![];
+        self.job(pgid, self.scan(pgid)?)
+    }
+
+    /// Every process in group `pgid`, with its `comm`: one `stat` read per
+    /// process on the machine (a thousand or more on a busy one).
+    fn scan(&self, pgid: u32) -> Option<Vec<(u32, String)>> {
+        let mut members = vec![];
         for entry in std::fs::read_dir(&self.root).ok()?.flatten() {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
                 continue;
             };
             // The process may be gone by now, or not a well-formed stat: skip it.
-            let Some(stat) = self.stat(pid) else { continue };
-            let Some((name, fields)) = parse_stat(&stat) else {
-                continue;
-            };
-            if pid_field(&fields, 2) == Some(pgid) {
-                processes.push(Process {
-                    pid,
-                    name,
-                    argv: self.argv(pid),
-                });
+            if let Some(name) = self.member(pid, pgid) {
+                members.push((pid, name));
             }
         }
+        Some(members)
+    }
+
+    /// `comm` of `pid` when it is in group `pgid`.
+    fn member(&self, pid: u32, pgid: u32) -> Option<String> {
+        let stat = self.stat(pid)?;
+        let (name, fields) = parse_stat(&stat)?;
+        (pid_field(&fields, 2) == Some(pgid)).then_some(name)
+    }
+
+    /// The children of every thread of `pid` (`/proc/<pid>/task/*/children`);
+    /// None when the kernel has no `children` files (CONFIG_PROC_CHILDREN off).
+    fn children(&self, pid: u32) -> Option<Vec<u32>> {
+        let tasks = self.root.join(pid.to_string()).join("task");
+        let mut out = vec![];
+        let mut any = false;
+        for t in std::fs::read_dir(&tasks).into_iter().flatten().flatten() {
+            if let Ok(s) = std::fs::read_to_string(t.path().join("children")) {
+                any = true;
+                out.extend(s.split_whitespace().filter_map(|c| c.parse::<u32>().ok()));
+            }
+        }
+        // A process that is gone has no tasks: no children, not "unsupported".
+        (any || !tasks.exists()).then_some(out)
+    }
+
+    /// Group `pgid`'s members found from the processes it had last time: the
+    /// group's leader, the shell's children (a pipeline's other members) and
+    /// each member's children, kept while they stay in the group. None when
+    /// the kernel cannot list children.
+    fn walk(&self, shell_pid: u32, pgid: u32, known: &[u32]) -> Option<Vec<(u32, String)>> {
+        let mut queue: Vec<u32> = known.to_vec();
+        queue.push(pgid);
+        queue.extend(self.children(shell_pid)?);
+        let mut seen = std::collections::HashSet::new();
+        let mut members = vec![];
+        while let Some(pid) = queue.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            if let Some(name) = self.member(pid, pgid) {
+                members.push((pid, name));
+                queue.extend(self.children(pid)?);
+            }
+        }
+        Some(members)
+    }
+
+    fn job(&self, pgid: u32, members: Vec<(u32, String)>) -> Option<Job> {
+        let mut processes: Vec<Process> = members
+            .into_iter()
+            .map(|(pid, name)| Process {
+                pid,
+                name,
+                argv: self.argv(pid),
+            })
+            .collect();
         processes.sort_by_key(|p| p.pid);
         (!processes.is_empty()).then_some(Job { pgid, processes })
+    }
+
+    /// [`Procfs::foreground_job`] for a caller that asks every few hundred ms:
+    /// the whole of `/proc` is scanned only when the foreground group changes
+    /// and every [`FULL_SCAN_EVERY`]; in between the group's members are
+    /// followed from the last answer (a handful of reads, not one per process
+    /// on the machine). Same answer for every job a shell starts; a process
+    /// that joins the group without descending from it shows up at the next
+    /// full scan.
+    pub fn foreground_job_cached(&self, shell_pid: u32, cache: &mut JobCache, now: Instant) -> Option<Job> {
+        let Some(pgid) = self.foreground_pgid(shell_pid) else {
+            *cache = JobCache::default();
+            return None;
+        };
+        let fresh = cache.pgid == Some(pgid) && cache.full_at.is_some_and(|t| now.duration_since(t) < FULL_SCAN_EVERY);
+        let walked = if fresh {
+            self.walk(shell_pid, pgid, &cache.pids)
+        } else {
+            None
+        };
+        let members = match walked {
+            Some(m) => m,
+            None => {
+                cache.full_at = Some(now);
+                self.scan(pgid)?
+            }
+        };
+        cache.pgid = Some(pgid);
+        cache.pids = members.iter().map(|(p, _)| *p).collect();
+        self.job(pgid, members)
     }
 
     pub fn cwd(&self, pid: u32) -> Option<String> {
@@ -111,6 +197,10 @@ pub fn foreground_job(shell_pid: u32) -> Option<Job> {
     Procfs::default().foreground_job(shell_pid)
 }
 
+pub fn foreground_job_cached(shell_pid: u32, cache: &mut JobCache, now: Instant) -> Option<Job> {
+    Procfs::default().foreground_job_cached(shell_pid, cache, now)
+}
+
 pub fn cwd(pid: u32) -> Option<String> {
     Procfs::default().cwd(pid)
 }
@@ -132,6 +222,7 @@ pub fn process(pid: u32) -> Option<Process> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::time::Duration;
 
     /// A fake /proc: `(pid, stat, cmdline)`.
     fn fake(entries: &[(&str, &str, &[u8])]) -> (tempfile::TempDir, Procfs) {
@@ -280,5 +371,151 @@ mod tests {
         // stdin of the test harness may or may not be a terminal; the call must not panic.
         let _ = tty(me);
         assert!(foreground_job(u32::MAX).is_none());
+        let mut cache = JobCache::default();
+        assert!(foreground_job_cached(u32::MAX, &mut cache, Instant::now()).is_none());
+        // This test's own process: its group is found, by a scan and then by the walk.
+        let mut t = None;
+        for _ in 0..2 {
+            let job = Procfs::default().foreground_job_cached(me, &mut cache, Instant::now());
+            t = t.or(cache.full_at);
+            assert_eq!(cache.full_at, t, "the second answer follows the first");
+            let _ = job;
+        }
+    }
+
+    /// `pid`'s threads and the children each forked: `(tid, "c1 c2")`.
+    fn children(root: &std::path::Path, pid: &str, tasks: &[(&str, Option<&str>)]) {
+        for (tid, kids) in tasks {
+            let t = root.join(pid).join("task").join(tid);
+            fs::create_dir_all(&t).unwrap();
+            if let Some(k) = kids {
+                fs::write(t.join("children"), k).unwrap();
+            }
+        }
+    }
+
+    /// A shell (100) running `claude | tee` (group 200: 200 and its pipe
+    /// partner 202, both the shell's children); claude's node child 201.
+    fn pipeline() -> (tempfile::TempDir, Procfs) {
+        let (d, fs) = fake(&[
+            ("100", "100 (bash) S 1 100 100 34816 200 0", b"bash\0"),
+            ("200", "200 (claude) S 100 200 100 34816 200 0", b"claude\0"),
+            ("201", "201 (node) S 200 200 100 34816 200 0", b"node\0"),
+            ("202", "202 (tee) S 100 200 100 34816 200 0", b"tee\0"),
+            ("300", "300 (bg) S 100 300 100 34816 200 0", b"bg\0"),
+        ]);
+        children(d.path(), "100", &[("100", Some("200 202 300"))]);
+        // claude has two threads; the second forked node.
+        children(d.path(), "200", &[("200", Some("")), ("210", Some("201 x"))]);
+        children(d.path(), "201", &[("201", Some(""))]);
+        children(d.path(), "202", &[("202", Some(""))]);
+        (d, fs)
+    }
+
+    fn pids(job: &Option<Job>) -> Vec<u32> {
+        job.iter().flat_map(|j| j.processes.iter().map(|p| p.pid)).collect()
+    }
+
+    #[test]
+    fn a_cached_job_scans_once_then_follows_the_group() {
+        let (d, fs) = pipeline();
+        let t0 = Instant::now();
+        let mut c = JobCache::default();
+        let first = fs.foreground_job_cached(100, &mut c, t0);
+        assert_eq!(first, fs.foreground_job(100), "the first answer is the scan's");
+        assert_eq!(pids(&first), [200, 201, 202]);
+        assert_eq!((c.pgid, c.full_at), (Some(200), Some(t0)));
+
+        // claude forks a tool in its group; another process joins the group
+        // from outside it (not a descendant): the walk finds the first only.
+        fs::write(d.path().join("200/task/200/children"), "203").unwrap();
+        for (pid, stat) in [
+            ("203", "203 (sh) S 200 200 100 34816 200 0"),
+            ("400", "400 (x) S 1 200 100 0 -1 0"),
+        ] {
+            fs::create_dir_all(d.path().join(pid)).unwrap();
+            fs::write(d.path().join(pid).join("stat"), stat).unwrap();
+        }
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(pids(&fs.foreground_job_cached(100, &mut c, t1)), [200, 201, 202, 203]);
+        assert_eq!(c.full_at, Some(t0), "no scan");
+        // Exec within the group: the new name is read.
+        fs::write(d.path().join("201/stat"), "201 (claude-x) S 200 200 100 34816 200 0").unwrap();
+        let job = fs.foreground_job_cached(100, &mut c, t1);
+        assert_eq!(job.unwrap().processes[1].name, "claude-x");
+        // A member that left: gone.
+        fs::remove_dir_all(d.path().join("203")).unwrap();
+        assert_eq!(pids(&fs.foreground_job_cached(100, &mut c, t1)), [200, 201, 202]);
+        // The periodic scan finds the outsider.
+        let t2 = t0 + FULL_SCAN_EVERY;
+        assert_eq!(pids(&fs.foreground_job_cached(100, &mut c, t2)), [200, 201, 202, 400]);
+        assert_eq!(c.full_at, Some(t2));
+    }
+
+    #[test]
+    fn a_new_foreground_group_is_scanned() {
+        let (d, fs) = pipeline();
+        let t0 = Instant::now();
+        let mut c = JobCache::default();
+        fs.foreground_job_cached(100, &mut c, t0);
+        // The job ended; the shell is in front again.
+        fs::write(d.path().join("100/stat"), "100 (bash) S 1 100 100 34816 100 0").unwrap();
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(pids(&fs.foreground_job_cached(100, &mut c, t1)), [100]);
+        assert_eq!((c.pgid, c.full_at), (Some(100), Some(t1)));
+        // The same group again: walked (the shell is its own leader).
+        let t2 = t1 + Duration::from_secs(1);
+        assert_eq!(pids(&fs.foreground_job_cached(100, &mut c, t2)), [100]);
+        assert_eq!(c.full_at, Some(t1));
+        // A group with no process left reads as none.
+        fs::write(d.path().join("100/stat"), "100 (bash) S 1 100 100 34816 555 0").unwrap();
+        assert!(fs.foreground_job_cached(100, &mut c, t2).is_none());
+        assert_eq!(c.pids, Vec::<u32>::new());
+        // No terminal: the cache is forgotten.
+        fs::write(d.path().join("100/stat"), "100 (bash) S 1 100 100 0 -1 0").unwrap();
+        assert!(fs.foreground_job_cached(100, &mut c, t2).is_none());
+        assert_eq!(c, JobCache::default());
+    }
+
+    #[test]
+    fn without_children_files_every_answer_is_a_scan() {
+        let (d, fs) = pipeline();
+        // A kernel without CONFIG_PROC_CHILDREN: task dirs, no `children`.
+        fs::remove_file(d.path().join("100/task/100/children")).unwrap();
+        let t0 = Instant::now();
+        let mut c = JobCache::default();
+        fs.foreground_job_cached(100, &mut c, t0);
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(pids(&fs.foreground_job_cached(100, &mut c, t1)), [200, 201, 202]);
+        assert_eq!(c.full_at, Some(t1), "scanned again");
+        // A member's children unreadable mid-walk: a scan as well.
+        fs::write(d.path().join("100/task/100/children"), "200 202").unwrap();
+        fs::remove_file(d.path().join("202/task/202/children")).unwrap();
+        let t2 = t1 + Duration::from_secs(1);
+        assert_eq!(pids(&fs.foreground_job_cached(100, &mut c, t2)), [200, 201, 202]);
+        assert_eq!(c.full_at, Some(t2));
+        // A shell with no task dir at all (gone): no children, walked.
+        fs::write(d.path().join("202/task/202/children"), "").unwrap();
+        fs::remove_dir_all(d.path().join("100/task")).unwrap();
+        let t3 = t2 + Duration::from_secs(1);
+        assert_eq!(pids(&fs.foreground_job_cached(100, &mut c, t3)), [200, 201, 202]);
+        assert_eq!(c.full_at, Some(t2), "walked from the leader");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_job_on_an_unlistable_proc() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, fs) = pipeline();
+        let listable_as = std::fs::read_dir(d.path()).is_ok();
+        fs::set_permissions(d.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let listable = std::fs::read_dir(d.path()).is_ok();
+        let mut c = JobCache::default();
+        let job = fs.foreground_job_cached(100, &mut c, Instant::now());
+        fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(listable_as);
+        if !listable {
+            assert!(job.is_none());
+        }
     }
 }

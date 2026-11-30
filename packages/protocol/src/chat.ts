@@ -32,7 +32,7 @@ export const CHAT_EVENT_TYPES = [
   'session.opened', 'message.user', 'message.delta', 'message.done', 'thought.done',
   'tool.started', 'tool.updated', 'tool.done', 'plan.updated', 'needs.opened', 'needs.resolved',
   'files.changed', 'turn.started', 'turn.done', 'usage', 'session.mode', 'session.handoff',
-  'session.closed', 'notice',
+  'session.closed', 'notice', 'agent.ready',
 ] as const;
 export type ChatEventType = (typeof CHAT_EVENT_TYPES)[number];
 
@@ -112,6 +112,8 @@ export interface NeedsItem {
   input?: unknown;
   /** Why it is high risk, in plain words. */
   why?: string;
+  /** The high-risk class (needs RISK_CLASSES) when `risk` is `high`. */
+  riskClass?: string;
   questions?: Question[];
   markdown?: string;
   expiresAt: string;
@@ -131,7 +133,7 @@ interface Envelope<T extends ChatEventType> {
 }
 
 export type ChatEvent =
-  | Envelope<'session.opened'> & { plugin: string; cwd: string; mode: string; login: LoginKind | ''; model?: string; features: string[]; resumedFrom?: string }
+  | Envelope<'session.opened'> & { plugin: string; cwd: string; mode: string; login: LoginKind | ''; model?: string; mcp?: ChatMcp; features: string[]; resumedFrom?: string }
   | Envelope<'message.user'> & { messageId: string; text: string; attachments?: unknown[]; by?: string; clientMsgId?: string; queued?: boolean }
   | Envelope<'message.delta'> & { messageId: string; text: string }
   | Envelope<'message.done'> & { messageId: string; text: string }
@@ -186,7 +188,25 @@ export type ChatEvent =
   | Envelope<'session.mode'> & { mode: string; model?: string }
   | Envelope<'session.handoff'> & { to: 'terminal' | 'chat'; paneId?: string }
   | Envelope<'session.closed'> & { reason: string }
-  | Envelope<'notice'> & { code: string; text: string; native?: string };
+  | Envelope<'notice'> & { code: string; text: string; native?: string }
+  | Envelope<'agent.ready'> & AgentReady;
+
+/**
+ * `agent.ready`: what the agent CLI reported when it started (Claude: `system/init`). Every field is
+ * optional (another CLI may fill fewer). `mcp[].status`: `connected` | `failed` | `needs_auth` |
+ * `pending` | `disabled`, or a later CLI's own word. A failed or needs-auth server also gets a `notice`.
+ */
+export interface AgentReady {
+  version?: string;
+  model?: string;
+  permissionMode?: string;
+  cwd?: string;
+  keySource?: string;
+  mcp?: { name: string; status: string }[];
+  toolsCount?: number;
+  agents?: string[];
+  plugins?: string[];
+}
 
 /** `chat.list` / `chat.get` session summary (the runner's projection; no conversation content beyond a masked preview). */
 export interface ChatSession {
@@ -209,7 +229,12 @@ export interface ChatSession {
   paneId: string | null;
   vendorSessionId: string;
   model: string | null;
+  /** The chat's MCP choice (`chat.start {mcp}`). Absent: the CLI's own servers. */
+  mcp?: ChatMcp;
 }
+
+/** `chat.start {mcp}`: the MCP servers a chat keeps, by the CLI's names; `strict`: only those, and no account connectors. */
+export interface ChatMcp { servers: string[]; strict: boolean }
 
 /** `chat.respond` `response`. `answers`: question text (or index "0".."3") → label, labels, or free text ("Other…"). */
 export interface ChatResponse { kind: ResponseKind; message?: string; answers?: Record<string, string | string[]> }
@@ -240,6 +265,7 @@ const REQUIRED: Record<ChatEventType, Record<string, 'string' | 'object' | 'arra
   'session.handoff': { to: 'string' },
   'session.closed': { reason: 'string' },
   notice: { code: 'string', text: 'string' },
+  'agent.ready': {},
 };
 
 const optCount = (v: unknown) => v === undefined || isSeq(v);
@@ -252,8 +278,18 @@ const optBool = (v: unknown) => v === undefined || typeof v === 'boolean';
  * refuses it too). Strings are not held to a list: `variant`, `status` and
  * `outputKept` may gain values.
  */
+const optStrs = (v: unknown) => v === undefined || (Array.isArray(v) && v.every((x) => str(x)));
+/** `agent.ready`: every field optional, each of its own type when present (as the Rust twin). */
+function readyOk(v: Record<string, unknown>): boolean {
+  return optStr(v.version) && optStr(v.model) && optStr(v.permissionMode) && optStr(v.cwd) && optStr(v.keySource)
+    && optCount(v.toolsCount) && optStrs(v.agents) && optStrs(v.plugins)
+    && (v.mcp === undefined || (Array.isArray(v.mcp) && v.mcp.every((m) => obj(m) && str(m.name) && str(m.status))));
+}
+
 function optionalOk(type: ChatEventType, v: Record<string, unknown>): boolean {
   switch (type) {
+    case 'agent.ready':
+      return readyOk(v);
     case 'thought.done':
       return optCount(v.durationMs) && optBool(v.redacted);
     case 'tool.started':

@@ -10,7 +10,6 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,7 +25,7 @@ pub fn valid_url(u: &str) -> bool {
 }
 
 fn send(socket: &Path, pane: Option<String>, url: &str, program: &str) -> Option<Value> {
-    let mut s = UnixStream::connect(socket).ok()?;
+    let mut s = crate::platform::connect_local(socket).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
     let req = json!({"id": "open", "method": "pane.open_url",
@@ -47,10 +46,10 @@ fn real_program(name: &str, shim_dir: Option<&Path>) -> Option<PathBuf> {
         if d.as_os_str().is_empty() || std::fs::canonicalize(&d).ok() == shim && shim.is_some() {
             return None;
         }
-        let p = d.join(name);
-        let meta = std::fs::metadata(&p).ok()?;
-        use std::os::unix::fs::PermissionsExt;
-        (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(p)
+        crate::platform::program_file_names(name)
+            .into_iter()
+            .map(|n| d.join(n))
+            .find(|p| crate::platform::executable_file(p))
     })
 }
 
@@ -73,7 +72,7 @@ pub fn run(program: &str, args: &[String]) -> i32 {
     let shim = tmuxedo_holder::env_os("SHIM_DIR").map(PathBuf::from);
     match real_program(program, shim.as_deref()) {
         Some(p) => {
-            use std::os::unix::process::CommandExt;
+            use crate::platform::CommandExt;
             let e = std::process::Command::new(p).args(args).exec();
             eprintln!("tmuxedo: {program}: {e}");
             126

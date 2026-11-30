@@ -5,6 +5,10 @@
 //! gateway drops, close 4003 stopping reconnection, and the hook shim's
 //! held PermissionRequest.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{contiguous, options, start_holder, FakeGateway, TOKEN};
@@ -154,7 +158,7 @@ async fn runner_talks_to_the_gateway() {
 
     // ── 4003 revoked: the runner stops and does not reconnect ──
     c.close(4003).await;
-    let reason = tokio::time::timeout(S, task)
+    let reason = tokio::time::timeout(common::patience(S), task)
         .await
         .expect("runner exits")
         .unwrap()
@@ -231,7 +235,10 @@ async fn hook_shim_holds_permission_request_for_a_decision() {
     assert_eq!(ev["seq"], 2);
     c.send(json!({"t":"decision","paneId":"w1:p1","promptId":prompt_id,"behavior":"deny","message":"not now"}))
         .await;
-    let out = tokio::time::timeout(S, pending).await.unwrap().unwrap();
+    let out = tokio::time::timeout(common::patience(S), pending)
+        .await
+        .unwrap()
+        .unwrap();
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
     assert_eq!(v["hookSpecificOutput"]["decision"]["behavior"], "deny");
@@ -257,8 +264,38 @@ async fn hook_shim_holds_permission_request_for_a_decision() {
     assert_eq!(r["result"]["panes"][0]["pane_id"], "w1:p1");
 
     c.close(4001).await;
-    let reason = tokio::time::timeout(S, task).await.unwrap().unwrap().unwrap();
+    let reason = tokio::time::timeout(common::patience(S), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(reason, ExitReason::Fatal(4001));
+}
+
+/// `workspace.create`'s `program` is the local caller's only (the Windows
+/// app's shell choice): over the gateway it is refused and nothing is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workspace_program_is_never_taken_from_the_gateway() {
+    let dir = common::tempdir();
+    let holder = common::start_holder(dir.path());
+    let gw = FakeGateway::start().await;
+    let task = tokio::spawn(daemon::run(common::options(dir.path(), &gw.url, holder)));
+    let mut c = gw.accept(S).await.unwrap();
+    c.hello(S).await;
+    c.text_t(S, "topology").await;
+    c.send(json!({"t":"req","id":"p","method":"workspace.create","params":{"program":["sh","-c","echo no"]}}))
+        .await;
+    let r = c.res("p").await;
+    assert_eq!(r["error"]["code"], "forbidden", "{r}");
+    c.send(json!({"t":"req","id":"l","method":"workspace.list","params":{}}))
+        .await;
+    assert_eq!(c.res("l").await["result"]["workspaces"].as_array().unwrap().len(), 1);
+    // Without a program the same call works.
+    c.send(json!({"t":"req","id":"w","method":"workspace.create","params":{"program":null}}))
+        .await;
+    assert_eq!(c.res("w").await["result"]["workspace"]["workspace_id"], "w2");
+    c.close(4003).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }
 
 /// Focus is per machine: a client's `pane.focus` request moves it, and every
@@ -291,7 +328,7 @@ async fn focus_is_shared_through_topology_frames() {
         .await;
     assert!(t2["rev"].as_u64().unwrap() > rev1);
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }
 
 struct Recording(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -329,7 +366,7 @@ async fn key_bound_runner_answers_the_challenge_through_its_signer() {
     );
     c.send(json!({"t":"welcome","machineId":"m1","userId":"u1"})).await;
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 
     // No signer: nothing is signed or sent; the gateway's 4003 proof_failed stops the runner for good.
     let gw2 = FakeGateway::start().await;
@@ -339,7 +376,11 @@ async fn key_bound_runner_answers_the_challenge_through_its_signer() {
     c.send(json!({"t":"challenge","nonce":nonce})).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     c.close(4003).await;
-    let reason = tokio::time::timeout(S, task).await.unwrap().unwrap().unwrap();
+    let reason = tokio::time::timeout(common::patience(S), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(reason, ExitReason::Fatal(4003));
     assert!(
         gw2.accept(Duration::from_secs(3)).await.is_none(),
@@ -391,7 +432,7 @@ async fn guardrails_hold_whatever_the_gateway_sends() {
         "input reached the pane in observe-only mode: {text}"
     );
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 
     // The allow-list: tmuxedo names another account → the runner stops for good.
     let gw2 = FakeGateway::start().await;
@@ -405,7 +446,11 @@ async fn guardrails_hold_whatever_the_gateway_sends() {
     c.hello(S).await;
     c.send(json!({"t":"welcome","machineId":"m1","userId":"someone-else"}))
         .await;
-    let reason = tokio::time::timeout(S, task).await.unwrap().unwrap().unwrap();
+    let reason = tokio::time::timeout(common::patience(S), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(reason, ExitReason::Fatal(4003));
 }
 
@@ -509,7 +554,7 @@ async fn confirm_on_mac_holds_control_until_allowed() {
     c.output_until(0, "now-64", S).await;
     assert_eq!(mac.asked(), 1);
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 
     // ── Deny, then Timeout: the held input is dropped and mutating calls are refused ──
     for answer in ["deny", "timeout"] {
@@ -538,7 +583,7 @@ async fn confirm_on_mac_holds_control_until_allowed() {
             "{answer}: input reached the pane: {text}"
         );
         c.close(4003).await;
-        let _ = tokio::time::timeout(S, task).await;
+        let _ = tokio::time::timeout(common::patience(S), task).await;
     }
 }
 
@@ -665,5 +710,5 @@ async fn history_pages_back_from_the_snapshot_to_the_limit() {
     assert_eq!(hist["start"], hist["end"]);
     assert_eq!(hist["more"], false);
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }

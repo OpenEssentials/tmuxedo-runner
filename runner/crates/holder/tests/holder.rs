@@ -3,6 +3,10 @@
 //! reporting, offset-exact reattach after a client vanishes, input and resize.
 //! (The SIGKILLed-client test with real processes lives in the runner crate,
 //! which owns the binary.)
+//!
+//! Unix only: the Windows holder (ConPTY, job objects) gets its own
+//! conformance run in slice W2 (docs/design/windows.md §16).
+#![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::io::BufReader;
@@ -277,6 +281,49 @@ fn kill_signals_the_whole_process_group() {
 }
 
 #[test]
+fn pane_of_names_the_pane_a_process_is_in() {
+    let (_d, sock) = start(1 << 20);
+    let mut c = C::new(&sock);
+    let pid = c.spawn("w", "sleep 300 & echo BG=$!; sleep 300", &[]);
+    attach(&mut c, "w", 0);
+    let out = c.wait_for("w", "BG=", Duration::from_secs(5));
+    let bg: u32 = out
+        .split("BG=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let ask = |c: &mut C, pid: u32| match c.call(|rid| Request::PaneOf { rid, pid }) {
+        Event::Ok { data, .. } => tmuxedo_holder::client::pane_of_answer(&data),
+        e => panic!("{e:?}"),
+    };
+    assert_eq!(ask(&mut c, pid).as_deref(), Some("w"));
+    assert_eq!(ask(&mut c, bg).as_deref(), Some("w"), "a process the pane started");
+    assert_eq!(ask(&mut c, std::process::id()), None, "outside every pane");
+    assert_eq!(ask(&mut c, 0), None);
+    // The blocking form the runner uses gives the same answers.
+    let t = Duration::from_secs(5);
+    assert_eq!(
+        tmuxedo_holder::client::pane_of_blocking(&sock, bg, t)
+            .unwrap()
+            .as_deref(),
+        Some("w")
+    );
+    assert_eq!(
+        tmuxedo_holder::client::pane_of_blocking(&sock, std::process::id(), t).unwrap(),
+        None
+    );
+    c.call(|rid| Request::Kill {
+        rid,
+        id: "w".into(),
+        signal: libc::SIGKILL,
+    });
+}
+
+#[test]
 fn ring_wrap_is_reported_as_gap() {
     let (_d, sock) = start(4096);
     let mut c = C::new(&sock);
@@ -317,8 +364,10 @@ fn reattach_from_offset_has_no_gap_or_duplicate_after_client_vanishes() {
     let mut c = C::new(&sock);
     c.spawn("s", "i=0; while :; do echo line $i; i=$((i+1)); sleep 0.003; done", &[]);
     attach(&mut c, "s", 0);
+    // At least 400 ms of output, and some output at all (a loaded CI box can
+    // be slow to start the shell), capped so a dead child still fails.
     let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(400) {
+    while (t.elapsed() < Duration::from_millis(400) || c.data.is_empty()) && t.elapsed() < Duration::from_secs(10) {
         c.pump();
     }
     let first = c.bytes("s");

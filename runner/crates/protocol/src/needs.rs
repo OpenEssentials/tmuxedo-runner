@@ -206,6 +206,16 @@ impl NeedsYou {
     }
 }
 
+/// Whether answering a `risk` item with a response of `kind` needs a FRESH
+/// step-up (`fresh_stepup`, ≤ 5 minutes): any answer that acts for the agent on
+/// a high-risk item. The same rule as needs.ts `needsFreshStepUp`.
+pub fn needs_fresh_stepup(risk: &str, kind: &str) -> bool {
+    risk == "high" && FRESH_STEPUP_KINDS.contains(&kind)
+}
+
+/// The response kinds [`needs_fresh_stepup`] covers (deny, open, … never).
+pub const FRESH_STEPUP_KINDS: [&str; 5] = ["approve", "answers", "approve_plan", "choose", "reply"];
+
 /// A chat's item (chat.rs `NeedsItem`) as a `NeedsYou` (`answerVia: session`,
 /// machine-level): the same mapping as needs.ts `fromChatItem`.
 pub fn from_chat_item(session_id: &str, plugin: &str, it: &crate::chat::NeedsItem, created_at: &str) -> NeedsYou {
@@ -397,6 +407,17 @@ pub fn url_host(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_stepup_kinds() {
+        for k in FRESH_STEPUP_KINDS {
+            assert!(needs_fresh_stepup("high", k), "{k}");
+            assert!(!needs_fresh_stepup("normal", k), "{k}");
+        }
+        for k in ["deny", "open", "keep_planning", "dismiss"] {
+            assert!(!needs_fresh_stepup("high", k), "{k}");
+        }
+    }
 
     #[test]
     fn url_hosts() {

@@ -71,6 +71,56 @@ pub struct PluginInfo {
     pub auth: Option<AgentAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The manifest's `[multi_agent]`: how this plugin's CLI runs roles as
+    /// helpers. Absent: an older runner, or the plugin does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_agent: Option<PluginMultiAgent>,
+    /// `true`: this plugin's agent can open as a chat here (the manifest has `[chat]` and the
+    /// agent CLI is not older than `chat.min_agent`), so "New session" offers it. Absent: an
+    /// older runner (clients offer Claude only) or no chat mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<bool>,
+    /// The manifest's `[usage] link`: where the person sees this agent's plan
+    /// on the vendor's site (an `https` URL of at most 200 characters), for an
+    /// agent with no usage source of its own (Cursor). Absent: no link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_link: Option<String>,
+}
+
+/// A `[usage] link` a client may show: `https://`, at most 200 characters,
+/// printable ASCII with no spaces, quotes or angle brackets.
+pub fn usage_link_ok(s: &str) -> bool {
+    s.len() <= 200
+        && s.len() > "https://".len()
+        && s.starts_with("https://")
+        && s.bytes().all(|b| b.is_ascii_graphic() && !b"\"'<>\\`".contains(&b))
+}
+
+/// `hello.runner.plugins[].multiAgent` (docs/protocol.md "Roles"). Field names
+/// as in the manifest, so a client passes them on to the workflow validator
+/// (tmuxedo-schema `workflow_check`) unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginMultiAgent {
+    /// `native | none`.
+    pub subagents: String,
+    /// Role fields the CLI's helper format carries; a trailing `?` = only some versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_fields: Vec<String>,
+    /// Plugin ids whose roles this CLI can host as helpers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// The CLI's own setting keys behind a role's limits.
+    #[serde(default)]
+    pub limits: PluginMultiAgentLimits,
+}
+
+/// Setting keys, not numbers: what a setting is set to is the machine's or the user's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginMultiAgentLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<String>,
 }
 
 /// What `config` asks of one plugin. `config.claude.args` (legacy) and
@@ -93,6 +143,9 @@ pub struct PluginConfig {
     /// Which usage alerts are on (`settings.usage.alerts`, a subset of
     /// [`crate::usage::USAGE_ALERT_LEVELS`]); `None` = all of them.
     pub usage_alerts: Option<Vec<u8>>,
+    /// The restart-time lazy resume threshold (`settings.usage.lazyPct`);
+    /// `None` = [`crate::usage::USAGE_LAZY_PCT_DEFAULT`].
+    pub usage_lazy_pct: Option<u8>,
 }
 
 /// `config.plugins` → (id, what it asks), junk dropped. `None` when absent
@@ -111,6 +164,7 @@ pub fn parse_config_plugins(v: &Value) -> Option<Vec<(String, PluginConfig)>> {
         let keystroke = st["keystroke"]["enabled"].as_bool();
         let usage = st["usage"]["enabled"].as_bool();
         let usage_alerts = crate::usage::parse_alert_levels(&st["usage"]["alerts"]);
+        let usage_lazy_pct = crate::usage::parse_lazy_pct(&st["usage"]["lazyPct"]);
         out.push((
             id.to_string(),
             PluginConfig {
@@ -119,6 +173,7 @@ pub fn parse_config_plugins(v: &Value) -> Option<Vec<(String, PluginConfig)>> {
                 keystroke,
                 usage,
                 usage_alerts,
+                usage_lazy_pct,
             },
         ));
     }

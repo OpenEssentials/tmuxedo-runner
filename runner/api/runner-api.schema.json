@@ -19,6 +19,7 @@
   "chat.interrupt",
   "chat.list",
   "chat.mode",
+  "chat.model",
   "chat.read",
   "chat.respond",
   "chat.send",
@@ -27,6 +28,10 @@
   "checkpoint.list",
   "checkpoint.preview",
   "checkpoint.restore",
+  "devices.catalog",
+  "devices.lease",
+  "devices.leases",
+  "devices.release",
   "events.subscribe",
   "events.wait",
   "files.delete",
@@ -61,6 +66,15 @@
   "layout.arrange",
   "layout.export",
   "layout.set_split_ratio",
+  "live.action",
+  "live.adapt",
+  "live.agents",
+  "live.close",
+  "live.control",
+  "live.input",
+  "live.keyframe",
+  "live.open",
+  "live.sources",
   "needs.list",
   "needs.respond",
   "pane.clear",
@@ -92,6 +106,7 @@
   "plugin.enable",
   "plugin.list",
   "plugin.log.list",
+  "plugin.widget_read",
   "queued.deliver",
   "replay.delete",
   "replay.list",
@@ -109,10 +124,19 @@
   "tab.rename",
   "task.cancel",
   "task.get",
+  "task.handback",
   "task.list",
   "task.start",
+  "task.takeover",
   "usage.list",
   "wol.send",
+  "workflow.approve",
+  "workflow.cancel",
+  "workflow.get",
+  "workflow.list",
+  "workflow.plan",
+  "workflow.repo_list",
+  "workflow.start",
   "workspace.close",
   "workspace.create",
   "workspace.focus",
@@ -154,6 +178,7 @@
       "chat.interrupt",
       "chat.list",
       "chat.mode",
+      "chat.model",
       "chat.read",
       "chat.respond",
       "chat.send",
@@ -162,6 +187,10 @@
       "checkpoint.list",
       "checkpoint.preview",
       "checkpoint.restore",
+      "devices.catalog",
+      "devices.lease",
+      "devices.leases",
+      "devices.release",
       "events.subscribe",
       "events.wait",
       "files.delete",
@@ -196,6 +225,15 @@
       "layout.arrange",
       "layout.export",
       "layout.set_split_ratio",
+      "live.action",
+      "live.adapt",
+      "live.agents",
+      "live.close",
+      "live.control",
+      "live.input",
+      "live.keyframe",
+      "live.open",
+      "live.sources",
       "needs.list",
       "needs.respond",
       "pane.clear",
@@ -227,6 +265,7 @@
       "plugin.enable",
       "plugin.list",
       "plugin.log.list",
+      "plugin.widget_read",
       "queued.deliver",
       "replay.delete",
       "replay.list",
@@ -244,10 +283,19 @@
       "tab.rename",
       "task.cancel",
       "task.get",
+      "task.handback",
       "task.list",
       "task.start",
+      "task.takeover",
       "usage.list",
       "wol.send",
+      "workflow.approve",
+      "workflow.cancel",
+      "workflow.get",
+      "workflow.list",
+      "workflow.plan",
+      "workflow.repo_list",
+      "workflow.start",
       "workspace.close",
       "workspace.create",
       "workspace.focus",
@@ -805,6 +853,47 @@
      "if": {
       "properties": {
        "method": {
+        "const": "chat.model"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "chat.model"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "session_id": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$"
+         },
+         "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[A-Za-z0-9._:/@\\[\\]][A-Za-z0-9._:/@\\[\\]-]*$"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "session_id",
+         "model"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
         "const": "chat.read"
        }
       }
@@ -977,6 +1066,30 @@
          },
          "cwd": {
           "type": "string"
+         },
+         "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[A-Za-z0-9._:/@\\[\\]][A-Za-z0-9._:/@\\[\\]-]*$"
+         },
+         "mcp": {
+          "type": "object",
+          "properties": {
+           "servers": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+             "type": "string",
+             "minLength": 1,
+             "maxLength": 128
+            }
+           },
+           "strict": {
+            "type": "boolean"
+           }
+          },
+          "additionalProperties": false
          },
          "mode": {
           "enum": [
@@ -1909,6 +2022,380 @@
          "path",
          "ratio"
         ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "live.close"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "live.close"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "stream": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,64}$"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "stream"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "live.control"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "live.control"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "stream": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,64}$"
+         },
+         "on": {
+          "type": "boolean"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "stream",
+         "on"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "live.agents"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "live.agents"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "stream": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,64}$"
+         },
+         "on": {
+          "type": "boolean"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "stream",
+         "on"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "live.action"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "live.action"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "stream": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,64}$"
+         },
+         "action": {
+          "type": "string",
+          "pattern": "^[a-z_]{1,32}$",
+          "description": "home, back, rotate, open_url, appearance, location, reset_permissions, screenshot, notification (value: JSON {title, body, app?}; app, the bundle id, is needed on a simulator), install (value: the full path of an .apk, or a simulator .app or .ipa, on the runner's machine), shake (simulator only); what the device can do"
+         },
+         "value": {
+          "type": "string",
+          "maxLength": 512
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "stream",
+         "action"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "live.input"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "live.input"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "stream": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,64}$"
+         },
+         "events": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+           "$ref": "#/$defs/live_input_event"
+          }
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "stream",
+         "events"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "live.adapt"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "live.adapt"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "stream": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,64}$"
+         },
+         "fit": {
+          "description": "The viewer's picture box in device pixels, sent on open and after a resize (debounced). Absent: unchanged.",
+          "type": "object",
+          "properties": {
+           "width": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 16384
+           },
+           "height": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 16384
+           }
+          },
+          "additionalProperties": true,
+          "required": [
+           "width",
+           "height"
+          ]
+         },
+         "lag": {
+          "description": "How late the viewer's pictures arrive now, in ms (the most over the last couple of seconds). Over 400 the runner lowers the frame rate; under 150 it may raise it. Absent: no report.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 60000
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "stream"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "live.keyframe"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "live.keyframe"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "stream": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,64}$"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "stream"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "live.open"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "live.open"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+         },
+         "quality": {
+          "enum": [
+           "low",
+           "medium",
+           "high"
+          ]
+         },
+         "codecs": {
+          "description": "Video codecs the viewer decodes (WebCodecs), any order. The runner picks the best it encodes (h264, vp9, vp8), else still pictures; unknown names are ignored. Absent or empty: still pictures (D-LV8).",
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 16
+          }
+         },
+         "fit": {
+          "description": "The size the viewer's picture shows at, in device pixels. The runner sends pictures of the largest size of the source's shape that fits, never above the source (fixtures/live.json adapt). Absent: full size.",
+          "type": "object",
+          "properties": {
+           "width": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 16384
+           },
+           "height": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 16384
+           }
+          },
+          "additionalProperties": true,
+          "required": [
+           "width",
+           "height"
+          ]
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "source"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "live.sources"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "live.sources"
+       },
+       "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true
        }
       },
       "required": [
@@ -2913,6 +3400,41 @@
      "if": {
       "properties": {
        "method": {
+        "const": "plugin.widget_read"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "plugin.widget_read"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "plugin_id": {
+          "type": "string"
+         },
+         "widget": {
+          "type": "string"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "plugin_id",
+         "widget"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
         "const": "search"
        }
       }
@@ -3250,6 +3772,18 @@
           "required": [
            "HOME"
           ]
+         },
+         "program": {
+          "description": "The root pane's own process (an argument vector) instead of the login shell. Local socket only: refused over the gateway (forbidden).",
+          "type": [
+           "array",
+           "null"
+          ],
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+           "type": "string"
+          }
          }
         },
         "additionalProperties": true
@@ -4873,6 +5407,66 @@
      "if": {
       "properties": {
        "method": {
+        "const": "task.takeover"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "task.takeover"
+       },
+       "params": {
+        "type": "object",
+        "required": [
+         "task_id"
+        ],
+        "properties": {
+         "task_id": {
+          "type": "string"
+         },
+         "by": {
+          "type": "string",
+          "maxLength": 64
+         }
+        },
+        "additionalProperties": true
+       }
+      }
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "task.handback"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "task.handback"
+       },
+       "params": {
+        "type": "object",
+        "required": [
+         "task_id"
+        ],
+        "properties": {
+         "task_id": {
+          "type": "string"
+         }
+        },
+        "additionalProperties": true
+       }
+      }
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
         "const": "session.summary"
        }
       }
@@ -4975,7 +5569,6 @@
         "required": [
          "task_id",
          "kind",
-         "cwd",
          "roots",
          "labels"
         ],
@@ -4998,6 +5591,28 @@
          },
          "cwd": {
           "type": "string"
+         },
+         "worktree": {
+          "type": "object",
+          "required": [
+           "repo"
+          ],
+          "properties": {
+           "repo": {
+            "type": "string"
+           },
+           "branch": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+           },
+           "base": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+           }
+          },
+          "additionalProperties": false
          },
          "roots": {
           "type": "array",
@@ -5043,6 +5658,91 @@
           "type": "integer",
           "minimum": 1000,
           "maximum": 86400000
+         },
+         "ask_classes": {
+          "type": "array",
+          "items": {
+           "type": "string",
+           "pattern": "^[a-z_]{1,32}$"
+          },
+          "maxItems": 8
+         },
+         "never_classes": {
+          "type": "array",
+          "items": {
+           "type": "string",
+           "pattern": "^[a-z_]{1,32}$"
+          },
+          "maxItems": 8
+         },
+         "ask_timeout_ms": {
+          "type": "integer",
+          "minimum": 60000,
+          "maximum": 3600000
+         },
+         "allow_tools": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "tool": {
+             "enum": [
+              "read",
+              "edit",
+              "run"
+             ]
+            },
+            "command": {
+             "type": "array",
+             "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+             },
+             "minItems": 1,
+             "maxItems": 8
+            }
+           },
+           "required": [
+            "tool"
+           ],
+           "additionalProperties": false
+          },
+          "maxItems": 32
+         },
+         "artifacts": {
+          "type": "array",
+          "items": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 4096
+          },
+          "maxItems": 16
+         },
+         "max_artifact_bytes": {
+          "type": "integer",
+          "minimum": 1
+         },
+         "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+         },
+         "isolation": {
+          "enum": [
+           "none",
+           "user",
+           "container",
+           "vm"
+          ]
+         },
+         "ssh_keys": {
+          "type": "array",
+          "items": {
+           "type": "string",
+           "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "maxItems": 8
          }
         },
         "additionalProperties": true
@@ -5085,6 +5785,394 @@
       "required": [
        "params"
       ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "devices.catalog"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "devices.catalog"
+       },
+       "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "devices.lease"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "devices.lease"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "lease": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+         },
+         "platform": {
+          "enum": [
+           "ios",
+           "android"
+          ]
+         },
+         "deviceType": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._][A-Za-z0-9._-]{0,127}$"
+         },
+         "runtime": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._][A-Za-z0-9._-]{0,127}$"
+         },
+         "avd": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._][A-Za-z0-9._-]{0,127}$"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "lease",
+         "platform"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "devices.leases"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "devices.leases"
+       },
+       "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "devices.release"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "devices.release"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "lease": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "lease"
+        ]
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "workflow.plan"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "workflow.plan"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "text": {
+          "type": "string"
+         },
+         "inputs": {
+          "type": "object"
+         },
+         "cwd": {
+          "type": "string"
+         },
+         "workspace_id": {
+          "type": "string"
+         },
+         "trust_repository": {
+          "type": "boolean"
+         },
+         "machine_name": {
+          "type": "string"
+         },
+         "path": {
+          "type": "string"
+         },
+         "name": {
+          "type": "string"
+         }
+        },
+        "required": [],
+        "additionalProperties": true
+       }
+      },
+      "required": [
+       "params"
+      ]
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "workflow.start"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "workflow.start"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "text": {
+          "type": "string"
+         },
+         "path": {
+          "type": "string"
+         },
+         "name": {
+          "type": "string"
+         },
+         "inputs": {
+          "type": "object"
+         },
+         "cwd": {
+          "type": "string"
+         },
+         "workspace_id": {
+          "type": "string"
+         },
+         "trust_repository": {
+          "type": "boolean"
+         },
+         "machine_name": {
+          "type": "string"
+         }
+        },
+        "additionalProperties": true,
+        "required": []
+       }
+      },
+      "required": []
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "workflow.list"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "workflow.list"
+       },
+       "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true,
+        "required": []
+       }
+      },
+      "required": []
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "workflow.get"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "workflow.get"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "run_id": {
+          "type": "string"
+         },
+         "include_text": {
+          "type": "boolean"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "run_id"
+        ]
+       }
+      },
+      "required": []
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "workflow.cancel"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "workflow.cancel"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "run_id": {
+          "type": "string"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "run_id"
+        ]
+       }
+      },
+      "required": []
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "workflow.repo_list"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "workflow.repo_list"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "cwd": {
+          "type": "string"
+         },
+         "workspace_id": {
+          "type": "string"
+         },
+         "trust_repository": {
+          "type": "boolean"
+         }
+        },
+        "additionalProperties": true,
+        "required": []
+       }
+      },
+      "required": []
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "workflow.approve"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "workflow.approve"
+       },
+       "params": {
+        "type": "object",
+        "properties": {
+         "cwd": {
+          "type": "string"
+         },
+         "workspace_id": {
+          "type": "string"
+         },
+         "trust_repository": {
+          "type": "boolean"
+         },
+         "path": {
+          "type": "string"
+         },
+         "hash": {
+          "type": "string"
+         }
+        },
+        "additionalProperties": true,
+        "required": [
+         "path",
+         "hash"
+        ]
+       }
+      },
+      "required": []
      }
     }
    ]
@@ -5387,6 +6475,28 @@
        "required": [
         "applies",
         "mode",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "model": {
+         "type": "string"
+        },
+        "applies": {
+         "enum": [
+          "after_turn",
+          "next_message"
+         ]
+        },
+        "type": {
+         "const": "chat_model"
+        }
+       },
+       "required": [
+        "applies",
+        "model",
         "type"
        ]
       },
@@ -6488,6 +7598,53 @@
       {
        "type": "object",
        "properties": {
+        "type": {
+         "const": "widget_data"
+        },
+        "plugin_id": {
+         "type": "string"
+        },
+        "widget": {
+         "type": "string"
+        },
+        "helper": {
+         "enum": [
+          "starting",
+          "running",
+          "restarting",
+          "failed"
+         ]
+        },
+        "reason": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "data": {
+         "type": [
+          "object",
+          "null"
+         ]
+        },
+        "at_unix_ms": {
+         "type": [
+          "integer",
+          "null"
+         ]
+        }
+       },
+       "required": [
+        "type",
+        "plugin_id",
+        "widget",
+        "helper",
+        "data"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
         "capabilities": {
          "type": [
           "object",
@@ -7276,6 +8433,35 @@
            "name": {
             "type": "string"
            },
+           "mode": {
+            "enum": [
+             "plan",
+             "metered"
+            ]
+           },
+           "metered": {
+            "type": "object",
+            "properties": {
+             "tokens": {
+              "type": "integer"
+             },
+             "costUsd": {
+              "type": "number"
+             },
+             "estimate": {
+              "const": true
+             },
+             "period": {
+              "const": "today"
+             }
+            },
+            "required": [
+             "tokens",
+             "costUsd",
+             "estimate",
+             "period"
+            ]
+           },
            "observedAt": {
             "type": "integer"
            },
@@ -7309,6 +8495,29 @@
            "plugin",
            "name",
            "windows"
+          ]
+         }
+        },
+        "links": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "plugin": {
+            "type": "string"
+           },
+           "name": {
+            "type": "string"
+           },
+           "url": {
+            "type": "string",
+            "pattern": "^https://"
+           }
+          },
+          "required": [
+           "plugin",
+           "name",
+           "url"
           ]
          }
         }
@@ -8395,6 +9604,745 @@
         "turns",
         "files"
        ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "sources": {
+         "type": "array",
+         "items": {
+          "$ref": "#/$defs/live_source"
+         }
+        },
+        "unavailable": {
+         "type": "array",
+         "description": "What a source plugin cannot offer on this machine, one sentence each (e.g. window share on a Wayland desktop). Absent when everything is available.",
+         "items": {
+          "type": "object",
+          "properties": {
+           "plugin": {
+            "type": "string"
+           },
+           "reason": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "plugin",
+           "reason"
+          ]
+         }
+        },
+        "type": {
+         "const": "live_sources"
+        }
+       },
+       "required": [
+        "sources",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "stream": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        },
+        "source": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 128,
+         "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "width": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "height": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "codec": {
+         "description": "What the frames start in: the WebCodecs codec string when video was picked (vp8, vp09.00.10.08, avc1.42E01F), else the still MIME type (image/bmp).",
+         "type": "string",
+         "minLength": 1
+        },
+        "video": {
+         "description": "The video codec picked; absent when the stream sends still pictures only. Each LIVE frame carries its codec tag (0 still, 1 vp8, 2 vp9, 3 h264).",
+         "enum": [
+          "vp8",
+          "vp9",
+          "h264"
+         ]
+        },
+        "still": {
+         "description": "The MIME type of still frames (codec tag 0).",
+         "type": "string",
+         "minLength": 1
+        },
+        "fps": {
+         "type": "number",
+         "exclusiveMinimum": 0
+        },
+        "control": {
+         "type": "boolean"
+        },
+        "type": {
+         "const": "live_stream"
+        }
+       },
+       "required": [
+        "stream",
+        "source",
+        "width",
+        "height",
+        "codec",
+        "fps",
+        "control",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "stream": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        },
+        "action": {
+         "type": "string"
+        },
+        "png": {
+         "type": "string",
+         "contentEncoding": "base64",
+         "contentMediaType": "image/png",
+         "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+         "maxLength": 3733336,
+         "description": "screenshot only: the device's full-size PNG (at most 2,800,000 bytes; a bigger screen is halved until it fits)"
+        },
+        "type": {
+         "const": "live_action"
+        }
+       },
+       "required": [
+        "stream",
+        "action",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "stream": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        },
+        "accepted": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "type": {
+         "const": "live_input"
+        }
+       },
+       "required": [
+        "stream",
+        "accepted",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "stream": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        },
+        "control": {
+         "type": "boolean"
+        },
+        "type": {
+         "const": "live_control"
+        }
+       },
+       "required": [
+        "stream",
+        "control",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "stream": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        },
+        "agents": {
+         "type": "boolean"
+        },
+        "type": {
+         "const": "live_agents"
+        }
+       },
+       "required": [
+        "stream",
+        "agents",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "stream": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        },
+        "type": {
+         "const": "live_closed"
+        }
+       },
+       "required": [
+        "stream",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "stream": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        },
+        "key": {
+         "description": "The request was honoured (a video stream, and none in the last 500 ms): the next picture, sent now, is a key frame.",
+         "type": "boolean"
+        },
+        "type": {
+         "const": "live_keyframe"
+        }
+       },
+       "required": [
+        "stream",
+        "key",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "stream": {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9_-]{8,64}$"
+        },
+        "width": {
+         "description": "The picture size the stream sends now (the source fitted to the viewer's box).",
+         "type": "integer",
+         "minimum": 1
+        },
+        "height": {
+         "type": "integer",
+         "minimum": 1
+        },
+        "fps": {
+         "description": "The frame rate now: lowered while frames back up, raised again as they drain, between 5 and the source's own rate (at most 30).",
+         "type": "integer",
+         "minimum": 1
+        },
+        "type": {
+         "const": "live_adapt"
+        }
+       },
+       "required": [
+        "stream",
+        "width",
+        "height",
+        "fps",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "const": "workflow_plan"
+        },
+        "name": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "run": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "unknown": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "panes": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "step": {
+            "type": "string"
+           },
+           "branch": {
+            "type": [
+             "integer",
+             "null"
+            ]
+           },
+           "plugin": {
+            "type": [
+             "string",
+             "null"
+            ]
+           },
+           "title": {
+            "type": "string"
+           },
+           "role": {
+            "type": [
+             "object",
+             "null"
+            ],
+            "properties": {
+             "id": {
+              "type": "string"
+             },
+             "ref": {
+              "type": "string"
+             },
+             "version": {
+              "type": "integer"
+             },
+             "hash": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "id",
+             "ref",
+             "version",
+             "hash"
+            ]
+           },
+           "helpers": {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           },
+           "worktree": {
+            "type": [
+             "string",
+             "null"
+            ]
+           },
+           "cwd": {
+            "type": [
+             "string",
+             "null"
+            ]
+           },
+           "not_applied": {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           }
+          },
+          "required": [
+           "step",
+           "branch",
+           "plugin",
+           "role",
+           "helpers",
+           "worktree",
+           "cwd"
+          ]
+         }
+        },
+        "worktrees": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "step": {
+            "type": "string"
+           },
+           "branch_index": {
+            "type": "integer"
+           },
+           "branch": {
+            "type": "string"
+           },
+           "path": {
+            "type": "string"
+           },
+           "repo": {
+            "type": "string"
+           },
+           "base": {
+            "type": "string"
+           },
+           "base_branch": {
+            "type": [
+             "string",
+             "null"
+            ]
+           }
+          },
+          "required": [
+           "step",
+           "branch_index",
+           "branch",
+           "path",
+           "repo",
+           "base",
+           "base_branch"
+          ]
+         }
+        },
+        "files": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "kind": {
+            "enum": [
+             "role_instructions",
+             "generated",
+             "outbox",
+             "run_record"
+            ]
+           },
+           "path": {
+            "type": "string"
+           },
+           "plugin": {
+            "type": "string"
+           },
+           "when": {
+            "enum": [
+             "at_start",
+             "after_step"
+            ]
+           },
+           "exists": {
+            "type": "boolean"
+           }
+          },
+          "required": [
+           "kind",
+           "path",
+           "when",
+           "exists"
+          ]
+         }
+        },
+        "roles": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "id": {
+            "type": "string"
+           },
+           "ref": {
+            "type": "string"
+           },
+           "version": {
+            "type": "integer"
+           },
+           "hash": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "id",
+           "ref",
+           "version",
+           "hash"
+          ]
+         }
+        },
+        "checks": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "plugin": {
+            "type": "string"
+           },
+           "name": {
+            "type": "string"
+           },
+           "version": {
+            "type": [
+             "string",
+             "null"
+            ]
+           },
+           "auth_state": {
+            "type": [
+             "string",
+             "null"
+            ]
+           },
+           "installed": {
+            "type": "boolean"
+           },
+           "signed_in": {
+            "type": [
+             "boolean",
+             "null"
+            ]
+           }
+          },
+          "required": [
+           "plugin",
+           "name",
+           "version",
+           "auth_state",
+           "installed",
+           "signed_in"
+          ]
+         }
+        },
+        "memory": {
+         "type": [
+          "object",
+          "null"
+         ],
+         "properties": {
+          "peak_agents": {
+           "type": "integer"
+          },
+          "per_agent_bytes": {
+           "type": "integer"
+          },
+          "peak_bytes": {
+           "type": "integer"
+          },
+          "free_bytes": {
+           "type": [
+            "integer",
+            "null"
+           ]
+          },
+          "level": {
+           "enum": [
+            "ok",
+            "tight",
+            "over",
+            "unknown"
+           ]
+          },
+          "cost": {
+           "type": "null"
+          }
+         },
+         "required": [
+          "peak_agents",
+          "per_agent_bytes",
+          "peak_bytes",
+          "free_bytes",
+          "level",
+          "cost"
+         ]
+        },
+        "cost": {
+         "type": "null"
+        },
+        "problems": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "severity": {
+            "enum": [
+             "error",
+             "blocks_run",
+             "warning",
+             "info"
+            ]
+           },
+           "code": {
+            "type": "string"
+           },
+           "path": {
+            "type": "string"
+           },
+           "message": {
+            "type": "string"
+           },
+           "fixes": {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           },
+           "line": {
+            "type": "integer"
+           },
+           "step": {
+            "type": "string"
+           },
+           "branch": {
+            "type": "integer"
+           },
+           "steps": {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           }
+          },
+          "required": [
+           "severity",
+           "code",
+           "path",
+           "message",
+           "fixes"
+          ]
+         }
+        },
+        "can_run": {
+         "type": "boolean"
+        },
+        "source": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "type",
+        "name",
+        "run",
+        "unknown",
+        "panes",
+        "worktrees",
+        "files",
+        "roles",
+        "checks",
+        "memory",
+        "cost",
+        "problems",
+        "can_run"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "const": "workflow_started"
+        },
+        "run": {
+         "type": "object"
+        },
+        "panes": {
+         "type": "array"
+        },
+        "worktrees": {
+         "type": "array"
+        },
+        "files": {
+         "type": "array"
+        },
+        "memory": {
+         "type": [
+          "object",
+          "null"
+         ]
+        },
+        "problems": {
+         "type": "array"
+        }
+       },
+       "required": [
+        "type",
+        "run",
+        "panes",
+        "worktrees"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "const": "workflow_list"
+        },
+        "runs": {
+         "type": "array"
+        }
+       },
+       "required": [
+        "type",
+        "runs"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "const": "workflow_run"
+        },
+        "run": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "type",
+        "run"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "const": "workflow_repo_list"
+        },
+        "repo_key": {
+         "type": "string"
+        },
+        "repo_root": {
+         "type": "string"
+        },
+        "files": {
+         "type": "array"
+        }
+       },
+       "required": [
+        "type",
+        "files"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "const": "workflow_approved"
+        },
+        "path": {
+         "type": "string"
+        },
+        "hash": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "type",
+        "path",
+        "hash"
+       ]
       }
      ]
     }
@@ -9109,6 +11057,72 @@
       "event",
       "data"
      ]
+    },
+    {
+     "properties": {
+      "event": {
+       "const": "run_started"
+      },
+      "data": {
+       "type": "object",
+       "properties": {
+        "runId": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "runId"
+       ]
+      }
+     },
+     "required": [
+      "event",
+      "data"
+     ]
+    },
+    {
+     "properties": {
+      "event": {
+       "const": "run_step_changed"
+      },
+      "data": {
+       "type": "object",
+       "properties": {
+        "runId": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "runId"
+       ]
+      }
+     },
+     "required": [
+      "event",
+      "data"
+     ]
+    },
+    {
+     "properties": {
+      "event": {
+       "const": "run_ended"
+      },
+      "data": {
+       "type": "object",
+       "properties": {
+        "runId": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "runId"
+       ]
+      }
+     },
+     "required": [
+      "event",
+      "data"
+     ]
     }
    ]
   },
@@ -9481,6 +11495,25 @@
     },
     "workspace_id": {
      "type": "string"
+    },
+    "workflow": {
+     "type": "object",
+     "properties": {
+      "runId": {
+       "type": "string"
+      },
+      "stepId": {
+       "type": "string"
+      },
+      "index": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "runId",
+      "stepId",
+      "index"
+     ]
     }
    },
    "required": [
@@ -10137,6 +12170,20 @@
     },
     "warnings": {
      "type": "array"
+    },
+    "widgets": {
+     "type": "array",
+     "description": "The plugin's widget.v1 declarations (docs/protocol.md \"Plugin widgets\"); absent from older runners.",
+     "items": {
+      "type": "object",
+      "properties": {
+       "name": { "type": "string" },
+       "title": { "type": "string" },
+       "data": { "type": "string" },
+       "items": { "type": "array" }
+      },
+      "required": ["name", "title", "data", "items"]
+     }
     }
    },
    "required": [
@@ -10520,7 +12567,11 @@
     "pane_id",
     "session_id",
     "started_at",
-    "ended_at"
+    "ended_at",
+    "artifacts",
+    "artifacts_pending",
+    "worktree",
+    "takeovers"
    ],
    "properties": {
     "task_id": {
@@ -10554,6 +12605,8 @@
       "spawn_failed",
       "timeout",
       "permission_needed",
+      "permission_never",
+      "ask_timed_out",
       "taken_over",
       "closed",
       "lost"
@@ -10606,8 +12659,309 @@
       "string",
       "null"
      ]
+    },
+    "artifacts": {
+     "type": "array",
+     "maxItems": 16,
+     "items": {
+      "oneOf": [
+       {
+        "type": "object",
+        "required": [
+         "path",
+         "project",
+         "name",
+         "size",
+         "sha256"
+        ],
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "project": {
+          "type": "string"
+         },
+         "name": {
+          "type": "string"
+         },
+         "size": {
+          "type": "integer",
+          "minimum": 0
+         },
+         "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+         }
+        },
+        "additionalProperties": false
+       },
+       {
+        "type": "object",
+        "required": [
+         "path",
+         "refused"
+        ],
+        "properties": {
+         "path": {
+          "type": "string"
+         },
+         "refused": {
+          "enum": [
+           "not_found",
+           "file_refused",
+           "too_large",
+           "not_supported"
+          ]
+         }
+        },
+        "additionalProperties": false
+       }
+      ]
+     }
+    },
+    "artifacts_pending": {
+     "type": "boolean"
+    },
+    "worktree": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "type": "object",
+       "required": [
+        "repo",
+        "path",
+        "branch",
+        "base",
+        "base_commit",
+        "head"
+       ],
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "path": {
+         "type": "string"
+        },
+        "branch": {
+         "type": "string"
+        },
+        "base": {
+         "type": "string"
+        },
+        "base_commit": {
+         "type": "string",
+         "pattern": "^[0-9a-f]{40,64}$"
+        },
+        "head": {
+         "type": [
+          "string",
+          "null"
+         ]
+        }
+       },
+       "additionalProperties": false
+      }
+     ]
+    },
+    "isolation": {
+     "enum": [
+      "none",
+      "user",
+      "container"
+     ]
+    },
+    "takeovers": {
+     "type": "array",
+     "maxItems": 32,
+     "items": {
+      "type": "object",
+      "required": [
+       "by",
+       "at",
+       "until"
+      ],
+      "properties": {
+       "by": {
+        "type": "string"
+       },
+       "at": {
+        "type": "string"
+       },
+       "until": {
+        "type": [
+         "string",
+         "null"
+        ]
+       }
+      },
+      "additionalProperties": false
+     }
     }
    }
+  },
+  "live_input_event": {
+   "oneOf": [
+    {
+     "type": "object",
+     "properties": {
+      "type": {
+       "const": "pointer"
+      },
+      "action": {
+       "enum": [
+        "down",
+        "up",
+        "move"
+       ]
+      },
+      "x": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 1
+      },
+      "y": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 1
+      },
+      "button": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 4
+      }
+     },
+     "required": [
+      "type",
+      "action",
+      "x",
+      "y"
+     ]
+    },
+    {
+     "type": "object",
+     "properties": {
+      "type": {
+       "const": "scroll"
+      },
+      "x": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 1
+      },
+      "y": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 1
+      },
+      "dx": {
+       "type": "number"
+      },
+      "dy": {
+       "type": "number"
+      }
+     },
+     "required": [
+      "type",
+      "x",
+      "y",
+      "dx",
+      "dy"
+     ]
+    },
+    {
+     "type": "object",
+     "properties": {
+      "type": {
+       "const": "key"
+      },
+      "action": {
+       "enum": [
+        "down",
+        "up"
+       ]
+      },
+      "key": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 32
+      }
+     },
+     "required": [
+      "type",
+      "action",
+      "key"
+     ]
+    },
+    {
+     "type": "object",
+     "properties": {
+      "type": {
+       "const": "text"
+      },
+      "text": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 256
+      }
+     },
+     "required": [
+      "type",
+      "text"
+     ]
+    }
+   ]
+  },
+  "live_source": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 128,
+     "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "kind": {
+     "enum": [
+      "test",
+      "window",
+      "simulator",
+      "emulator",
+      "usb"
+     ]
+    },
+    "name": {
+     "type": "string"
+    },
+    "width": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "height": {
+     "type": "integer",
+     "minimum": 1
+    },
+    "thumbnail": {
+     "type": "string",
+     "pattern": "^data:image/"
+    },
+    "app": {
+     "type": "string",
+     "description": "The app a window belongs to, for grouping in the picker."
+    },
+    "input": {
+     "type": "boolean",
+     "description": "The source takes input (its plugin has live.input). False: it only shows pictures, and live.control / live.agents on are refused with input_unsupported."
+    }
+   },
+   "required": [
+    "id",
+    "kind",
+    "name",
+    "width",
+    "height"
+   ]
   }
  },
  "$comment": "tmuxedo's runner API: requests and responses on the runner's local socket and in gateway req/res frames, and the events.subscribe stream. See runner/api/README.md."

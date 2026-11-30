@@ -7,6 +7,10 @@
 //!    runner process reattaches to the holder, and a gateway attach from
 //!    the last offset seen continues with no lost or duplicated bytes.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{check_counter, contiguous, FakeGateway, TOKEN};
@@ -36,7 +40,7 @@ fn start_holder(sock: &Path, log: &Path) -> Killer {
         .stderr(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + S;
+    let deadline = Instant::now() + common::patience(S);
     while UnixStream::connect(sock).is_err() {
         assert!(Instant::now() < deadline, "holder did not start");
         std::thread::sleep(Duration::from_millis(50));
@@ -90,7 +94,7 @@ fn holder_survives_a_sigkilled_client_and_replays_exactly() {
     wire::write_all(&mut s, &wire::encode_json(&Request::Spawn { rid: 1, spec })).unwrap();
 
     // Wait for the spawn to be confirmed before anybody attaches.
-    let deadline = Instant::now() + S;
+    let deadline = Instant::now() + common::patience(S);
     loop {
         assert!(Instant::now() < deadline, "spawn not confirmed");
         if let Ok(Msg::Json(j)) = rx.recv_timeout(Duration::from_millis(100)) {

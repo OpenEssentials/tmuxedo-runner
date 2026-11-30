@@ -4,6 +4,10 @@
 //! streamed events against `#/schemas/event` / `#/schemas/subscription_event`
 //! (runner/api/runner-api.schema.json).
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{next_json, schema_check, subscribe, H};
@@ -87,6 +91,18 @@ conformance! {
         assert_eq!(r["root_pane"]["cwd"], "/tmp");
         h.wait_alive("w2:p1").await;
         assert!(h.fails("workspace.create", json!({"cwd": "/no/such/dir"})).await["code"] == "invalid_cwd");
+    });
+    workspace_create_program => |h| Box::pin(async move {
+        // The root pane's own process (the Windows app's chosen shell), not the login shell.
+        let r = h.ok("workspace.create", json!({"cwd": "/tmp", "program": ["sh", "-c", "echo own-$((6*7)); exec sleep 60"]})).await;
+        let pane = r["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        h.wait_text(&pane, "own-42").await;
+        for bad in [json!([]), json!([""]), json!("sh"), json!([1]), json!(["sh", "a\0b"])] {
+            assert_eq!(h.fails("workspace.create", json!({"program": bad})).await["code"], "invalid_params", "{bad}");
+        }
+        assert_eq!(h.fails("workspace.create", json!({"program": vec!["x"; 65]})).await["code"], "invalid_params");
+        // null is the default shell.
+        h.ok("workspace.create", json!({"program": null})).await;
     });
     workspace_get => |h| Box::pin(async move {
         assert_eq!(h.ok("workspace.get", json!({"workspace_id": "w1"})).await["workspace"]["pane_count"], 1);
@@ -262,6 +278,9 @@ conformance! {
         assert_eq!(p["pane"]["state_labels"]["working"], "thinking");
     });
     pane_process_info => |h| Box::pin(async move {
+        // Once the shell runs a command: before its exec, the pane's process is still this test.
+        h.ok("pane.send_text", json!({"pane_id": "w1:p1", "text": "echo pi-$((2*4))\n"})).await;
+        h.wait_text("w1:p1", "pi-8").await;
         let r = h.ok("pane.process_info", json!({"pane_id": "w1:p1"})).await;
         assert!(r["process_info"]["shell_pid"].as_u64().unwrap() > 0);
         assert!(!r["process_info"]["foreground_processes"].as_array().unwrap().is_empty());
@@ -433,6 +452,9 @@ conformance! {
             (json!({"pattern": "columns", "focus": "w1:p99"}), "invalid_params"),
             (json!({"pattern": "columns", "expect_rev": 0}), "changed"),
             (json!({}), "invalid_params"),
+            (json!({"pattern": "columns", "gather": "everywhere"}), "invalid_params"),
+            // A field this runner does not know is refused by name, not ignored.
+            (json!({"pattern": "columns", "split_side": "left"}), "unknown_field"),
         ];
         for (mut params, code) in cases {
             params["tab_id"] = json!("w1:t1");
@@ -467,6 +489,19 @@ conformance! {
         for p in &panes {
             h.wait_alive(p).await;
         }
+        let unknown = h.fails("layout.arrange", json!({"tab_id": "w1:t1", "root": start, "side": "left"})).await;
+        assert!(unknown["message"].as_str().unwrap().contains("side"), "{unknown}");
+
+        // Tab merge (proof:tab-merge/auto-split): another workspace's pane is refused
+        // without gather "machine" and moves in with it; its emptied workspace closes.
+        let w2 = h.ok("workspace.create", json!({"cwd": "/tmp"})).await;
+        let foreign = w2["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        let merged = json!({"type": "split", "direction": "right", "ratio": 0.5, "first": start, "second": {"type": "pane", "pane_id": foreign}});
+        assert_eq!(h.fails("layout.arrange", json!({"tab_id": "w1:t1", "root": merged})).await["code"], "cross_workspace");
+        let m = h.ok("layout.arrange", json!({"tab_id": "w1:t1", "root": merged, "gather": "machine"})).await;
+        assert_eq!(m["layout"]["root"]["second"]["pane_id"], foreign.as_str(), "{m}");
+        assert_eq!(h.ok("workspace.list", json!({})).await["workspaces"].as_array().unwrap().len(), 1);
+        h.wait_alive(&foreign).await;
     });
     worktree_list => |h| Box::pin(async move {
         let repo = git_repo(h).await;
@@ -612,8 +647,12 @@ conformance! {
             h.wait_text(pane, "ENV-2-END").await;
             let r = h.ok("pane.read", json!({"pane_id": pane, "source": "recent_unwrapped", "lines": 60})).await;
             let text = r["read"]["text"].as_str().unwrap().to_string();
-            // The shell prompt can land in front of the first output line (typed-ahead input).
-            let lines: Vec<&str> = text.lines().map(|l| l.trim_end().trim_start_matches("$ ")).collect();
+            // The shell prompt (`$ `, or `# ` as root in CI) can land in front of
+            // the first output line (typed-ahead input).
+            let lines: Vec<&str> = text
+                .lines()
+                .map(|l| l.trim_end().trim_start_matches("$ ").trim_start_matches("# "))
+                .collect();
             for want in [
                 format!("TMUXEDO_PANE_ID={pane}"),
                 "TMUXEDO_WORKSPACE_ID=w1".to_string(),
@@ -726,6 +765,7 @@ conformance! {
         assert_eq!(r["type"], "usage_list");
         assert_eq!(r["enabled"], false);
         assert_eq!(r["records"], json!([]));
+        assert_eq!(r["links"], json!([]), "no plan links while AI usage is off");
     });
     needs_respond => |h| Box::pin(async move {
         // Answers come from people through tmuxedo, never from the local socket
@@ -742,6 +782,14 @@ conformance! {
         assert_eq!(r["logs"][0]["event"], "plugin.enabled", "newest first");
         let all = h.ok("plugin.log.list", json!({})).await;
         assert_eq!(all["logs"].as_array().unwrap().len(), 2);
+    });
+    // A `custom` widget's data from its plugin's helper; the helper itself: tests/widget.rs.
+    plugin_widget_read => |h| Box::pin(async move {
+        assert_eq!(h.fails("plugin.widget_read", json!({})).await["code"], "invalid_params");
+        let e = h.fails("plugin.widget_read", json!({"plugin_id": "claude", "widget": "queue"})).await;
+        assert_eq!(e["code"], "not_found");
+        let e = h.fails("plugin.widget_read", json!({"plugin_id": "nope", "widget": "queue"})).await;
+        assert_eq!(e["code"], "plugin_not_found");
     });
     // Agent chat: the happy paths (with a scripted agent) are in tests/chat.rs,
     // schema-checked there too; here, the shapes with no session and no API key.
@@ -773,6 +821,9 @@ conformance! {
     chat_mode => |h| Box::pin(async move {
         assert_eq!(h.fails("chat.mode", json!({"session_id": "c-00000000", "mode": "plan_first"})).await["code"], "chat_not_found");
     });
+    chat_model => |h| Box::pin(async move {
+        assert_eq!(h.fails("chat.model", json!({"session_id": "c-00000000", "model": "sonnet"})).await["code"], "chat_not_found");
+    });
     chat_respond => |h| Box::pin(async move {
         let p = json!({"session_id": "c-00000000", "need_id": "n1", "response": {"kind": "deny"}});
         assert_eq!(h.fails("chat.respond", p).await["code"], "chat_not_found");
@@ -803,7 +854,7 @@ conformance! {
         // Locally, the caller's folder names the project.
         let r = h.ok("files.list", json!({"cwd": h.dir.path().display().to_string()})).await;
         assert!(r["project"].as_str().unwrap().starts_with("path_"), "{r}");
-        assert_eq!(h.fails("files.list", json!({})).await["code"], "invalid_params");
+        assert_eq!(h.fails("files.list", json!({})).await["code"], "no_project");
     });
     files_stat => |h| Box::pin(async move {
         let root = h.dir.path().join("files").canonicalize().unwrap();
@@ -899,6 +950,20 @@ conformance! {
         // Gateway only (web picks the relay): refused on the local socket.
         let p = json!({"mac": "02:00:00:00:00:01", "broadcast": "255.255.255.255"});
         assert_eq!(h.fails("wol.send", p).await["code"], "not_supported");
+    });
+    devices_lease => |h| Box::pin(async move {
+        // Device loans are run from the website (web decides who borrows): refused on the local socket.
+        let p = json!({"lease": "l1", "platform": "android", "avd": "Pixel_8"});
+        assert_eq!(h.fails("devices.lease", p).await["code"], "not_supported");
+    });
+    devices_release => |h| Box::pin(async move {
+        assert_eq!(h.fails("devices.release", json!({"lease": "l1"})).await["code"], "not_supported");
+    });
+    devices_leases => |h| Box::pin(async move {
+        assert_eq!(h.fails("devices.leases", json!({})).await["code"], "not_supported");
+    });
+    devices_catalog => |h| Box::pin(async move {
+        assert_eq!(h.fails("devices.catalog", json!({})).await["code"], "not_supported");
     });
     fs_stat => |h| Box::pin(async move {
         assert_eq!(h.fails("fs.stat", json!({"root": "r0123456789abcdef", "path": "README.md"})).await["code"], "not_supported");
@@ -1048,6 +1113,20 @@ conformance! {
     task_cancel => |h| Box::pin(async move {
         assert_eq!(h.fails("task.cancel", json!({"task_id": "nope"})).await["code"], "task_not_found");
     });
+    task_takeover => |h| Box::pin(async move {
+        assert_eq!(h.fails("task.takeover", json!({"task_id": "nope", "by": "Sam"})).await["code"], "task_not_found");
+    });
+    task_handback => |h| Box::pin(async move {
+        assert_eq!(h.fails("task.handback", json!({"task_id": "nope"})).await["code"], "task_not_found");
+    });
+    // The dry run in full, and that it changes nothing: tests/workflow_plan.rs.
+    workflow_plan => |h| Box::pin(async move {
+        let team = "schema = 1\nname = \"t\"\n[[step]]\nid = \"bb\"\nagent = { plugin = \"claude\" }\nprompt = \"x\"\n";
+        let r = h.ok("workflow.plan", json!({"text": team, "cwd": "/"})).await;
+        assert_eq!(r["type"], "workflow_plan");
+        assert_eq!(r["panes"][0]["step"], "bb");
+        assert_eq!(h.fails("workflow.plan", json!({})).await["code"], "invalid_params");
+    });
     every_schema_method_is_implemented_and_tested => |h| Box::pin(async move {
         // The schema lists exactly the methods the runner dispatches, each has its own
         // schema-validated test above, and none answers unknown_method.
@@ -1062,6 +1141,130 @@ conformance! {
             let r = h.raw(m, json!({})).await;
             assert_ne!(r["error"]["code"], "unknown_method", "{m}: {r}");
         }
+    });
+    // The engine in full: tests/workflow_run.rs.
+    workflow_start => |h| Box::pin(async move {
+        assert_eq!(h.fails("workflow.start", json!({})).await["code"], "invalid_params");
+    });
+    workflow_list => |h| Box::pin(async move {
+        assert_eq!(h.ok("workflow.list", json!({})).await["runs"], json!([]));
+    });
+    workflow_get => |h| Box::pin(async move {
+        assert_eq!(h.fails("workflow.get", json!({"run_id": "1"})).await["code"], "workflow_run_not_found");
+        assert_eq!(h.fails("workflow.get", json!({"run_id": "../1"})).await["code"], "invalid_params");
+    });
+    workflow_cancel => |h| Box::pin(async move {
+        assert_eq!(h.fails("workflow.cancel", json!({"run_id": "1"})).await["code"], "workflow_run_not_found");
+    });
+    workflow_repo_list => |h| Box::pin(async move {
+        assert_eq!(h.fails("workflow.repo_list", json!({"cwd": "/"})).await["code"], "not_git_worktree");
+    });
+    workflow_approve => |h| Box::pin(async move {
+        assert_eq!(h.fails("workflow.approve", json!({})).await["code"], "invalid_params");
+    });
+    // Live view (docs/design/live-view.md): the test pattern only behind its flag.
+    live_sources => |h| Box::pin(async move {
+        assert_eq!(h.ok("live.sources", json!({})).await["sources"], json!([]));
+        let h = H::start_with(|o| o.live.test_source = true).await;
+        let r = h.ok("live.sources", json!({})).await;
+        assert_eq!(r["sources"][0]["id"], "test:pattern");
+        assert_eq!(r["sources"][0]["kind"], "test");
+        // Served through the live-source contract: the test pattern takes input.
+        assert_eq!(r["sources"][0]["input"], true);
+    });
+    live_open => |h| Box::pin(async move {
+        assert_eq!(h.fails("live.open", json!({"source": "test:pattern"})).await["code"], "source_not_found");
+        let h = H::start_with(|o| o.live.test_source = true).await;
+        let r = h.ok("live.open", json!({"source": "test:pattern", "quality": "medium"})).await;
+        assert_eq!(r["type"], "live_stream");
+        assert_eq!((r["width"].clone(), r["height"].clone(), r["codec"].clone()), (json!(320), json!(180), json!("image/bmp")));
+        assert_eq!(r["control"], false);
+        assert_eq!(r["still"], "image/bmp");
+        assert_eq!(h.fails("live.open", json!({})).await["code"], "invalid_params");
+        // D-LV8: a viewer lists the codecs it decodes; none it knows (or a
+        // runner without an encoder) means stills, as for an older viewer.
+        let r = h.ok("live.open", json!({"source": "test:pattern", "codecs": ["av1"]})).await;
+        assert_eq!((r["codec"].clone(), r.get("video")), (json!("image/bmp"), None));
+        let r = h.ok("live.open", json!({"source": "test:pattern", "codecs": ["vp8"]})).await;
+        if tmuxedo_runner::live_video::available().contains(&"vp8") {
+            assert_eq!((r["codec"].clone(), r["video"].clone()), (json!("vp8"), json!("vp8")));
+        } else {
+            assert_eq!(r["codec"], "image/bmp");
+        }
+        assert_eq!(h.fails("live.open", json!({"source": "test:pattern", "codecs": "vp8"})).await["code"], "invalid_params");
+    });
+    live_keyframe => |h| Box::pin(async move {
+        assert_eq!(h.fails("live.keyframe", json!({"stream": "ls_0000000000000000"})).await["code"], "stream_not_found");
+        let h = H::start_with(|o| o.live.test_source = true).await;
+        let s = h.ok("live.open", json!({"source": "test:pattern"})).await["stream"].as_str().unwrap().to_owned();
+        // A still stream: every picture is a key frame already.
+        let r = h.ok("live.keyframe", json!({"stream": s})).await;
+        assert_eq!((r["type"].clone(), r["key"].clone()), (json!("live_keyframe"), json!(false)));
+        assert_eq!(h.fails("live.keyframe", json!({})).await["code"], "invalid_params");
+    });
+    live_adapt => |h| Box::pin(async move {
+        let fit = |s: &str, w: u32, h: u32| json!({"stream": s, "fit": {"width": w, "height": h}});
+        assert_eq!(h.fails("live.adapt", fit("ls_0000000000000000", 160, 90)).await["code"], "stream_not_found");
+        let h = H::start_with(|o| o.live.test_source = true).await;
+        // Opened to fit a 160x160 box: the 320x180 pattern goes out at 160x90.
+        let s = h.ok("live.open", json!({"source": "test:pattern", "fit": {"width": 160, "height": 160}})).await;
+        assert_eq!((s["width"].clone(), s["height"].clone()), (json!(320), json!(180)));
+        let s = s["stream"].as_str().unwrap().to_owned();
+        let r = h.ok("live.adapt", json!({"stream": s})).await;
+        assert_eq!((r["type"].clone(), r["width"].clone(), r["height"].clone(), r["fps"].clone()), (json!("live_adapt"), json!(160), json!(90), json!(5)));
+        // A bigger box never goes above the source; lag alone is fine too.
+        let r = h.ok("live.adapt", fit(&s, 4000, 4000)).await;
+        assert_eq!((r["width"].clone(), r["height"].clone()), (json!(320), json!(180)));
+        assert_eq!(h.ok("live.adapt", json!({"stream": s, "lag": 120})).await["type"], "live_adapt");
+        assert_eq!(h.fails("live.adapt", fit(&s, 8, 90)).await["code"], "invalid_params");
+        assert_eq!(h.fails("live.adapt", json!({"stream": s, "lag": -1})).await["code"], "invalid_params");
+        assert_eq!(h.fails("live.open", json!({"source": "test:pattern", "fit": {"width": 0, "height": 9}})).await["code"], "invalid_params");
+    });
+    live_input => |h| Box::pin(async move {
+        let click = |s: &str| json!({"stream": s, "events": [{"type": "pointer", "action": "down", "x": 0.25, "y": 0.5}]});
+        assert_eq!(h.fails("live.input", click("ls_0000000000000000")).await["code"], "stream_not_found");
+        let h = H::start_with(|o| o.live.test_source = true).await;
+        let s = h.ok("live.open", json!({"source": "test:pattern"})).await["stream"].as_str().unwrap().to_owned();
+        // The grant rule: no input until control is on.
+        assert_eq!(h.fails("live.input", click(&s)).await["code"], "control_required");
+        h.ok("live.control", json!({"stream": s, "on": true})).await;
+        assert_eq!(h.ok("live.input", click(&s)).await["accepted"], 1);
+    });
+    live_control => |h| Box::pin(async move {
+        let h2 = H::start_with(|o| o.live.test_source = true).await;
+        let s = h2.ok("live.open", json!({"source": "test:pattern"})).await["stream"].as_str().unwrap().to_owned();
+        assert_eq!(h2.ok("live.control", json!({"stream": s, "on": true})).await["control"], true);
+        assert_eq!(h2.ok("live.control", json!({"stream": s, "on": false})).await["control"], false);
+        assert_eq!(h.fails("live.control", json!({"stream": s, "on": true})).await["code"], "stream_not_found");
+    });
+    live_agents => |h| Box::pin(async move {
+        assert_eq!(h.fails("live.agents", json!({"stream": "ls_0000000000000000", "on": true})).await["code"], "stream_not_found");
+        let h = H::start_with(|o| o.live.test_source = true).await;
+        let s = h.ok("live.open", json!({"source": "test:pattern"})).await["stream"].as_str().unwrap().to_owned();
+        let on = h.ok("live.agents", json!({"stream": s, "on": true})).await;
+        assert_eq!((on["type"].clone(), on["agents"].clone()), (json!("live_agents"), json!(true)));
+        assert_eq!(h.ok("live.agents", json!({"stream": s, "on": false})).await["agents"], false);
+        assert_eq!(h.fails("live.agents", json!({"stream": s, "on": "yes"})).await["code"], "invalid_params");
+    });
+    live_action => |h| Box::pin(async move {
+        assert_eq!(h.fails("live.action", json!({"stream": "ls_0000000000000000", "action": "home"})).await["code"], "stream_not_found");
+        let h = H::start_with(|o| o.live.test_source = true).await;
+        let s = h.ok("live.open", json!({"source": "test:pattern"})).await["stream"].as_str().unwrap().to_owned();
+        assert_eq!(h.fails("live.action", json!({"stream": s, "action": "Home!"})).await["code"], "invalid_params");
+        // The test pattern is no device: device actions are for the devices plugin only.
+        h.ok("live.control", json!({"stream": s, "on": true})).await;
+        assert_eq!(h.fails("live.action", json!({"stream": s, "action": "home"})).await["code"], "not_supported");
+        // A screenshot's reply carries the device's PNG as base64 (no device here, so the shape alone).
+        let shot = |png: serde_json::Value| json!({"id": "s", "result": {"type": "live_action", "stream": s, "action": "screenshot", "png": png}});
+        schema_check("success_response", &shot(json!("iVBORw0KGgo="))).unwrap();
+        assert!(schema_check("success_response", &shot(json!("not base64!"))).is_err());
+    });
+    live_close => |h| Box::pin(async move {
+        assert_eq!(h.fails("live.close", json!({"stream": "ls_0000000000000000"})).await["code"], "stream_not_found");
+        let h = H::start_with(|o| o.live.test_source = true).await;
+        let s = h.ok("live.open", json!({"source": "test:pattern"})).await["stream"].as_str().unwrap().to_owned();
+        assert_eq!(h.ok("live.close", json!({"stream": s})).await["type"], "live_closed");
+        assert_eq!(h.fails("live.close", json!({"stream": s})).await["code"], "stream_not_found");
     });
 }
 

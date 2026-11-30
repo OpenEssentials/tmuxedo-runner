@@ -51,7 +51,7 @@ pub fn settings_json(hook_exe: &Path) -> Value {
 /// Claude's generated `--settings` document; `usage` adds the status line.
 pub fn settings_json_with(hook_exe: &Path, usage: bool) -> Value {
     plugin::claude()
-        .settings_doc(hook_exe, usage)
+        .settings_doc(hook_exe, usage, None)
         .expect("the claude manifest generates hook settings")
 }
 
@@ -158,7 +158,6 @@ pub fn resume_argv_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn settings_register_every_event() {
@@ -182,7 +181,7 @@ mod tests {
         let real = d.path().join("real");
         std::fs::create_dir_all(&real).unwrap();
         std::fs::write(real.join("claude"), "#!/bin/sh\necho REAL \"$@\"\n").unwrap();
-        std::fs::set_permissions(real.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::platform::set_mode(real.join("claude"), 0o755).unwrap();
         let path = format!("{}:{}:/usr/bin:/bin", shim.display(), real.display());
         let out = std::process::Command::new(shim.join("claude"))
             .arg("--version")

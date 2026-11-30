@@ -38,6 +38,39 @@ export interface PluginInfo {
   auth?: AgentAuth;
   /** Why the state is not `enabled` (e.g. "needs contract 2"). */
   reason?: string;
+  /** The manifest's `[multi_agent]`: how the CLI runs roles as helpers. Absent: an older runner. */
+  multiAgent?: PluginMultiAgent;
+  /** `true`: the agent can open as a chat on this machine ("New session" offers it). Absent: an older runner, or no chat mode. */
+  chat?: true;
+  /** The manifest's `[usage] link`: the agent's plan on the vendor's site (`https`, at most 200 characters). Absent: none. */
+  usageLink?: string;
+}
+
+/** A `[usage] link` a client may show (the Rust side's `usage_link_ok`). */
+export const usageLinkOk = (v: unknown): v is string => typeof v === 'string' && v.length <= 200 && /^https:\/\/[!#-&(-;=?-[\]-_a-~]+$/.test(v);
+
+/**
+ * `hello.runner.plugins[].multiAgent` (docs/protocol.md "Roles"). Field names
+ * as in the manifest and as the workflow validator reads them
+ * (runner/crates/schema/src/workflow_check.rs). `limits` are the CLI's own
+ * setting keys, not numbers; `workflowCaps` turns them into numbers.
+ */
+export interface PluginMultiAgent {
+  subagents: 'native' | 'none';
+  /** Fields the CLI's helper format carries; a trailing `?` = only some versions. */
+  role_fields: string[];
+  /** Plugin ids whose roles this CLI can host as helpers. */
+  hosts: string[];
+  limits: { max_concurrency?: string; max_depth?: string };
+}
+
+/** One plugin as the workflow validator's `caps` wants it: limits are numbers, or left out when unknown. */
+export interface WorkflowCap {
+  name?: string;
+  subagents: 'native' | 'none';
+  role_fields: string[];
+  hosts: string[];
+  limits: { max_concurrency?: number; max_depth?: number };
 }
 
 /** The plugin whose `hello.claudeVersion` / `claudeAuth` the legacy fields describe. */
@@ -57,6 +90,57 @@ export function parseAgentAuth(v: unknown): AgentAuth | undefined {
   };
 }
 
+const FIELD = /^[a-z_]{1,32}\??$/;
+const SETTING_KEY = /^[A-Za-z0-9._-]{1,128}$/;
+
+function strings(v: unknown, ok: RegExp): string[] {
+  return Array.isArray(v) ? v.slice(0, 32).filter((x): x is string => typeof x === 'string' && ok.test(x)) : [];
+}
+
+function parseMultiAgent(v: unknown): PluginMultiAgent | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  if (o.subagents !== 'native' && o.subagents !== 'none') return undefined;
+  const l = o.limits && typeof o.limits === 'object' && !Array.isArray(o.limits) ? (o.limits as Record<string, unknown>) : {};
+  const key = (k: unknown) => (typeof k === 'string' && SETTING_KEY.test(k) ? k : undefined);
+  const [c, d] = [key(l.max_concurrency), key(l.max_depth)];
+  return {
+    subagents: o.subagents, role_fields: strings(o.role_fields, FIELD), hosts: strings(o.hosts, PLUGIN_ID),
+    limits: { ...(c ? { max_concurrency: c } : {}), ...(d ? { max_depth: d } : {}) },
+  };
+}
+
+/** `a.b` in a plugin's settings, when it is a whole number of at least 0. */
+function settingNumber(values: Record<string, unknown> | undefined, key: string | undefined): number | undefined {
+  if (!key) return undefined;
+  let at: unknown = values;
+  for (const part of key.split('.')) {
+    if (!at || typeof at !== 'object' || Array.isArray(at)) return undefined;
+    at = (at as Record<string, unknown>)[part];
+  }
+  return typeof at === 'number' && Number.isSafeInteger(at) && at >= 0 ? at : undefined;
+}
+
+/**
+ * The validator's `caps` from what a machine's hello said and the settings
+ * each plugin gets there. A limit whose setting is not set is left out: the
+ * validator treats it as unknown and warns about nothing.
+ */
+export function workflowCaps(plugins: readonly PluginInfo[], values: (plugin: string) => Record<string, unknown> | undefined = () => undefined): Record<string, WorkflowCap> {
+  const out: Record<string, WorkflowCap> = {};
+  for (const p of plugins) {
+    if (!p.multiAgent) continue;
+    const v = values(p.id);
+    const [c, d] = [settingNumber(v, p.multiAgent.limits.max_concurrency), settingNumber(v, p.multiAgent.limits.max_depth)];
+    out[p.id] = {
+      ...(p.agent ? { name: p.agent } : {}),
+      subagents: p.multiAgent.subagents, role_fields: p.multiAgent.role_fields, hosts: p.multiAgent.hosts,
+      limits: { ...(c !== undefined ? { max_concurrency: c } : {}), ...(d !== undefined ? { max_depth: d } : {}) },
+    };
+  }
+  return out;
+}
+
 /** `hello.runner.plugins` → valid rows (junk rows and fields dropped); undefined when absent or not a list. */
 export function parsePluginInfos(v: unknown): PluginInfo[] | undefined {
   if (!Array.isArray(v)) return undefined;
@@ -67,12 +151,16 @@ export function parsePluginInfos(v: unknown): PluginInfo[] | undefined {
     if (typeof o.id !== 'string' || !PLUGIN_ID.test(o.id) || !PLUGIN_STATES.includes(o.state as PluginState)) continue;
     if (out.some((p) => p.id === o.id)) continue;
     const auth = parseAgentAuth(o.auth);
+    const multiAgent = parseMultiAgent(o.multiAgent);
     out.push({
       id: o.id, version: s(o.version, 64), contract: s(o.contract, 64), state: o.state as PluginState,
       ...(typeof o.agent === 'string' && o.agent ? { agent: o.agent.slice(0, 64) } : {}),
       ...(typeof o.agentVersion === 'string' && o.agentVersion ? { agentVersion: o.agentVersion.slice(0, 64) } : {}),
       ...(auth ? { auth } : {}),
       ...(typeof o.reason === 'string' && o.reason ? { reason: o.reason.slice(0, 256) } : {}),
+      ...(multiAgent ? { multiAgent } : {}),
+      ...(o.chat === true ? { chat: true as const } : {}),
+      ...(usageLinkOk(o.usageLink) ? { usageLink: o.usageLink } : {}),
     });
   }
   return out;
@@ -117,6 +205,8 @@ export interface ConfigPlugin {
       enabled: boolean;
       /** The needs-you alerts on (USAGE_ALERT_LEVELS; 100 = the limit, which offers to resume at the reset). Absent = all. */
       alerts?: number[];
+      /** After a restart, an agent whose session window is at this percentage or more waits to be opened (50..100). Absent = 80. */
+      lazyPct?: number;
     };
   };
 }
@@ -128,6 +218,15 @@ export const USAGE_ALERT_LEVELS = [80, 95, 100] as const;
 export function parseAlertLevels(v: unknown): number[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return USAGE_ALERT_LEVELS.filter((l) => v.includes(l));
+}
+
+/** The restart-time lazy resume threshold when none is set, and the lowest one taken (100 = only at the limit). */
+export const USAGE_LAZY_PCT_DEFAULT = 80;
+export const USAGE_LAZY_PCT_MIN = 50;
+
+/** `settings.usage.lazyPct` → a whole number from 50 to 100, else undefined (the default). */
+export function parseLazyPct(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isInteger(v) && v >= USAGE_LAZY_PCT_MIN && v <= 100 ? v : undefined;
 }
 
 /** Built-in plugins web configures besides Claude (PLAN Phase 16). */
@@ -142,10 +241,11 @@ export const USAGE_PLUGINS = ['claude', 'codex'] as const;
  * `config.claude.args` (dual-write: both go out; a new runner reads
  * `plugins`, an old one `claude`).
  */
-export function configPlugins(claudeArgs: readonly string[], opts: { skill?: boolean; keystroke?: boolean; keystrokePlugins?: readonly string[]; /** AI usage for the plugins that can report it (USAGE_PLUGINS); not given = not sent, which a runner reads as off. */ usage?: boolean; /** The usage alert levels on; not given = all. */ usageAlerts?: readonly number[] } = {}): ConfigPlugin[] {
+export function configPlugins(claudeArgs: readonly string[], opts: { skill?: boolean; keystroke?: boolean; keystrokePlugins?: readonly string[]; /** AI usage for the plugins that can report it (USAGE_PLUGINS); not given = not sent, which a runner reads as off. */ usage?: boolean; /** The usage alert levels on; not given = all. */ usageAlerts?: readonly number[]; /** The lazy resume threshold; not given = the default. */ usageLazyPct?: number } = {}): ConfigPlugin[] {
   const skill = { enabled: opts.skill ?? true };
   const alerts = opts.usageAlerts !== undefined ? { alerts: parseAlertLevels([...opts.usageAlerts]) } : {};
-  const usage = opts.usage !== undefined ? { usage: { enabled: opts.usage, ...alerts } } : {};
+  const lazy = parseLazyPct(opts.usageLazyPct);
+  const usage = opts.usage !== undefined ? { usage: { enabled: opts.usage, ...alerts, ...(lazy !== undefined ? { lazyPct: lazy } : {}) } } : {};
   return [
     {
       id: LEGACY_PLUGIN,
@@ -176,7 +276,8 @@ export function parseConfigPlugins(v: unknown): ConfigPlugin[] | undefined {
     const usage = st.usage as Record<string, unknown> | undefined;
     if (usage && typeof usage.enabled === 'boolean') {
       const alerts = parseAlertLevels(usage.alerts);
-      settings.usage = { enabled: usage.enabled, ...(alerts ? { alerts } : {}) };
+      const lazyPct = parseLazyPct(usage.lazyPct);
+      settings.usage = { enabled: usage.enabled, ...(alerts ? { alerts } : {}), ...(lazyPct !== undefined ? { lazyPct } : {}) };
     }
     out.push({ id: o.id, ...(typeof o.version === 'string' ? { version: o.version } : {}), ...(typeof o.digest === 'string' ? { digest: o.digest } : {}), ...(Object.keys(settings).length ? { settings } : {}) });
   }

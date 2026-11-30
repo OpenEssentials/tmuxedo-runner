@@ -11,6 +11,10 @@
 //! - a scripted agent, started through the real shim, that reads the
 //!   generated skill and follows it (names its pane with the `tmuxedo` CLI).
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, Conn, FakeGateway, H};
@@ -51,10 +55,7 @@ fn fake_bin() -> &'static Path {
         std::fs::write(d.join("claude"), FAKE_CLAUDE).unwrap();
         std::fs::set_permissions(d.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::os::unix::fs::symlink(BIN, d.join("tmuxedo"));
-        std::env::set_var(
-            "PATH",
-            format!("{}:{}", d.display(), std::env::var("PATH").unwrap_or_default()),
-        );
+        common::prepend_path(&d);
         d
     })
 }
@@ -133,6 +134,9 @@ async fn hello_lists_plugins_beside_the_legacy_fields() {
     // installed here, so neither tracks a login (no "sign in" for an absent CLI).
     let ids: Vec<&str> = plugins.iter().map(|p| p["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["claude", "codex", "cursor"], "{plugins:?}");
+    // Cursor has no usage source: its manifest's plan link, for the web's "Cursor plan ↗".
+    assert_eq!(plugins[2]["usageLink"], "https://cursor.com/dashboard");
+    assert!(plugins[..2].iter().all(|p| p.get("usageLink").is_none()), "{plugins:?}");
     for p in &plugins[1..] {
         assert_eq!(p["state"], "enabled");
         assert!(p.get("auth").is_none() && p.get("agentVersion").is_none(), "{p}");
@@ -144,6 +148,9 @@ async fn hello_lists_plugins_beside_the_legacy_fields() {
     assert_eq!(p["state"], "enabled");
     assert_eq!(p["agent"], "claude");
     assert_eq!(p["agentVersion"], "2.1.289");
+    // Every built-in agent has a chat mode, so "New session" may offer it (C4); clients
+    // leave out one whose CLI was not found (no agentVersion).
+    assert!(plugins.iter().all(|p| p["chat"] == true), "{plugins:?}");
     // One login state, two places: plugins[claude].auth is claudeAuth.
     assert_eq!(p["auth"], runner["claudeAuth"]);
     // The shape the TypeScript side parses (fixtures/plugins.json `dual`).

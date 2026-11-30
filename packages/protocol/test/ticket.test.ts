@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHmac } from 'node:crypto';
-import { mintTicket, verifyTicket, ticketOwner, TICKET_AUDIENCE, TICKET_TTL_SECONDS } from '../src/ticket.js';
+import { mintTicket, verifyTicket, shareLiveSources, SHARE_LIVE_MAX, ticketName, ticketOwner, TICKET_AUDIENCE, TICKET_NAME_MAX, TICKET_TTL_SECONDS } from '../src/ticket.js';
 
 const SECRET = 'x'.repeat(48);
 const OTHER = 'y'.repeat(48);
@@ -102,6 +102,45 @@ describe('attach tickets', () => {
       expect(verifyTicket(forge({ sub: 'g', mid: 'm1', share, browse: true }), SECRET, now)).toEqual({ ok: false, reason: 'malformed' });
       expect(verifyTicket(forge({ sub: 'g', mid: 'm1', share, demo: ['m1'] }), SECRET, now)).toEqual({ ok: false, reason: 'malformed' });
       expect(verifyTicket(forge({ sub: 'g', mid: 'm1', share }), SECRET, now).ok).toBe(true);
+    });
+
+    it('carries the live sources shared with the guest; none is left out, and a bad list is refused', () => {
+      const r = verifyTicket(mintTicket({ ...base, sub: 'g', scope: 'observe', mid: 'm1', share: { ...share, live: ['window:42', 'test:pattern'] } }, SECRET), SECRET, now);
+      expect(r.ok && r.claims.share?.live).toEqual(['window:42', 'test:pattern']);
+      const none = verifyTicket(mintTicket({ ...base, sub: 'g', scope: 'observe', mid: 'm1', share: { ...share, live: [] } }, SECRET), SECRET, now);
+      expect(none.ok && none.claims.share && 'live' in none.claims.share).toBe(false);
+      expect(() => mintTicket({ ...base, mid: 'm1', share: { ...share, live: ['bad id'] } }, SECRET)).toThrow(/share ticket/);
+      expect(verifyTicket(forge({ sub: 'g', mid: 'm1', share: { ...share, live: 'window:42' } }), SECRET, now)).toEqual({ ok: false, reason: 'malformed' });
+      expect(verifyTicket(forge({ sub: 'g', mid: 'm1', share: { ...share, live: ['a/b'] } }), SECRET, now)).toEqual({ ok: false, reason: 'malformed' });
+      expect(verifyTicket(forge({ sub: 'g', mid: 'm1', share: { ...share, live: Array.from({ length: SHARE_LIVE_MAX + 1 }, (_, i) => `w:${i}`) } }), SECRET, now)).toEqual({ ok: false, reason: 'malformed' });
+    });
+
+    it('shareLiveSources keeps valid ids once, at most SHARE_LIVE_MAX', () => {
+      expect(shareLiveSources(['a:1', 'a:1', 'bad id', 7, 'b:2'])).toEqual(['a:1', 'b:2']);
+      expect(shareLiveSources('a:1')).toEqual([]);
+      expect(shareLiveSources(Array.from({ length: 40 }, (_, i) => `w:${i}`))).toHaveLength(SHARE_LIVE_MAX);
+    });
+  });
+  describe('name claim (live view: "Watched by …")', () => {
+    const t = Math.floor(now.getTime() / 1000);
+    const forge = (claims: Record<string, unknown>) => {
+      const body = Buffer.from(JSON.stringify({ aud: TICKET_AUDIENCE, iat: t, exp: t + 60, sub: 'u1', sid: 's1', scope: 'observe', ...claims })).toString('base64url');
+      return `t1.${body}.${createHmac('sha256', SECRET).update(`t1.${body}`).digest('base64url')}`;
+    };
+    it('carries a cleaned name, and leaves an empty one out', () => {
+      const r = verifyTicket(mintTicket({ ...base, mid: 'm1', name: '  Ada\u0007 L.\n ' }, SECRET), SECRET, now);
+      expect(r.ok && r.claims.name).toBe('Ada  L.');
+      const none = verifyTicket(mintTicket({ ...base, mid: 'm1', name: ' \t ' }, SECRET), SECRET, now);
+      expect(none.ok && 'name' in none.claims).toBe(false);
+      expect(ticketName('x'.repeat(200))).toHaveLength(TICKET_NAME_MAX);
+      expect(ticketName(42)).toBe('');
+    });
+    it('refuses a signed name that is not clean', () => {
+      expect(verifyTicket(forge({ name: '' }), SECRET, now)).toEqual({ ok: false, reason: 'malformed' });
+      expect(verifyTicket(forge({ name: 7 }), SECRET, now)).toEqual({ ok: false, reason: 'malformed' });
+      expect(verifyTicket(forge({ name: 'a\nb' }), SECRET, now)).toEqual({ ok: false, reason: 'malformed' });
+      expect(verifyTicket(forge({ name: 'y'.repeat(TICKET_NAME_MAX + 1) }), SECRET, now)).toEqual({ ok: false, reason: 'malformed' });
+      expect(verifyTicket(forge({ name: 'Ada' }), SECRET, now).ok).toBe(true);
     });
   });
 });

@@ -23,8 +23,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tmuxedo_protocol::usage::{
-    usage_plan_ok, SessionUsage, SpentWindow, UsageContext, UsageRecord, UsageWindow, SESSION_TOKENS_MAX,
-    USAGE_MIN_INTERVAL_MS, USAGE_WINDOWS_MAX,
+    usage_plan_ok, SessionUsage, SpentWindow, UsageContext, UsageMetered, UsageRecord, UsageWindow, METERED_COST_MAX,
+    METERED_TOKENS_MAX, SESSION_TOKENS_MAX, USAGE_MIN_INTERVAL_MS, USAGE_WINDOWS_MAX,
 };
 
 /// The most status-line JSON read (a real one is a few KiB). More than this:
@@ -214,7 +214,7 @@ pub fn run_statusline(stdin: &mut impl Read, env: &StatusEnv) -> (Vec<u8>, i32) 
 /// it. The runner checks the caller by walking its process ancestry, so this process must still be
 /// alive when the request is read; one that wrote and exited was always refused as not in the pane.
 fn report(socket: &Path, plugin: &str, pane_id: Option<&str>, reading: &Reading) {
-    let Ok(mut s) = std::os::unix::net::UnixStream::connect(socket) else {
+    let Ok(mut s) = crate::platform::connect_local(socket) else {
         return;
     };
     let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
@@ -269,7 +269,7 @@ pub fn user_command(config_dir: Option<&Path>, project: Option<&Path>) -> Option
 /// its exit status. Stopped (with everything it started) after `timeout`:
 /// then nothing is printed.
 fn run_user(cmd: &str, input: &[u8], timeout: Duration) -> (Vec<u8>, i32) {
-    use std::os::unix::process::CommandExt;
+    use crate::platform::CommandExt;
     use std::process::{Command, Stdio};
     let Ok(mut child) = Command::new("/bin/sh")
         .arg("-c")
@@ -309,22 +309,27 @@ fn run_user(cmd: &str, input: &[u8], timeout: Duration) -> (Vec<u8>, i32) {
         }
     }
     if code.is_none() {
-        // SAFETY: the child is the leader of its own process group (process_group(0)); the
+        // The child is the leader of its own process group (process_group(0)); the
         // signal goes to that group only.
-        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        crate::platform::signal(-(child.id() as i32), crate::platform::sig::SIGKILL);
         let _ = child.wait();
         return (vec![], 0);
     }
     (out.unwrap_or_default(), code.unwrap_or(0))
 }
 
+use crate::platform::local_tm;
+
+/// The runner's local calendar day of a time (Unix ms), for a `metered`
+/// total's `period: "today"`. Two times on the same local day give the same number.
+pub fn local_day(at_ms: u64) -> i64 {
+    local_tm(at_ms / 1000).map_or((at_ms / 86_400_000) as i64, |tm| {
+        i64::from(tm.tm_year) * 1000 + i64::from(tm.tm_yday)
+    })
+}
+
 fn local_hhmm(at_s: u64) -> Option<String> {
-    // `time_t` inferred: the named alias is deprecated on musl.
-    let t = at_s as _;
-    // SAFETY: `tm` is plain data that localtime_r fills; both pointers are valid for the call.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
-    ok.then(|| format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
+    local_tm(at_s).map(|tm| format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
 }
 
 /// `Opus · ctx 34% · 5h 62% (14:10)`: what is known, nothing else.
@@ -396,6 +401,23 @@ pub fn read_tail(source: &UsageSource, path: &Path, root: &Path, now_s: u64) -> 
 
 // ── what the runner keeps ────────────────────────────────────────────────
 
+/// A record's `mode` and `source` follow from what it holds: no plan windows
+/// but today's metered numbers is an API-key login, read from its telemetry.
+fn settle(r: &mut UsageRecord) {
+    if r.windows.is_empty() && r.metered.is_some() {
+        r.mode = "metered".into();
+        r.source = "otlp".into();
+    } else {
+        r.mode = "plan".into();
+    }
+}
+
+/// `old`'s metered numbers when they are from today (local day of `now_ms`).
+fn metered_today(old: Option<&UsageRecord>, now_ms: u64) -> Option<UsageMetered> {
+    old.filter(|o| local_day(o.observed_at) == local_day(now_ms))
+        .and_then(|o| o.metered.clone())
+}
+
 struct Entry {
     record: UsageRecord,
     dirty: bool,
@@ -407,6 +429,7 @@ pub const SPENT_PANES_MAX: usize = 64;
 pub const SPENT_EVENTS_MAX: usize = 256;
 
 /// One step in what a session used: a rise in a window, or tokens.
+#[derive(Serialize, Deserialize)]
 struct Step {
     at_ms: u64,
     window: Option<(String, Option<u32>, f64)>,
@@ -414,7 +437,8 @@ struct Step {
 }
 
 /// What one pane's agent used, step by step (the away digest asks "since when").
-#[derive(Default)]
+/// Kept in `<state>/usage-spent.json`, so a runner restart does not forget it.
+#[derive(Default, Serialize, Deserialize)]
 struct Spent {
     plugin: String,
     last_ms: u64,
@@ -444,8 +468,9 @@ fn credit(
     new: &[UsageWindow],
     tokens: Option<u64>,
     now_ms: u64,
-) {
+) -> bool {
     let now_s = now_ms / 1000;
+    let mut changed = false;
     if !spent.contains_key(pane) && spent.len() >= SPENT_PANES_MAX {
         let oldest = spent.iter().min_by_key(|(_, s)| s.last_ms).map(|(k, _)| k.clone());
         if let Some(k) = oldest {
@@ -470,6 +495,7 @@ fn credit(
             w.used_pct - o.used_pct
         };
         if rise > 0.0 {
+            changed = true;
             s.push(Step {
                 at_ms: now_ms,
                 window: Some((w.id.clone(), w.window_mins, rise)),
@@ -482,6 +508,7 @@ fn credit(
             Some(prev) if t >= prev => t - prev,
             _ => t,
         };
+        changed |= s.tokens_now != Some(t);
         s.tokens_now = Some(t);
         if used > 0 {
             s.push(Step {
@@ -491,6 +518,7 @@ fn credit(
             });
         }
     }
+    changed
 }
 
 /// A window with no reset time is trusted from disk for this long.
@@ -510,7 +538,13 @@ fn load_latest(path: &Path, now_ms: u64) -> BTreeMap<String, Entry> {
         r.windows.retain(|w| w.resets_at.map_or(fresh, |t| t > now_s));
         r.reached = r.windows.iter().find(|w| w.used_pct >= 100.0).map(|w| w.id.clone());
         r.context = None;
-        if r.windows.is_empty() || !r.ok() || out.len() >= ACCOUNTS_MAX || out.contains_key(&r.plugin) {
+        r.metered = metered_today(Some(&r), now_ms);
+        settle(&mut r);
+        if (r.windows.is_empty() && r.metered.is_none())
+            || !r.ok()
+            || out.len() >= ACCOUNTS_MAX
+            || out.contains_key(&r.plugin)
+        {
             continue;
         }
         out.insert(
@@ -525,6 +559,36 @@ fn load_latest(path: &Path, now_ms: u64) -> BTreeMap<String, Entry> {
     out
 }
 
+/// What sessions used, as saved by an earlier run (checked: a step that is
+/// not sound, or more than the caps, is left out).
+fn load_spent(path: &Path) -> BTreeMap<String, Spent> {
+    let saved: BTreeMap<String, Spent> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut out = BTreeMap::new();
+    let mut by_age: Vec<(String, Spent)> = saved.into_iter().collect();
+    by_age.sort_by_key(|(_, s)| std::cmp::Reverse(s.last_ms));
+    for (pane, mut s) in by_age.into_iter().take(SPENT_PANES_MAX) {
+        if pane.is_empty() || pane.len() > 64 || s.plugin.is_empty() || s.plugin.len() > 32 {
+            continue;
+        }
+        s.steps.retain(|st| {
+            st.window.as_ref().is_none_or(|(id, _, rise)| {
+                tmuxedo_protocol::usage::usage_id_ok(id) && rise.is_finite() && *rise > 0.0 && *rise <= 100.0
+            })
+        });
+        while s.steps.len() > SPENT_EVENTS_MAX {
+            s.steps.pop_front();
+        }
+        out.insert(pane, s);
+    }
+    out
+}
+
+/// Per-session use is written at most this often (the readings come every few seconds).
+const SPENT_SAVE_EVERY: Duration = Duration::from_secs(5);
+
 /// The newest record per plugin, and when each may be sent again.
 pub struct Store {
     salt_file: PathBuf,
@@ -534,22 +598,105 @@ pub struct Store {
     salt: Option<String>,
     entries: BTreeMap<String, Entry>,
     tailed: BTreeMap<String, Instant>,
-    /// Per pane: what its session used (in memory only; a restart starts afresh).
+    /// Per pane: what its session used, kept on disk (`usage-spent.json`).
     spent: BTreeMap<String, Spent>,
+    spent_file: PathBuf,
+    spent_dirty: bool,
+    spent_saved: Option<Instant>,
 }
 
 impl Store {
     pub fn new(state_dir: &Path) -> Self {
         let latest_file = state_dir.join("usage-latest.json");
         let entries = load_latest(&latest_file, crate::util::now_ms());
+        let spent_file = state_dir.join("usage-spent.json");
         Self {
             salt_file: state_dir.join("usage-salt"),
             latest_file,
             salt: None,
             entries,
             tailed: BTreeMap::new(),
-            spent: BTreeMap::new(),
+            spent: load_spent(&spent_file),
+            spent_file,
+            spent_dirty: false,
+            spent_saved: None,
         }
+    }
+
+    /// Write what sessions used, when it changed and at most every
+    /// [`SPENT_SAVE_EVERY`] (`force`: now, whatever the time).
+    pub fn flush_spent(&mut self, now: Instant, force: bool) {
+        if !self.spent_dirty
+            || (!force
+                && self
+                    .spent_saved
+                    .is_some_and(|t| now.duration_since(t) < SPENT_SAVE_EVERY))
+        {
+            return;
+        }
+        if let Ok(b) = serde_json::to_vec(&self.spent) {
+            let _ = crate::config::write_private(&self.spent_file, &b);
+        }
+        self.spent_dirty = false;
+        self.spent_saved = Some(now);
+    }
+
+    /// An API-key login's telemetry (the OTLP receiver): add `tokens` and
+    /// `cost_usd` to `plugin`'s total for today. The record turns `metered`
+    /// when it has no plan windows. True when the record changed.
+    pub fn note_metered(&mut self, plugin: &str, tokens: u64, cost_usd: f64, now_ms: u64) -> bool {
+        if (tokens == 0 && cost_usd <= 0.0) || !cost_usd.is_finite() || cost_usd < 0.0 {
+            return false;
+        }
+        if !self.entries.contains_key(plugin) && self.entries.len() >= ACCOUNTS_MAX {
+            return false;
+        }
+        let account_key = self.account_key(plugin);
+        let old = self.entries.get(plugin).map(|e| &e.record);
+        let mut m = metered_today(old, now_ms).unwrap_or(UsageMetered {
+            tokens: 0,
+            cost_usd: 0.0,
+            estimate: true,
+            period: "today".into(),
+        });
+        m.tokens = m.tokens.saturating_add(tokens).min(METERED_TOKENS_MAX);
+        m.cost_usd = (((m.cost_usd + cost_usd) * 10_000.0).round() / 10_000.0).min(METERED_COST_MAX);
+        let mut record = old.cloned().unwrap_or(UsageRecord {
+            plugin: plugin.to_string(),
+            account_key,
+            mode: "metered".into(),
+            plan: None,
+            windows: vec![],
+            context: None,
+            reached: None,
+            metered: None,
+            source: "otlp".into(),
+            observed_at: now_ms,
+        });
+        record.metered = Some(m);
+        record.observed_at = now_ms;
+        settle(&mut record);
+        if !record.ok() {
+            return false;
+        }
+        match self.entries.get_mut(plugin) {
+            Some(e) => {
+                e.record = record;
+                e.dirty = true;
+            }
+            None => {
+                self.entries.insert(
+                    plugin.to_string(),
+                    Entry {
+                        record,
+                        dirty: true,
+                        sent: None,
+                    },
+                );
+            }
+        }
+        self.save();
+        true
     }
 
     fn save(&self) {
@@ -570,7 +717,7 @@ impl Store {
             .map(|s| s.trim().to_string())
             .filter(|s| hex_ok(s))
             .unwrap_or_else(|| {
-                use std::os::unix::fs::OpenOptionsExt;
+                use crate::platform::fs::OpenOptionsExt;
                 let mut raw = [0u8; 32];
                 let _ = getrandom::getrandom(&mut raw);
                 let s: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -648,7 +795,7 @@ impl Store {
             used_pct,
             size,
         });
-        let record = UsageRecord {
+        let mut record = UsageRecord {
             plugin: plugin.to_string(),
             account_key,
             mode: "plan".into(),
@@ -659,21 +806,24 @@ impl Store {
             reached: windows.iter().find(|w| w.used_pct >= 100.0).map(|w| w.id.clone()),
             windows,
             context,
+            metered: metered_today(old, now_ms),
             source: r.source,
             observed_at: now_ms,
         };
+        settle(&mut record);
         if !record.ok() {
             return false;
         }
         if let Some(p) = pane {
             let before = old.map_or(&[][..], |o| o.windows.as_slice());
-            credit(&mut self.spent, plugin, p, before, &record.windows, r.tokens, now_ms);
+            self.spent_dirty |= credit(&mut self.spent, plugin, p, before, &record.windows, r.tokens, now_ms);
         }
         let same = old.is_some_and(|o| {
             let mut o = o.clone();
             o.observed_at = now_ms;
             o == record
         });
+        self.flush_spent(Instant::now(), false);
         match self.entries.get_mut(plugin) {
             Some(e) => {
                 e.record = record;
@@ -758,7 +908,12 @@ impl Store {
     /// Drop what was read for a plugin (its AI usage was turned off).
     pub fn forget(&mut self, plugin: &str) {
         self.tailed.remove(plugin);
+        let n = self.spent.len();
         self.spent.retain(|_, s| s.plugin != plugin);
+        if self.spent.len() != n {
+            self.spent_dirty = true;
+            self.flush_spent(Instant::now(), true);
+        }
         if self.entries.remove(plugin).is_some() {
             self.save();
         }
@@ -775,6 +930,9 @@ pub const METHODS: &[&str] = &["usage.list"];
 pub mod alerts;
 mod alerts_daemon;
 pub mod lazy;
+pub mod otlp;
+pub(crate) mod otlp_daemon;
 
-#[cfg(test)]
+// Unix: the reports come over a Unix socket.
+#[cfg(all(test, unix))]
 mod tests;

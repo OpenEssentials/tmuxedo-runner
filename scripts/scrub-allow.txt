@@ -8,3 +8,4 @@ email | runner/crates/runner/src/secrets/*.rs | session-bind | the name of an Op
 email | runner/crates/runner/src/project.rs | Org/Repo.git | a remote in scp form (user git at a public host) in the normaliser's docs
 email | runner/crates/runner/src/project.rs | Org/Shop.git | a remote in scp form in the normaliser's tests
 email | runner/crates/runner/src/project.rs | https://user | a made-up user in a URL the normaliser strips, in its tests
+home-path | runner/crates/runner/src/agent_path.rs | linuxbrew/.linuxbrew/bin | the fixed install prefix of Homebrew on Linux (owned by a system account, not a person), which agent lookup must search

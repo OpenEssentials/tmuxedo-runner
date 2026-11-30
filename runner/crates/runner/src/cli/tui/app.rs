@@ -129,6 +129,8 @@ pub struct Machine {
     pub plugins: super::plugins::PluginState,
     /// Needs-you items (super::needs, PLAN Phase 13).
     pub needs: super::needs::NeedsState,
+    /// Team runs, from `run` frames (super::runs).
+    pub runs: super::runs::RunsState,
     /// The relay that can wake it while offline (super::wake).
     pub wake_via: Option<String>,
     /// Offline and nothing on its network can wake it.
@@ -212,6 +214,8 @@ pub enum Mode {
     Palette,
     /// `prefix !` / `prefix N`: the Needs you list (super::needs), the selected row.
     Needs(usize),
+    /// `prefix T`: the team runs, with this line chosen (super::runs).
+    Runs(usize),
     /// `prefix Space`: the Arrange popup (super::arrange_ui), the selected picture or favourite.
     Arrange(usize),
     /// `s` in that popup: typing the favourite's name, the text so far.
@@ -353,6 +357,8 @@ pub struct App {
     pub keymap: Keymap,
     /// The pane a forwarded mouse press went to (drags and releases follow it).
     mouse_pane: Option<String>,
+    /// A divider being dragged with the mouse (super::snap).
+    pub divider: Option<super::snap::Drag>,
     /// Copy-on-select: drag to select, release copies (OSC 52).
     pub copy_on_select: bool,
     pub selection: Option<Selection>,
@@ -433,6 +439,7 @@ impl App {
             dismissed: HashSet::new(),
             keymap: Keymap::default(),
             mouse_pane: None,
+            divider: None,
             copy_on_select: true,
             selection: None,
             local_out: vec![],
@@ -591,6 +598,7 @@ impl App {
                     .or_else(|| old.as_ref().and_then(|o| o.auth.clone())),
                 plugins: old.as_ref().map(|o| o.plugins.clone()).unwrap_or_default(),
                 needs: old.as_ref().map(|o| o.needs.clone()).unwrap_or_default(),
+                runs: old.as_ref().map(|o| o.runs.clone()).unwrap_or_default(),
                 wake_via: super::wake::wake_via(it),
                 wake_blocked: super::wake::wake_blocked(it),
                 kept_awake: super::wake::kept_awake(it),
@@ -664,6 +672,7 @@ impl App {
         // Plugin surfaces and logins first (super::plugins); the frames are handled below as before.
         self.machines[mi].plugins.observe(v);
         self.machines[mi].needs.observe(v);
+        self.machines[mi].runs.observe(v);
         if matches!(
             v["t"].as_str(),
             Some("ui" | "event" | "welcome" | "machine" | "status" | "topology")
@@ -1301,6 +1310,7 @@ impl App {
                 }
             }
             Mode::Needs(cursor) => self.needs_key(cursor, k),
+            Mode::Runs(cursor) => self.runs_key(cursor, k),
             Mode::Arrange(sel) => self.arrange_key(sel, k),
             Mode::SaveFavourite(buf) => self.save_key(buf, k),
             Mode::Reply(item, buf) => self.reply_key(item, buf, k),
@@ -1436,6 +1446,7 @@ impl App {
             // Needs you (Phase 13): `!` when the overlay is not up (it says "don't show again" there), `N` always.
             KeyCode::Char('!') if super::overlay::free(&self.keymap, "!") => self.needs_open(),
             KeyCode::Char('N') if super::overlay::free(&self.keymap, "N") => self.needs_open(),
+            KeyCode::Char('T') if super::overlay::free(&self.keymap, "T") => self.runs_open(),
             // Phase 17: what each agent gets on this machine, read only.
             KeyCode::Char('S') if super::overlay::free(&self.keymap, "S") => self.agent_settings_open(),
             KeyCode::Char('F') if super::overlay::free(&self.keymap, "F") => self.files_open(),
@@ -1713,6 +1724,10 @@ impl App {
         let (x, y) = (m.column, m.row);
         let inside = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         let press = m.kind == MouseEventKind::Down(MouseButton::Left);
+        if self.divider.is_some() || (press && self.divider_press(x, y)) {
+            self.divider_mouse(m);
+            return;
+        }
         // An active selection follows the drag (clamped to its pane) and is
         // copied on release.
         if let Some(sel) = self.selection.as_ref().filter(|s| s.active) {

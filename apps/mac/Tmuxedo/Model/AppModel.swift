@@ -395,18 +395,24 @@ final class AppModel: ObservableObject {
 
     // MARK: - Dashboard snapshot
 
+    /// Every 3 s while the dashboard is open. Assigning a @Published value publishes even when
+    /// it is equal, and every view observing the model re-renders, so only a CHANGE is assigned.
     func refreshSnapshot() async {
-        guard supervisor.isRunning else { snapshot = .empty; snapshotError = nil; return }
+        guard supervisor.isRunning else { setSnapshot(.empty, error: nil); return }
         switch await readSnapshot(runnerSocket) {
         case let .success(s):
             let blocked = Set(s.needsYou.map(\.id))
             for a in s.needsYou where !lastBlocked.contains(a.id) { onNeedsYou?(a) }
             lastBlocked = blocked
-            snapshot = s
-            snapshotError = nil
+            setSnapshot(s, error: nil)
         case let .failure(e):
-            snapshotError = Self.describe(e)
+            setSnapshot(snapshot, error: Self.describe(e))
         }
+    }
+
+    private func setSnapshot(_ s: LocalAPI.Snapshot, error: String?) {
+        if s != snapshot { snapshot = s }
+        if error != snapshotError { snapshotError = error }
     }
 
     nonisolated static func describe(_ e: Error) -> String {

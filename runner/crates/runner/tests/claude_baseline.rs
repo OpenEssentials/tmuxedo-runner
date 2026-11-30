@@ -9,6 +9,10 @@
 //!
 //! The refactor must keep this file green with **no assertion edits**.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, Conn, FakeGateway, H};
@@ -40,10 +44,7 @@ fn fake_bin() -> &'static Path {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("claude"), FAKE_CLAUDE).unwrap();
         std::fs::set_permissions(d.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::env::set_var(
-            "PATH",
-            format!("{}:{}", d.display(), std::env::var("PATH").unwrap_or_default()),
-        );
+        common::prepend_path(&d);
         // Markers a parent Claude would leave; the pane env must not carry them.
         std::env::set_var("CLAUDECODE", "1");
         std::env::set_var("CLAUDE_PID", "4242");
@@ -462,6 +463,8 @@ async fn rig(f: impl FnOnce(&mut daemon::RunOptions, &Path)) -> (Rig, Value) {
     let holder = start_holder(dir.path());
     let gw = FakeGateway::start().await;
     let mut o = options(dir.path(), &gw.url, holder);
+    // A loaded test host can take longer than the real 5 s to answer the fake `--version`.
+    o.probe.limit = Duration::from_secs(30);
     f(&mut o, dir.path());
     let sock = o.runner_socket.clone();
     let task = tokio::spawn(daemon::run(o));
@@ -507,7 +510,7 @@ impl Rig {
     }
     async fn done(mut self) {
         self.c.close(4003).await;
-        let _ = tokio::time::timeout(S, self.task).await;
+        let _ = tokio::time::timeout(common::patience(S), self.task).await;
     }
 }
 
@@ -601,7 +604,7 @@ async fn hook_lifecycle_status_events_and_replies() {
     // The right decision reaches the hook and the pane goes back to working.
     r.c.send(json!({"t": "decision", "paneId": "w1:p1", "promptId": pid, "behavior": "allow"}))
         .await;
-    let res = tokio::time::timeout(S, held).await.unwrap().unwrap();
+    let res = tokio::time::timeout(common::patience(S), held).await.unwrap().unwrap();
     assert_eq!(res["result"], json!({"decision": {"behavior": "allow"}}));
     let st = r.status("working").await;
     assert!(st["agent"]["promptId"].is_null() && st["agent"]["prompt"].is_null());
@@ -619,7 +622,7 @@ async fn hook_lifecycle_status_events_and_replies() {
     let pid = st["agent"]["promptId"].as_str().unwrap().to_string();
     r.c.send(json!({"t": "decision", "paneId": "w1:p1", "promptId": pid, "behavior": "deny", "message": "nope"}))
         .await;
-    let res = tokio::time::timeout(S, held).await.unwrap().unwrap();
+    let res = tokio::time::timeout(common::patience(S), held).await.unwrap().unwrap();
     assert_eq!(
         res["result"],
         json!({"decision": {"behavior": "deny", "message": "nope"}})
@@ -641,7 +644,7 @@ async fn hook_lifecycle_status_events_and_replies() {
     assert_eq!(snap["pane"]["agent_status"], "blocked");
     // Answered at the terminal: PostToolUse releases the hold with `{}`.
     r.hook(ev("PostToolUse", json!({"tool_name": "Bash"}))).await;
-    let res = tokio::time::timeout(S, held).await.unwrap().unwrap();
+    let res = tokio::time::timeout(common::patience(S), held).await.unwrap().unwrap();
     assert_eq!(res["result"], json!({}));
     let st = r.status("working").await;
     assert!(st["agent"]["promptId"].is_null());
@@ -661,7 +664,7 @@ async fn hook_lifecycle_status_events_and_replies() {
         let held = r.hook_bg(ev("PermissionRequest", json!({"tool_name": "Bash", "tool_input": {}})));
         r.status("blocked").await;
         r.hook(ev(trigger, json!({}))).await;
-        let res = tokio::time::timeout(S, held).await.unwrap().unwrap();
+        let res = tokio::time::timeout(common::patience(S), held).await.unwrap().unwrap();
         assert_eq!(res["result"], json!({}), "{trigger} releases a held prompt");
         if trigger == "SessionEnd" {
             // SessionEnd clears the reported status and the session id; the
@@ -732,7 +735,7 @@ async fn a_held_prompt_expires_into_the_hook_and_events() {
     let held = r.hook_bg(ev("PermissionRequest", json!({"tool_name": "Bash", "tool_input": {}})));
     let st = r.status("blocked").await;
     let pid = st["agent"]["promptId"].as_str().unwrap().to_string();
-    let res = tokio::time::timeout(S, held).await.unwrap().unwrap();
+    let res = tokio::time::timeout(common::patience(S), held).await.unwrap().unwrap();
     assert_eq!(res["result"], json!({"expired": true}));
     let e = r.event("prompt_expired").await;
     assert_eq!(

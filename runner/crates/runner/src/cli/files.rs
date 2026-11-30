@@ -191,7 +191,7 @@ pub fn run(rest: &[String]) -> Result<(), String> {
             }
             std::fs::copy(&src, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
             // Copies are the person's files now: writable, never executable.
-            let _ = std::fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o644));
+            let _ = crate::platform::set_mode(&dest, 0o644);
             println!("{}", dest.display());
             Ok(())
         }

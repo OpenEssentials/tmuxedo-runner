@@ -218,7 +218,11 @@ pub fn rows(view: &View) -> Vec<(Tone, String)> {
             } else {
                 format!("sends data to {}", hosts.join(", "))
             };
-            let from = if a["from"] == "workspace" {
+            // "account": the person turned it on for every machine of theirs.
+            // "workspace" is an older server's admin switch.
+            let from = if a["from"] == "account" {
+                "your account"
+            } else if a["from"] == "workspace" {
                 "workspace"
             } else {
                 "this machine"

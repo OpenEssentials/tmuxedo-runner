@@ -1,0 +1,161 @@
+#!/bin/bash
+# A scripted stand-in for Claude Code, started through the runner's PATH shim
+# (so it gets tmuxedo's generated --settings) exactly as the real one would be.
+# It drives the REAL `tmuxedo-runner hook` binary: SessionStart → for every
+# line typed at "prompt>": UserPromptSubmit (working) → PermissionRequest
+# (blocked; the hook holds until a decision arrives from the web UI) → prints
+# the decision → Stop (done). Modelled on runner/crates/runner/tests/claude.rs.
+# Like Claude it keeps a transcript (from the first turn on) and names it in its hooks;
+# `say TEXT`, `busy` and `done` are turns that write it (opening the session as a chat
+# shows them): a whole turn, and a turn that stays working until `done`.
+# Started for agent chat (structured mode, `-p`): the stream-json stand-in instead.
+[ "$1" = "--version" ] && { echo "2.1.289 (Claude Code)"; exit 0; }
+for a in "$@"; do
+  [ "$a" = "-p" ] && exec node /opt/fake/chat.mjs "$@"
+done
+settings=""
+resume=""
+plugin_dir=""
+continue_last=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --settings) settings="$2"; shift 2 ;;
+    --resume) resume="$2"; shift 2 ;;
+    --session-id) session_id="$2"; shift 2 ;;
+    --continue|-c) continue_last=1; shift ;;
+    --plugin-dir) plugin_dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -f "$settings" ] || { echo "FAKE-CLAUDE: no --settings (not started through the tmuxedo shim)"; exit 3; }
+cmd=$(sed -n 's/.*"command": "\(.*\)",$/\1/p' "$settings" | head -n 1)
+hook() { printf '%s' "$1" | eval "$cmd"; }
+# A resumed session keeps its id, as Claude's does (agent chat's handoff to the terminal relies on it);
+# --continue reopens the last session this fake started; neither starts a new one.
+last="$HOME/.fake-claude-last"
+source=startup
+if [ -n "$resume" ]; then sid="$resume"; source=resume
+elif [ -n "$continue_last" ] && [ -s "$last" ]; then sid=$(cat "$last"); source=resume
+elif [ -n "$session_id" ]; then sid="$session_id"
+else sid="e2e-session-$$-$RANDOM"; fi
+printf '%s' "$sid" > "$last"
+# Claude's transcript: <config dir>/projects/<cwd, every other character a dash>/<session>.jsonl.
+transcript="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/${PWD//[^a-zA-Z0-9]/-}/$sid.jsonl"
+# One transcript line: tline user|assistant TEXT (quotes and backslashes dropped: it is JSON).
+tline() {
+  local t="${2//[\\\"]/}"
+  mkdir -p "${transcript%/*}"
+  if [ "$1" = user ]; then printf '{"type":"user","message":{"role":"user","content":"%s"}}\n' "$t" >> "$transcript"
+  else printf '{"type":"assistant","message":{"id":"m-%s","role":"assistant","content":[{"type":"text","text":"%s"}]}}\n' "$RANDOM$RANDOM" "$t" >> "$transcript"; fi
+}
+echo "FAKE-CLAUDE up (session $sid, $source)"
+hook '{"hook_event_name":"SessionStart","session_id":"'$sid'","cwd":"'"$PWD"'","source":"'$source'","transcript_path":"'"$transcript"'"}' >/dev/null
+n=0
+while true; do
+  printf 'prompt> '
+  IFS= read -r line || break
+  # Pasted text (what `agent.prompt` and a workflow send) arrives between the paste markers.
+  line=${line#$'\e[200~'}; line=${line%$'\e[201~'}
+  # /exit: Claude Code says the session ended, then exits (the pane's shell carries on).
+  if [ "$line" = "/exit" ] || [ "$line" = "bye" ]; then
+    hook '{"hook_event_name":"SessionEnd","session_id":"'$sid'","reason":"prompt_input_exit"}' >/dev/null
+    echo "FAKE-CLAUDE bye"
+    exit 0
+  fi
+  # What Claude Code prints when the signed-in account's organization turned it off.
+  if [ "$line" = "orgoff" ]; then
+    echo "Your organization has disabled Claude subscription access for Claude Code"
+    echo "· Use an Anthropic API key instead, or ask your admin to enable access"
+    continue
+  fi
+  # "follow the tmuxedo skill": read the generated skill (--plugin-dir) and run
+  # the naming command it teaches, as an agent would (PLAN Phase 12).
+  if [ "$line" = "follow the tmuxedo skill" ]; then
+    skill="$plugin_dir/skills/tmuxedo/SKILL.md"
+    if [ -z "$plugin_dir" ] || [ ! -f "$skill" ]; then echo "FAKE-CLAUDE: no tmuxedo skill"; continue; fi
+    cmd=$(grep -m1 '^tmuxedo pane rename ' "$skill" | sed 's/"fix login redirect"/"e2e followed the skill"/')
+    eval "$cmd" >/dev/null && echo "SKILL-FOLLOWED"
+    continue
+  fi
+  # Phase 13: a question asked on the screen (answered by keys from the web or the app),
+  # the same question whose screen then changes (a stale answer is refused), and links.
+  if [ "$line" = "ask a question" ] || [ "$line" = "ask then scroll" ]; then
+    hook '{"hook_event_name":"UserPromptSubmit","session_id":"'$sid'","prompt":"q"}' >/dev/null
+    printf '\n? Which colour should the button be?\n  1. Red\n  2. Blue\n  3. Green\nEsc to cancel\n'
+    hook '{"hook_event_name":"Notification","session_id":"'$sid'","notification_type":"elicitation_dialog","message":"Claude has a question"}' >/dev/null
+    if [ "$line" = "ask then scroll" ]; then sleep 4; printf 'still thinking about colours\nand about borders\n'; fi
+    if IFS= read -rsn1 -t 60 key; then
+      if [ "$key" = $'\e' ]; then echo "QUESTION-CANCELLED"; else echo "ANSWER:[$key]"; fi
+    else echo "NO-ANSWER"; fi
+    hook '{"hook_event_name":"Stop","session_id":"'$sid'"}' >/dev/null
+    echo "FAKE-CLAUDE DONE question"
+    continue
+  fi
+  # Turns that write the transcript: `say TEXT` (a whole turn), `busy` (working until `done`).
+  case "$line" in say\ *)
+    hook '{"hook_event_name":"UserPromptSubmit","session_id":"'$sid'","prompt":"say"}' >/dev/null
+    tline user "${line#say }"; tline assistant "You said ${line#say }"
+    hook '{"hook_event_name":"Stop","session_id":"'$sid'"}' >/dev/null
+    echo "FAKE-CLAUDE said"
+    continue ;;
+  esac
+  # `busy, spinning`: the same, with Claude's spinner left on the screen, so a runner that has
+  # only the screen to go on (it restarted and missed the hook) reads it as working too.
+  if [ "$line" = "busy" ] || [ "$line" = "busy, spinning" ]; then
+    tline user "keep working"
+    hook '{"hook_event_name":"UserPromptSubmit","session_id":"'$sid'","prompt":"keep working"}' >/dev/null
+    echo "FAKE-CLAUDE working"
+    if [ "$line" = "busy, spinning" ]; then echo "✶ Working… (3s · esc to interrupt)"; fi
+    continue
+  fi
+  if [ "$line" = "done" ]; then
+    tline assistant "Done in the terminal."
+    hook '{"hook_event_name":"Stop","session_id":"'$sid'"}' >/dev/null
+    echo "FAKE-CLAUDE finished"
+    continue
+  fi
+  # Its own browser login (the login callback relay journeys): a link only the agent may open as verified.
+  case "$line" in browse\ *) "$BROWSER" "${line#browse }"; continue ;; esac
+  if [ "$line" = "open my login" ]; then "$BROWSER" "https://claude.ai/oauth/authorize?code=true&client_id=e2e"; continue; fi
+  # "report usage": what Claude Code does when a status line is configured: it runs the statusLine
+  # command with its status JSON on stdin and shows what that prints (AI usage, PLAN Phase 20).
+  # "report usage N": the 5-hour window at N % instead, resetting in 10 minutes (a window of its
+  # own, so a plain "report usage" afterwards is a new window and closes N's usage alert).
+  if [ "$line" = "report usage" ] || [[ "$line" =~ ^report\ usage\ ([0-9]+)$ ]]; then
+    sl=$(sed -n '/"statusLine"/,$ s/.*"command": "\(.*\)",$/\1/p' "$settings" | head -n 1)
+    if [ -z "$sl" ]; then echo "FAKE-CLAUDE: no status line in --settings"; continue; fi
+    now=$(date +%s)
+    pct=62 reset=$((now + 4320))
+    if [ -n "${BASH_REMATCH[1]:-}" ] && [ "$line" != "report usage" ]; then pct=${BASH_REMATCH[1]} reset=$((now + 600)); fi
+    out=$(printf '%s' '{"session_id":"'$sid'","model":{"display_name":"Opus"},"workspace":{"project_dir":"'"$PWD"'"},"context_window":{"used_percentage":34,"context_window_size":200000},"rate_limits":{"five_hour":{"used_percentage":'$pct',"resets_at":'$reset'},"seven_day":{"used_percentage":41,"resets_at":'$((now + 259200))'}}}' | eval "$sl")
+    echo "STATUSLINE:$out"
+    continue
+  fi
+  if [ "$line" = "push it" ]; then
+    hook '{"hook_event_name":"UserPromptSubmit","session_id":"'$sid'","prompt":"push"}' >/dev/null
+    out=$(hook '{"hook_event_name":"PermissionRequest","session_id":"'$sid'","tool_name":"Bash","tool_input":{"command":"git push origin main","description":"Push"},"permission_suggestions":[]}')
+    echo "PUSHDECISION:$out"
+    hook '{"hook_event_name":"Stop","session_id":"'$sid'"}' >/dev/null
+    continue
+  fi
+  # "burst N": N quick turns (working → done, no permission prompt), so the
+  # machine's event log has more than one page (e2e/lib/events.ts).
+  if [[ "$line" =~ ^burst\ ([0-9]+)$ ]]; then
+    count=${BASH_REMATCH[1]}
+    for ((i = 1; i <= count; i++)); do
+      hook '{"hook_event_name":"UserPromptSubmit","session_id":"'$sid'","prompt":"burst '$i'"}' >/dev/null
+      hook '{"hook_event_name":"Stop","session_id":"'$sid'"}' >/dev/null
+    done
+    echo "FAKE-CLAUDE BURST-DONE"
+    continue
+  fi
+  n=$((n + 1))
+  hook '{"hook_event_name":"UserPromptSubmit","session_id":"'$sid'","prompt":"'"${line//\"/}"'"}' >/dev/null
+  echo "FAKE-CLAUDE working on: $line"
+  sleep 1
+  out=$(hook '{"hook_event_name":"PermissionRequest","session_id":"'$sid'","tool_name":"Bash","tool_input":{"command":"touch e2e-file-'$n'","description":"Create e2e file '$n'"},"permission_suggestions":[]}')
+  echo "DECISION$n:$out"
+  hook '{"hook_event_name":"PostToolUse","session_id":"'$sid'","tool_name":"Bash"}' >/dev/null
+  hook '{"hook_event_name":"Stop","session_id":"'$sid'"}' >/dev/null
+  echo "FAKE-CLAUDE DONE $n"
+done

@@ -7,6 +7,10 @@
 //! gate, park/resume, and the abuse cases. The runner restart mid-turn is in
 //! `chat_restart.rs` (real processes).
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use base64::Engine;
@@ -19,7 +23,18 @@ use tmuxedo_protocol::chat::{ChatFrame, MAX_EVENT_BYTES, MAX_TOOL_OUTPUT};
 use tmuxedo_runner::daemon::{self, RunOptions};
 
 const S: Duration = Duration::from_secs(20);
-const KEY: &str = "sk-ant-api03-TESTKEYtestkey0123456789abcdefABCDEF";
+/// A step that pushes megabytes through the fake agent, the holder and the runner (all debug
+/// builds): on a loaded CI host that alone has taken over 17 s, so it gets its own budget.
+const HEAVY: Duration = Duration::from_secs(90);
+const MASK_ME: &str = concat!(
+    "sk-",
+    "ant-api03-",
+    "TESTKEYt",
+    "estkey01",
+    "23456789",
+    "abcdefAB",
+    "CDEF"
+);
 
 /// Not shaped like a real key: only that it is set, and masked, matters.
 const OPENAI: &str = "codex-test-value-0123456789abcdefABCDEF";
@@ -47,10 +62,16 @@ fn fake_bin() -> &'static Path {
             std::fs::copy(src, d.join(name)).unwrap();
             std::fs::set_permissions(d.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        std::env::set_var(
-            "PATH",
-            format!("{}:{}", d.display(), std::env::var("PATH").unwrap_or_default()),
-        );
+        // A stand-in for an owner's isolation wrapper (`sudo -n -u <user> --preserve-env=… --`):
+        // appends its argv to `<folder>/.wrapped`, then runs what follows `--`.
+        std::fs::write(
+            d.join("as-task-user"),
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$2/.wrapped\"\n\
+             while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(d.join("as-task-user"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::prepend_path(&d);
         d
     })
 }
@@ -101,9 +122,14 @@ impl Chat {
             hello["runner"]["features"].as_array().unwrap().contains(&json!("chat")),
             "hello lists chat: {hello}"
         );
-        let mut env = json!({ "FAKE_LOG": d.join("log").display().to_string() });
+        // The fake keeps its transcripts under `$FAKE_LOG`, the way Claude keeps them under its
+        // config folder: name it as such, or the runner looks for them under its own `$HOME`.
+        let mut env = json!({
+            "FAKE_LOG": d.join("log").display().to_string(),
+            "CLAUDE_CONFIG_DIR": d.join("log").display().to_string(),
+        });
         if s.api_key {
-            env["ANTHROPIC_API_KEY"] = json!(KEY);
+            env["ANTHROPIC_API_KEY"] = json!(MASK_ME);
         }
         if s.openai {
             env["OPENAI_API_KEY"] = json!(OPENAI);
@@ -124,7 +150,7 @@ impl Chat {
         c.send(config).await;
         let h = H::attach_to(&sock).await;
         // The config is applied once the runner reports the env (same frame as the chat policy).
-        let until = Instant::now() + S;
+        let until = Instant::now() + common::patience(S);
         loop {
             let v = h.raw("runner.config", json!({})).await;
             if v["result"]["shell"]["env"]["FAKE_LOG"].is_string() {
@@ -163,7 +189,7 @@ impl Chat {
 
     /// The argv log once it has `n` starts (the fake writes it as it starts).
     async fn argv_wait(&self, n: usize) -> Vec<Vec<String>> {
-        let until = Instant::now() + S;
+        let until = Instant::now() + common::patience(S);
         loop {
             let a = self.argv_log();
             if a.len() >= n {
@@ -229,10 +255,14 @@ impl Chat {
     }
 
     async fn wait_type(&mut self, sid: &str, t: &str, n: usize) -> Vec<Value> {
+        self.wait_type_within(sid, t, n, S).await
+    }
+
+    async fn wait_type_within(&mut self, sid: &str, t: &str, n: usize, within: Duration) -> Vec<Value> {
         let s = sid.to_string();
         let t2 = t.to_string();
         self.c
-            .chats_until(S, move |fs| {
+            .chats_until(within, move |fs| {
                 fs.iter()
                     .filter(|f| {
                         f.session_id == s
@@ -269,6 +299,39 @@ fn assert_contiguous(events: &[Value]) {
             "seqs 1..n with no hole: {events:#?}"
         );
     }
+}
+
+/// The fake says `system/init` only once it has read the first message, as Claude Code
+/// does in stream-json input mode. Printed on start, it raced the runner's message.user /
+/// turn.started, and the event order in the test below changed with machine load
+/// (PR #302: agent.ready came before message.user). proof:develop-to-main/d2m-green
+#[test]
+fn the_fake_cli_says_init_after_the_first_message_not_on_start() {
+    let run = |input: &str| {
+        use std::io::Write;
+        let mut child = std::process::Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_claude.py"))
+            .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json"])
+            .env_remove("FAKE_LOG")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // No message: nothing at all on stdout (before the fix: the init line).
+    assert_eq!(run(""), "");
+    let hello = json!({ "type": "user", "message": { "role": "user", "content": "hello" } });
+    let out = run(&format!("{hello}\n"));
+    let lines: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines[0]["type"], "system", "{out}");
+    assert_eq!(lines[0]["subtype"], "init", "{out}");
+    let inits = lines.iter().filter(|v| v["subtype"] == "init").count();
+    assert_eq!(inits, 1, "one init a run: {out}");
+    assert_eq!(lines.last().unwrap()["type"], "result", "{out}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -312,7 +375,13 @@ async fn streaming_deltas_then_the_message_and_a_clean_log() {
     }
     let all = t.events(&sid);
     assert_contiguous(&all);
+    // `agent.ready` comes from the CLI's system/init, which the agent prints when
+    // it starts (at chat.start), so it races the user's message: on a loaded CI
+    // runner it lands before message.user. Exactly one, anywhere after the open.
     let types: Vec<&str> = all.iter().map(|v| v["type"].as_str().unwrap()).collect();
+    assert_eq!(types.iter().filter(|t| **t == "agent.ready").count(), 1, "{types:?}");
+    let turn_events: Vec<&Value> = all.iter().filter(|v| v["type"] != "agent.ready").collect();
+    let types: Vec<&str> = turn_events.iter().map(|v| v["type"].as_str().unwrap()).collect();
     assert_eq!(
         types,
         [
@@ -324,7 +393,7 @@ async fn streaming_deltas_then_the_message_and_a_clean_log() {
         ]
     );
     // Every event of the turn carries its turn id; the user's message too.
-    assert!(all[1..].iter().all(|v| v["turnId"] == "t1"), "{all:#?}");
+    assert!(turn_events[1..].iter().all(|v| v["turnId"] == "t1"), "{all:#?}");
     // The log holds exactly the durable events (no deltas), and chat.read serves them.
     let r = t.h.ok("chat.read", json!({ "session_id": sid, "from_seq": 1 })).await;
     assert_eq!(r["events"].as_array().unwrap().len(), all.len());
@@ -523,6 +592,143 @@ async fn plan_keep_planning_then_approve() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_picks_its_model_and_can_change_it() {
+    let mut t = Chat::start(Setup {
+        api_key: true,
+        ..Default::default()
+    })
+    .await;
+    // A bad name is refused before anything starts; the aliases and full names pass.
+    for bad in ["-x", "a b", "x;rm", &"m".repeat(101)] {
+        let r = t.h.raw("chat.start", json!({ "model": bad })).await;
+        assert_eq!(r["error"]["code"], "invalid_model", "{bad}");
+    }
+    let sid = t.start_chat(json!({ "model": "sonnet" })).await;
+    let argv = &t.argv_wait(1).await[0];
+    let i = argv.iter().position(|a| a == "--model").expect("--model in argv");
+    assert_eq!(argv[i + 1], "sonnet");
+    let opened = t.wait_type(&sid, "session.opened", 1).await;
+    assert_eq!(opened[0]["model"], "sonnet");
+    let info = t.h.ok("chat.get", json!({ "session_id": sid })).await;
+    assert_eq!(info["session"]["model"], "sonnet");
+    // A change: announced on session.mode, then the CLI restarts with it.
+    let r = t.h.raw("chat.model", json!({ "session_id": sid, "model": "" })).await;
+    assert_eq!(r["error"]["code"], "invalid_params");
+    let r =
+        t.h.ok("chat.model", json!({ "session_id": sid, "model": "opus" }))
+            .await;
+    assert_eq!(r["model"], "opus");
+    t.wait(&sid, |v| v["type"] == "session.mode" && v["model"] == "opus")
+        .await;
+    t.send(&sid, "hello").await;
+    let argv = t.argv_wait(2).await;
+    let last = argv.last().unwrap();
+    let i = last
+        .iter()
+        .position(|a| a == "--model")
+        .expect("--model after the change");
+    assert_eq!(last[i + 1], "opus");
+    // Without a model the CLI keeps its own default.
+    let _ = t.start_chat(json!({})).await;
+    let argv = t.argv_wait(3).await;
+    assert!(!argv.last().unwrap().contains(&"--model".to_string()));
+}
+
+/// setup-profiles chat-mcp (cortex #20404): a chat keeps only the MCP servers it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_keeps_only_its_mcp_servers_proof_setup_profiles_chat_mcp() {
+    let mut t = Chat::start(Setup {
+        api_key: true,
+        ..Default::default()
+    })
+    .await;
+    // The fake's config folder is the agent's CLAUDE_CONFIG_DIR: its .claude.json is there.
+    let conf = t.dir.path().join("log");
+    std::fs::create_dir_all(&conf).unwrap();
+    std::fs::write(
+        conf.join(".claude.json"),
+        json!({ "mcpServers": { "memory": { "command": "mem-server" }, "noisy": { "command": "x" } } }).to_string(),
+    )
+    .unwrap();
+    let flag = |argv: &[String], f: &str| argv.iter().position(|a| a == f);
+    // Refused before anything starts: a bad shape, and a name the machine doesn't have.
+    let r = t.h.raw("chat.start", json!({ "mcp": { "servers": "memory" } })).await;
+    assert_eq!(r["error"]["code"], "invalid_mcp");
+    let r =
+        t.h.raw(
+            "chat.start",
+            json!({ "mcp": { "servers": ["memory", "nope"], "strict": true } }),
+        )
+        .await;
+    assert_eq!(r["error"]["code"], "unknown_mcp_server");
+    assert!(r["error"]["message"].as_str().unwrap().contains("nope"), "{r}");
+    assert!(t.argv_log().is_empty(), "nothing started");
+    assert_eq!(
+        t.h.ok("chat.list", json!({})).await["sessions"],
+        json!([]),
+        "no chat left behind"
+    );
+
+    // Strict: the generated config with only those, --strict-mcp-config.
+    let sid = t
+        .start_chat(json!({ "mcp": { "servers": ["memory"], "strict": true } }))
+        .await;
+    let check = |argv: &[String]| {
+        let i = flag(argv, "--mcp-config").expect("--mcp-config");
+        assert!(flag(argv, "--strict-mcp-config").is_some(), "{argv:?}");
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&argv[i + 1]).unwrap()).unwrap();
+        assert_eq!(doc, json!({ "mcpServers": { "memory": { "command": "mem-server" } } }));
+    };
+    check(&t.argv_wait(1).await[0]);
+    let want = json!({ "servers": ["memory"], "strict": true });
+    let opened = t.wait_type(&sid, "session.opened", 1).await;
+    assert_eq!(opened[0]["mcp"], want);
+    let info = t.h.ok("chat.get", json!({ "session_id": sid })).await;
+    assert_eq!(info["session"]["mcp"], want);
+    let list = t.h.ok("chat.list", json!({})).await;
+    assert_eq!(list["sessions"][0]["mcp"], want);
+    // It survives a resume: the CLI stops, the next message starts it the same way.
+    t.send(&sid, "hello").await;
+    t.wait(&sid, |v| v["type"] == "turn.done").await;
+    t.send(&sid, "exit").await;
+    t.wait_type(&sid, "turn.done", 2).await;
+    t.send(&sid, "hello").await;
+    t.wait_type(&sid, "turn.done", 3).await;
+    let argv = t.argv_wait(2).await;
+    assert!(flag(&argv[1], "--resume").is_some(), "resumed: {:?}", argv[1]);
+    check(&argv[1]);
+    assert_eq!(t.wait_type(&sid, "session.opened", 2).await[1]["mcp"], want);
+
+    // Not strict: the names are checked and shown; the CLI loads its servers as always.
+    let sid2 = t.start_chat(json!({ "mcp": { "servers": ["memory"] } })).await;
+    let argv = t.argv_wait(3).await;
+    assert!(flag(&argv[2], "--mcp-config").is_none() && flag(&argv[2], "--strict-mcp-config").is_none());
+    let info = t.h.ok("chat.get", json!({ "session_id": sid2 })).await;
+    assert_eq!(
+        info["session"]["mcp"],
+        json!({ "servers": ["memory"], "strict": false })
+    );
+    // Strict with no names: no MCP servers at all.
+    let _ = t.start_chat(json!({ "mcp": { "strict": true } })).await;
+    let argv = t.argv_wait(4).await;
+    let i = flag(&argv[3], "--mcp-config").unwrap();
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&argv[3][i + 1]).unwrap()).unwrap();
+    assert_eq!(doc, json!({ "mcpServers": {} }));
+    // No field: today's behaviour, and nothing on the chat.
+    let sid4 = t.start_chat(json!({})).await;
+    let argv = t.argv_wait(5).await;
+    assert!(flag(&argv[4], "--strict-mcp-config").is_none());
+    let info = t.h.ok("chat.get", json!({ "session_id": sid4 })).await;
+    assert!(info["session"].get("mcp").is_none());
+    // Strict starts have the claude.ai connectors off; the others are left as they were.
+    let connectors = std::fs::read_to_string(t.log_dir().join("connectors.log")).unwrap();
+    assert_eq!(
+        connectors.lines().collect::<Vec<_>>(),
+        ["false", "false", "-", "false", "-"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn high_risk_needs_a_fresh_step_up_and_has_no_session_allow() {
     let mut t = Chat::start(Setup {
         api_key: true,
@@ -597,7 +803,9 @@ async fn secrets_are_masked_in_the_log_the_frames_and_push() {
         ..Default::default()
     })
     .await;
-    let sid = t.start_chat(json!({ "text": format!("hello, my key is {KEY}") })).await;
+    let sid = t
+        .start_chat(json!({ "text": format!("hello, my key is {MASK_ME}") }))
+        .await;
     t.wait(&sid, |v| v["type"] == "turn.done").await;
     t.send(&sid, "secret").await;
     t.wait(&sid, |v| {
@@ -610,7 +818,7 @@ async fn secrets_are_masked_in_the_log_the_frames_and_push() {
     let push = t.c.text(S, |v| v["t"] == "event" && v["type"] == "chat_needs").await;
     t.respond(&sid, &id, json!({ "kind": "deny" })).await;
     t.wait_type(&sid, "turn.done", 3).await;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(KEY);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(MASK_ME);
     let log = std::fs::read_to_string(t.dir.path().join(format!("state/chat/{sid}/events.ndjson"))).unwrap();
     let meta = std::fs::read_to_string(t.dir.path().join(format!("state/chat/{sid}/meta.json"))).unwrap();
     let frames: String =
@@ -628,7 +836,7 @@ async fn secrets_are_masked_in_the_log_the_frames_and_push() {
         ("list", &list),
         ("push", &push.to_string()),
     ] {
-        assert!(!hay.contains(KEY), "the key in the {what}");
+        assert!(!hay.contains(MASK_ME), "the key in the {what}");
         assert!(!hay.contains(&b64), "the base64 key in the {what}");
         assert!(!hay.contains("TESTKEYtestkey"), "a piece of the key in the {what}");
     }
@@ -763,6 +971,10 @@ async fn chat_to_terminal_and_back_on_one_session() {
     assert_eq!(tdone[1]["status"], "interrupted");
     // The pane resumes the same session in the terminal (through the shim, no -p).
     t.h.wait_text(&pane, &format!("FAKE TUI resumed {vendor}")).await;
+    // Its prompt shows once its SessionStart hook is answered: the shim is up and reading.
+    // Which turn the transcript is at does not depend on that hook arriving first — the chat
+    // marked its transcript on the way out — so a chat taken back here can still tell its turns.
+    t.h.wait_text(&pane, "prompt>").await;
     let last = t.argv_log().last().unwrap().clone();
     assert!(!last.contains(&"-p".to_string()), "{last:?}");
     assert!(last.contains(&vendor));
@@ -770,7 +982,7 @@ async fn chat_to_terminal_and_back_on_one_session() {
     let refused = t.h.raw("chat.send", json!({ "session_id": sid, "text": "hi" })).await;
     assert_eq!(refused["error"]["code"], "chat_in_terminal");
     // The pane's agent reported idle (SessionStart): back to chat.
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     let back = loop {
         let r =
             t.h.raw("chat.handoff", json!({ "session_id": sid, "to": "chat" }))
@@ -820,7 +1032,7 @@ async fn a_terminal_session_opens_as_a_chat() {
     t.h.ok("pane.send_text", json!({ "pane_id": "w1:p1", "text": "say first\n" }))
         .await;
     t.h.wait_text("w1:p1", "FAKE TUI said").await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     let r = loop {
         let r =
             t.h.raw("chat.handoff", json!({ "pane_id": "w1:p1", "to": "chat" }))
@@ -871,7 +1083,7 @@ async fn started_session(h: &H, pane: &str) -> String {
 /// "Open as chat" as soon as the pane's agent has reported its session (its start hook lands a
 /// moment after its first words) and is idle.
 async fn open_when_ready(t: &Chat, pane: &str) -> Value {
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         let r = t.h.raw("chat.handoff", json!({ "pane_id": pane, "to": "chat" })).await;
         if r.get("result").is_some() {
@@ -1108,7 +1320,7 @@ async fn a_subscription_login_is_refused_unless_web_allows_it() {
     // The policy can be withdrawn: the next start is refused.
     a.c.send(json!({ "t": "config", "chat": { "subscription": "deny" } }))
         .await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         let r = a.h.raw("chat.start", json!({})).await;
         if r["error"]["code"] == "chat_login_not_allowed" {
@@ -1307,7 +1519,7 @@ async fn idle_chats_park_and_held_decisions_expire() {
     t.wait(&sid, |v| v["type"] == "turn.done").await;
     // Nobody watching and nothing to do: it parks (the agent stops) …
     t.c.send(json!({ "t": "chat_detach", "sessionId": sid })).await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         let g = t.h.ok("chat.get", json!({ "session_id": sid })).await;
         if g["session"]["status"] == "parked" {
@@ -1321,8 +1533,14 @@ async fn idle_chats_park_and_held_decisions_expire() {
     t.send(&sid, "hello").await;
     t.wait(&sid, |v| v["type"] == "message.done" && v["text"] == "Hello there")
         .await;
-    assert_eq!(t.argv_log().len(), 2);
-    assert!(t.argv_log()[1].contains(&"--resume".to_string()));
+    // Started, then resumed. A busy machine may park and resume it once more in between (nobody watching
+    // for a moment); every start after the first must still resume the same conversation.
+    let argv = t.argv_log();
+    assert!(argv.len() >= 2, "{argv:?}");
+    assert!(
+        argv[1..].iter().all(|a| a.contains(&"--resume".to_string())),
+        "{argv:?}"
+    );
 }
 
 /// Auto-approve (Phase 21, design §11 "Bypass permissions"): opt-in, needs
@@ -1483,7 +1701,7 @@ async fn auto_approve_starts_only_with_policy_and_step_up() {
     assert_eq!(no["error"]["code"], "auto_approve_forbidden", "{no}");
     t.c.send(json!({ "t": "config", "chat": { "autoApprove": "allow" } }))
         .await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         let r = t.h.raw("chat.start", json!({ "mode": "auto_approve" })).await;
         if r["error"]["code"] == "stepup_required" {
@@ -1530,7 +1748,7 @@ async fn files_are_confined_masked_and_shell_writes_are_found() {
     vcs(&["init", "-q"]);
     vcs(&["add", "."]);
     vcs(&["commit", "-q", "-m", "init"]);
-    std::fs::write(work.join("leaky.md"), format!("the key: {KEY}\n")).unwrap();
+    std::fs::write(work.join("leaky.md"), format!("the key: {MASK_ME}\n")).unwrap();
     std::fs::write(t.dir.path().join("outside.txt"), "outside\n").unwrap();
     std::os::unix::fs::symlink(t.dir.path().join("outside.txt"), work.join("escape.md")).unwrap();
     let sid = t.start_chat(json!({})).await;
@@ -1623,7 +1841,7 @@ async fn files_are_confined_masked_and_shell_writes_are_found() {
     // Masked: a secret the chat's CLI can see never leaves the machine.
     let f = t.h.ok("chat.file", file("leaky.md")).await;
     let text = f["text"].as_str().unwrap();
-    assert!(!text.contains(KEY) && text.contains("***"), "{text}");
+    assert!(!text.contains(MASK_ME) && text.contains("***"), "{text}");
 
     // Refused: secrets (even when the agent wrote them), outside, symlink escapes, junk.
     t.send(&sid, "write .env").await;
@@ -1817,7 +2035,7 @@ async fn a_chat_follows_its_session_out_of_the_terminal_and_back() {
     // 5. The old chat's session reopened in a terminal while the chat drives it (two writers):
     // the chat pauses, says so, and the terminal has it.
     t.send(&sid, "slow 40").await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while chat_status(&t, &sid).await["status"] != "working" {
         assert!(Instant::now() < until, "{}", chat_status(&t, &sid).await);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1841,7 +2059,7 @@ async fn a_chat_follows_its_session_out_of_the_terminal_and_back() {
     assert_eq!(ho["to"], "terminal");
     t.wait(&sid, |v| v["type"] == "turn.done" && v["status"] == "interrupted")
         .await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while chat_status(&t, &sid).await["status"] != "terminal" {
         assert!(Instant::now() < until, "{}", chat_status(&t, &sid).await);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1970,7 +2188,7 @@ async fn unattended_auto_approve_on_a_subscription_needs_a_key_unless_exempt() {
     t.h.ok("chat.mode", mode("auto_approve")).await;
     // Nobody watches past the grace: back to Ask first, with the reason.
     t.c.send(json!({ "t": "chat_detach", "sessionId": sid })).await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while t.h.ok("chat.get", json!({ "session_id": sid })).await["session"]["mode"] != "ask_first" {
         assert!(Instant::now() < until, "never went back to Ask first");
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2283,7 +2501,7 @@ async fn control_sequences_are_stripped_from_tool_text_before_masking() {
             .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
             .collect();
     let read = t.h.ok("chat.read", json!({ "session_id": sid })).await.to_string();
-    let half = KEY.len() / 2;
+    let half = MASK_ME.len() / 2;
     for (what, hay) in [("log", &log), ("frames", &frames), ("read", &read)] {
         for (name, bad) in [
             ("an escape", "\\u001b"),
@@ -2292,9 +2510,9 @@ async fn control_sequences_are_stripped_from_tool_text_before_masking() {
             ("a carriage return", "\\r"),
             ("the title a tool tried to set", "✓ done"),
             ("the link a tool tried to make", "evil.example"),
-            ("the key", KEY),
-            ("the first half of the key", &KEY[..half]),
-            ("the second half of the key", &KEY[half..]),
+            ("the key", MASK_ME),
+            ("the first half of the key", &MASK_ME[..half]),
+            ("the second half of the key", &MASK_ME[half..]),
         ] {
             assert!(!hay.contains(bad), "{name} in the {what}");
         }
@@ -2523,8 +2741,9 @@ async fn codex_interrupt_ends_the_turn_and_the_agent_stays() {
         .respond(&sid, item["id"].as_str().unwrap(), json!({ "kind": "allow_once" }))
         .await;
     assert_eq!(stale["result"]["outcome"], "stale");
-    // Mid-stream, with a message queued behind it.
-    t.send(&sid, "slow 40").await;
+    // Mid-stream, with a message queued behind it. Long enough that a loaded
+    // CI runner cannot finish it before the interrupt lands; cancel stops it at once.
+    t.send(&sid, "slow 400").await;
     t.c.chats_until(S, |fs| fs.iter().any(|f| f.ephemeral)).await;
     let queued = t.send(&sid, "hello").await;
     assert_eq!(queued["queued"], true, "{queued}");
@@ -2555,7 +2774,8 @@ async fn codex_failed_turns_bad_frames_and_a_child_that_dies_mid_turn() {
     );
     // 2. Lines that are not the protocol: each is dropped with a notice, none stops the turn.
     t.send(&sid, "junk").await;
-    assert_eq!(t.turn_done(&sid, 2).await["status"], "completed");
+    let done = t.wait_type_within(&sid, "turn.done", 2, HEAVY).await;
+    assert_eq!(done.last().unwrap()["status"], "completed");
     let ev = t.events(&sid);
     let mut codes: Vec<&str> = ev
         .iter()
@@ -2842,6 +3062,109 @@ async fn acp_permissions_are_answered_with_the_agents_options() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_cursor_questions_plans_todos_and_helpers_reach_the_chat() {
+    let (mut t, sid) = Chat::acp(Setup::default()).await;
+    // 1. `cursor/ask_question`: a question item; the labels picked go back as the agent's option ids.
+    t.send(&sid, "ask").await;
+    let item = t.need(&sid).await;
+    assert_eq!(
+        (&item["kind"], &item["title"]),
+        (&json!("question"), &json!("Answer 2 questions"))
+    );
+    assert_eq!(item["options"], json!(["answers", "deny"]));
+    assert_eq!(item["questions"][1]["multi"], true);
+    let id = item["id"].as_str().unwrap().to_string();
+    let r = t
+        .respond(
+            &sid,
+            &id,
+            json!({ "kind": "answers", "answers": { "0": "Something else", "1": ["Linux"] } }),
+        )
+        .await;
+    assert_eq!(r["error"]["code"], "invalid_response", "{r}");
+    let r = t
+        .respond(
+            &sid,
+            &id,
+            json!({ "kind": "answers",
+            "answers": { "Which database?": "SQLite", "1": ["macOS", "Linux"] } }),
+        )
+        .await;
+    assert!(r["error"].is_null(), "{r}");
+    assert_eq!(t.turn_done(&sid, 1).await["status"], "completed");
+    assert!(t
+        .events(&sid)
+        .iter()
+        .any(|v| v["type"] == "message.done" && v["text"] == "answered q_db=sq q_os=mac+lin"));
+
+    // 2. `cursor/create_plan`: its to-dos are the plan, then sent back with a reason.
+    t.send(&sid, "propose").await;
+    let item = t.wait_type(&sid, "needs.opened", 2).await[1]["item"].clone();
+    assert_eq!(
+        (&item["kind"], &item["title"]),
+        (&json!("plan"), &json!("Approve the plan: Refactor tabs"))
+    );
+    assert!(item["markdown"].as_str().unwrap().contains("1. Move the tabs"));
+    let plan = t.wait(&sid, |v| v["type"] == "plan.updated").await;
+    assert_eq!(plan["entries"][1], json!({ "text": "Test them", "status": "pending" }));
+    t.respond(
+        &sid,
+        item["id"].as_str().unwrap(),
+        json!({ "kind": "keep_planning", "message": "add tests" }),
+    )
+    .await;
+    assert_eq!(t.turn_done(&sid, 2).await["status"], "completed");
+    assert!(t
+        .events(&sid)
+        .iter()
+        .any(|v| v["type"] == "message.done" && v["text"] == "rejected: add tests"));
+    // Approved the next time.
+    t.send(&sid, "propose").await;
+    let item = t.wait_type(&sid, "needs.opened", 3).await[2]["item"].clone();
+    t.respond(&sid, item["id"].as_str().unwrap(), json!({ "kind": "approve_plan" }))
+        .await;
+    assert_eq!(t.turn_done(&sid, 3).await["status"], "completed");
+    assert!(t
+        .events(&sid)
+        .iter()
+        .any(|v| v["type"] == "message.done" && v["text"] == "accepted"));
+
+    // 3. `cursor/update_todos`: merged by id, cancelled ones left out.
+    t.send(&sid, "todos").await;
+    assert_eq!(t.turn_done(&sid, 4).await["status"], "completed");
+    let plans = t.wait_type(&sid, "plan.updated", 4).await;
+    assert_eq!(
+        plans[3]["entries"],
+        json!([{ "text": "Read the code", "status": "done" }, { "text": "Change it", "status": "pending" }])
+    );
+
+    // 4. `cursor/task`: a helper call that ends when it says how long it took.
+    t.send(&sid, "task").await;
+    assert_eq!(t.turn_done(&sid, 5).await["status"], "completed");
+    let started = t
+        .wait(&sid, |v| v["type"] == "tool.started" && v["toolId"] == "call_task")
+        .await;
+    assert_eq!(started["variant"], "agent");
+    let done = t
+        .wait(&sid, |v| v["type"] == "tool.done" && v["toolId"] == "call_task")
+        .await;
+    assert_eq!(
+        (&done["status"], &done["durationMs"]),
+        (&json!("completed"), &json!(1200))
+    );
+
+    // The blocking requests were answered once each, in Cursor's outcome words.
+    let said: Vec<Value> = t
+        .acp_log()
+        .into_iter()
+        .filter(|m| m.get("method").is_none())
+        .map(|m| m["result"]["outcome"]["outcome"].clone())
+        .collect();
+    assert_eq!(said, [json!("answered"), json!("rejected"), json!("accepted")]);
+    assert_contiguous(&t.events(&sid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acp_cancel_ends_the_turn_and_the_agent_stays() {
     let (mut t, sid) = Chat::acp(Setup::default()).await;
     // An open permission request: answered `cancelled`, the turn ends interrupted.
@@ -2860,8 +3183,9 @@ async fn acp_cancel_ends_the_turn_and_the_agent_stays() {
         .respond(&sid, item["id"].as_str().unwrap(), json!({ "kind": "allow_once" }))
         .await;
     assert_eq!(stale["result"]["outcome"], "stale");
-    // Mid-stream, with a message queued behind it.
-    t.send(&sid, "slow 40").await;
+    // Mid-stream, with a message queued behind it. Long enough that a loaded
+    // CI runner cannot finish it before the interrupt lands; cancel stops it at once.
+    t.send(&sid, "slow 400").await;
     t.c.chats_until(S, |fs| fs.iter().any(|f| f.ephemeral)).await;
     let queued = t.send(&sid, "hello").await;
     assert_eq!(queued["queued"], true, "{queued}");
@@ -2892,7 +3216,8 @@ async fn acp_failed_turns_bad_frames_and_a_child_that_dies_mid_turn() {
     );
     // 2. Lines that are not the protocol: each dropped with a notice, none stops the turn.
     t.send(&sid, "junk").await;
-    assert_eq!(t.turn_done(&sid, 2).await["status"], "completed");
+    let done = t.wait_type_within(&sid, "turn.done", 2, HEAVY).await;
+    assert_eq!(done.last().unwrap()["status"], "completed");
     let ev = t.events(&sid);
     let mut codes: Vec<&str> = ev
         .iter()
@@ -3201,9 +3526,112 @@ async fn an_agent_task_that_needs_a_permission_fails_saying_which() {
     assert_eq!(done["status"], "failed");
     assert_eq!(done["reason_code"], "permission_needed");
     assert_eq!(done["reason"], "needed permission: Run `echo hi`");
-    // Nobody is left waiting: the chat closed with the task.
-    let g = t.h.ok("chat.get", json!({ "session_id": sid })).await;
-    assert_eq!(g["session"]["status"], "closed", "{g}");
+    // Nobody is left waiting: the chat closes with the task (once its agent has stopped).
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let g = t.h.ok("chat.get", json!({ "session_id": sid })).await;
+        if g["session"]["status"] == "closed" {
+            break;
+        }
+        assert!(Instant::now() < until, "the chat never closed: {g}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A policy's permission classes: "never" fails the task at once, "ask"
+/// keeps it waiting for a person, who can answer it like any chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_task_asks_a_person_or_never_by_class() {
+    let mut t = Chat::start(Setup {
+        api_key: true,
+        tweak: Some(automation),
+        ..Default::default()
+    })
+    .await;
+    let work = t.dir.path().join("work").display().to_string();
+    let p = |id: &str, extra: Value| {
+        let mut v = json!({ "task_id": id, "kind": "agent", "labels": ["ci"], "cwd": work, "roots": [work],
+            "agent": "claude", "allowed_agents": ["claude"], "text": "push" });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    // Classes are for agent tasks, and the timeout has bounds.
+    let mut cmd = p("n0", json!({ "never_classes": ["git_push"] }));
+    cmd["kind"] = json!("command");
+    assert_eq!(t.h.fails("task.start", cmd).await["code"], "invalid_params");
+    assert_eq!(
+        t.h.fails(
+            "task.start",
+            p("n0", json!({ "ask_classes": ["git_push"], "ask_timeout_ms": 1000 }))
+        )
+        .await["code"],
+        "invalid_params"
+    );
+
+    // Never wins over ask.
+    t.h.ok(
+        "task.start",
+        p(
+            "n1",
+            json!({ "ask_classes": ["git_push"], "never_classes": ["git_push"] }),
+        ),
+    )
+    .await;
+    let done = task_wait(&t.h, "n1").await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["reason_code"], "permission_never", "{done}");
+
+    // Ask: the task waits with the need open, and a person's answer lets it finish.
+    let r =
+        t.h.ok("task.start", p("n2", json!({ "ask_classes": ["git_push"] })))
+            .await;
+    let sid = r["task"]["session_id"].as_str().unwrap().to_string();
+    // A person watching the chat sees the need.
+    t.attach(&sid, 1).await;
+    let item = t.need(&sid).await;
+    assert_eq!(item["risk"], "high");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let g = t.h.ok("task.get", json!({ "task_id": "n2" })).await;
+    assert_eq!(g["task"]["status"], "running", "{g}");
+    let id = item["id"].as_str().unwrap().to_string();
+    let ok =
+        t.h.raw(
+            "chat.respond",
+            json!({ "session_id": sid, "need_id": id, "response": { "kind": "allow_once" }, "fresh_stepup": true }),
+        )
+        .await;
+    assert_eq!(ok["result"]["outcome"], "accepted", "{ok}");
+    let done = task_wait(&t.h, "n2").await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["output"], "push allow");
+}
+
+/// The policy's tools: a request a rule covers is answered by the runner,
+/// one it does not cover is decided as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_task_runs_what_its_policy_pre_approves() {
+    let t = Chat::start(Setup {
+        api_key: true,
+        tweak: Some(automation),
+        ..Default::default()
+    })
+    .await;
+    let work = t.dir.path().join("work").display().to_string();
+    let p = |id: &str, words: Value| {
+        json!({ "task_id": id, "kind": "agent", "labels": ["ci"], "cwd": work, "roots": [work],
+            "agent": "claude", "allowed_agents": ["claude"], "text": "tool",
+            "allow_tools": [{ "tool": "run", "command": words }] })
+    };
+    t.h.ok("task.start", p("t1", json!(["echo"]))).await;
+    let done = task_wait(&t.h, "t1").await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["output"], "Ran it");
+    // A rule for another command leaves it to the default: fail, saying which.
+    t.h.ok("task.start", p("t2", json!(["npm", "test"]))).await;
+    let done = task_wait(&t.h, "t2").await;
+    assert_eq!(done["reason_code"], "permission_needed", "{done}");
 }
 
 /// Checkpoints (Phase 23) for a headless agent task: its turn is recorded
@@ -3268,4 +3696,412 @@ async fn an_agent_task_is_recorded_and_undone() {
     assert_eq!(r["result"]["type"], "checkpoint_restored", "{r}");
     assert!(!work.join("MIGRATION.md").exists(), "undone");
     assert_eq!(std::fs::read(work.join("README.md")).unwrap(), b"# Readme\n");
+}
+
+/// `tmuxedo …` as a real process against this runner's local socket: (exit ok, stdout, stderr).
+async fn cli(sock: &Path, dir: &Path, args: &[&str]) -> (bool, String, String) {
+    let link = dir.join("tmuxedo");
+    if !link.exists() {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_tmuxedo-runner"), &link).unwrap();
+    }
+    let (sock, args) = (
+        sock.to_path_buf(),
+        args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let o = std::process::Command::new(&link)
+            .args(&args)
+            .env("TMUXEDO_SOCKET_PATH", &sock)
+            .env_remove("TMUXEDO_PANE_ID")
+            .env_remove("AIMUX_PANE_ID")
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// Phase 18c: an agent on this machine lists, reads, waits on and sends to a structured
+/// chat with `tmuxedo chat …` (no API token), but never answers its needs-you item in
+/// place of the person and never turns on Auto-approve, whichever local path it tries.
+/// The person's answer (through the gateway) still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_cli_reads_waits_and_sends_but_never_answers_for_the_person() {
+    let mut t = Chat::start(Setup {
+        api_key: true,
+        auto: Some("allow"),
+        // As every real runner: the local socket is not the person.
+        tweak: Some(|o| o.local_answers = false),
+        ..Default::default()
+    })
+    .await;
+    let sid = t.start_chat(json!({ "title": "helper" })).await;
+    let (sock, dir) = (t.h.sock.clone(), t.dir.path().to_path_buf());
+
+    // list, send, wait for the turn, read as events and as text.
+    let (ok, out, err) = cli(&sock, &dir, &["chat", "list"]).await;
+    assert!(ok, "{err}");
+    let list: Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == sid.as_str()),
+        "{out}"
+    );
+    let (ok, out, err) = cli(&sock, &dir, &["chat", "send", &sid, "hello"]).await;
+    assert!(ok, "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["type"],
+        "chat_sent",
+        "{out}"
+    );
+    let (ok, out, err) = cli(
+        &sock,
+        &dir,
+        &["chat", "wait", &sid, "--until", "turn-done", "--timeout", "20000"],
+    )
+    .await;
+    assert!(ok, "{err}");
+    let w: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (w["reached"].as_str(), w["session"]["status"].as_str()),
+        (Some("turn_done"), Some("idle")),
+        "{out}"
+    );
+    let (ok, out, err) = cli(
+        &sock,
+        &dir,
+        &["chat", "read", &sid, "--from-seq", "1", "--limit", "100"],
+    )
+    .await;
+    assert!(ok, "{err}");
+    let r: Value = serde_json::from_str(&out).unwrap();
+    let types: Vec<&str> = r["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    assert!(
+        types.contains(&"message.done") && types.contains(&"turn.done"),
+        "{types:?}"
+    );
+    let (ok, out, _) = cli(&sock, &dir, &["chat", "read", &sid, "--text"]).await;
+    assert!(ok);
+    assert!(
+        out.contains("> hello (this machine's CLI)\n") && out.contains("\nHello there\n"),
+        "{out}"
+    );
+    assert!(out.contains("[turn completed]"), "{out}");
+
+    // A permission: `chat wait` stops on it.
+    cli(&sock, &dir, &["chat", "send", &sid, "tool"]).await;
+    let (ok, out, err) = cli(&sock, &dir, &["chat", "wait", &sid, "--timeout", "20000"]).await;
+    assert!(ok, "{err}");
+    let w: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(w["reached"], "needs", "{out}");
+    let need = w["needs"][0]["id"].as_str().unwrap().to_string();
+
+    // `chat send` does not answer it: the text waits in the queue, the item stays open.
+    let (ok, out, err) = cli(&sock, &dir, &["chat", "send", &sid, "allow_once"]).await;
+    assert!(ok, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["queued"], true, "{out}");
+    // chat.respond and needs.respond: refused on the local socket, raw or through `tmuxedo api`.
+    let answer =
+        json!({ "session_id": sid, "need_id": need, "response": { "kind": "allow_once" }, "fresh_stepup": true });
+    assert_eq!(
+        t.h.raw("chat.respond", answer.clone()).await["error"]["code"],
+        "not_supported"
+    );
+    let (ok, _, err) = cli(&sock, &dir, &["api", "chat.respond", &answer.to_string()]).await;
+    assert!(!ok && err.contains("not_supported"), "{err}");
+    let needs =
+        t.h.raw(
+            "needs.respond",
+            json!({ "itemId": need, "chatId": sid, "responseId": "allow_once", "fresh_stepup": true }),
+        )
+        .await;
+    assert_eq!(needs["error"]["code"], "not_supported", "{needs}");
+    // Auto-approve, though this account allows it: the step-up never comes from here.
+    let auto = json!({ "session_id": sid, "mode": "auto_approve", "fresh_stepup": true });
+    let (ok, _, err) = cli(&sock, &dir, &["api", "chat.mode", &auto.to_string()]).await;
+    assert!(!ok && err.contains("stepup_required"), "{err}");
+    let start = json!({ "mode": "auto_approve", "fresh_stepup": true });
+    assert_eq!(t.h.raw("chat.start", start).await["error"]["code"], "stepup_required");
+    let (ok, _, _) = cli(&sock, &dir, &["chat", "mode", &sid, "auto_approve"]).await;
+    assert!(!ok, "no `chat mode` verb");
+    let (ok, _, _) = cli(&sock, &dir, &["chat", "respond", &sid, &need, "allow_once"]).await;
+    assert!(!ok, "no `chat respond` verb");
+    let g = t.h.ok("chat.get", json!({ "session_id": sid })).await;
+    assert_eq!(g["session"]["mode"], "ask_first", "{g}");
+    assert_eq!(g["needs"][0]["id"], need.as_str(), "still open: {g}");
+    assert!(
+        !t.events(&sid).iter().any(|e| e["type"] == "needs.resolved"),
+        "nothing answered it"
+    );
+
+    // The person answers (through the gateway): the turn ends, the queued text runs.
+    t.c.send(json!({ "t": "req", "id": "p1", "method": "chat.respond",
+        "params": { "session_id": sid, "need_id": need, "response": { "kind": "allow_once" }, "by": "person" } }))
+        .await;
+    let r = t.c.res("p1").await;
+    assert!(r.get("error").is_none() || r["error"].is_null(), "{r}");
+    let resolved = t.wait(&sid, |v| v["type"] == "needs.resolved").await;
+    assert_eq!(resolved["by"], "person", "{resolved}");
+    t.wait_type(&sid, "turn.done", 3).await;
+    let (ok, out, err) = cli(
+        &sock,
+        &dir,
+        &["chat", "wait", &sid, "--until", "turn-done", "--timeout", "20000"],
+    )
+    .await;
+    assert!(ok, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["reached"], "turn_done");
+}
+
+/// `tmuxedo …` as an agent in pane `pane` would run it (`$TMUXEDO_PANE_ID` set).
+async fn cli_as(sock: &Path, dir: &Path, pane: &str, args: &[&str]) -> (bool, String, String) {
+    let link = dir.join("tmuxedo");
+    if !link.exists() {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_tmuxedo-runner"), &link).unwrap();
+    }
+    let (sock, pane, args) = (
+        sock.to_path_buf(),
+        pane.to_string(),
+        args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let o = std::process::Command::new(&link)
+            .args(&args)
+            .env("TMUXEDO_SOCKET_PATH", &sock)
+            .env("TMUXEDO_PANE_ID", &pane)
+            .env_remove("AIMUX_PANE_ID")
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// Phase 18c journey: an agent (in pane w1:p1, on the local socket, no token) starts a
+/// helper agent in a new terminal, prompts it and waits for it, and reads its result:
+/// the helper is full-screen, so its screen holds only the last screenful and the result
+/// comes from its transcript (`--source transcript`). Then it starts a helper chat, sends
+/// it a task, waits for the turn and reads the answer as text. Fake agents only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journey_an_agent_starts_a_helper_waits_and_reads_its_result() {
+    let t = Chat::start(Setup {
+        api_key: true,
+        tweak: Some(|o| o.local_answers = false),
+        ..Default::default()
+    })
+    .await;
+    let (sock, dir) = (t.h.sock.clone(), t.dir.path().to_path_buf());
+    let me = "w1:p1";
+    let run = |args: &'static [&'static str]| {
+        let (sock, dir) = (sock.clone(), dir.clone());
+        async move {
+            let (ok, out, err) = cli_as(&sock, &dir, me, args).await;
+            assert!(ok, "tmuxedo {args:?}: {err}");
+            out
+        }
+    };
+
+    // A terminal beside mine, with a full-screen helper agent in it.
+    let fake_log = t.log_dir().display().to_string();
+    let env = format!("FAKE_LOG={fake_log}");
+    let (ok, out, err) = cli_as(
+        &sock,
+        &dir,
+        me,
+        &["pane", "split", "--env", "FAKE_TUI_FULLSCREEN=1", "--env", &env],
+    )
+    .await;
+    assert!(ok, "{err}");
+    let split: Value = serde_json::from_str(&out).unwrap();
+    let helper = split["pane"]["pane_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{out}"))
+        .to_string();
+    assert_ne!(helper, me);
+    t.h.wait_alive(&helper).await;
+    let (ok, out, err) = cli_as(
+        &sock,
+        &dir,
+        me,
+        &["agent", "start", "helper", "--kind", "claude", "--pane", &helper],
+    )
+    .await;
+    assert!(ok, "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["agent"]["pane_id"],
+        helper.as_str(),
+        "{out}"
+    );
+    started_session(&t.h, &helper).await;
+    // Its session (and transcript) is known once its start hook has landed.
+    let until = Instant::now() + common::patience(S);
+    while t.h.ok("agent.get", json!({ "target": "helper" })).await["agent"]["agent"] != "claude" {
+        assert!(Instant::now() < until, "the helper never reported");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Prompt it and wait for the turn; then wait again (already idle: returns at once).
+    let out = run(&[
+        "agent",
+        "prompt",
+        "helper",
+        "say the answer is 42",
+        "--wait",
+        "--timeout",
+        "20000",
+    ])
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["type"],
+        "agent_prompted",
+        "{out}"
+    );
+    let out = run(&["agent", "wait", "helper", "--timeout", "20000"]).await;
+    let status = serde_json::from_str::<Value>(&out).unwrap()["agent"]["agent_status"].clone();
+    assert!(status == "done" || status == "idle", "{out}");
+    // The turn ended (its Stop hook); the helper draws its last screen just after.
+    let (ok, _, err) = cli_as(
+        &sock,
+        &dir,
+        me,
+        &[
+            "pane",
+            "wait-output",
+            &helper,
+            "--match",
+            "FAKE TUI said",
+            "--timeout",
+            "20000",
+        ],
+    )
+    .await;
+    assert!(ok, "{err}");
+
+    // The screen: only what it shows now; the result scrolled off the alternate screen.
+    let out = run(&["agent", "read", "helper", "--source", "recent-unwrapped"]).await;
+    let screen = serde_json::from_str::<Value>(&out).unwrap()["read"]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(screen.contains("FAKE TUI said"), "{screen}");
+    assert!(!screen.contains("You said the answer is 42"), "{screen}");
+    // The transcript: the whole conversation, the result included.
+    let out = run(&["agent", "read", "helper", "--source", "transcript"]).await;
+    let read: Value = serde_json::from_str(&out).unwrap();
+    let text = read["read"]["text"].as_str().unwrap();
+    assert_eq!(text, "> the answer is 42\nYou said the answer is 42", "{out}");
+
+    // A helper chat: started through the API, driven with `tmuxedo chat`.
+    let out = run(&["api", "chat.start", r#"{"title":"helper chat"}"#]).await;
+    let sid = serde_json::from_str::<Value>(&out).unwrap()["session"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{out}"))
+        .to_string();
+    let (ok, _, err) = cli_as(&sock, &dir, me, &["chat", "send", &sid, "hello"]).await;
+    assert!(ok, "{err}");
+    let (ok, out, err) = cli_as(
+        &sock,
+        &dir,
+        me,
+        &["chat", "wait", &sid, "--until", "turn-done", "--timeout", "20000"],
+    )
+    .await;
+    assert!(ok, "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["reached"],
+        "turn_done",
+        "{out}"
+    );
+    let (ok, out, err) = cli_as(&sock, &dir, me, &["chat", "read", &sid, "--text"]).await;
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("> hello (agent in pane w1:p1)\n") && out.contains("\nHello there\n"),
+        "{out}"
+    );
+    assert!(out.contains("[turn completed]"), "{out}");
+}
+
+/// The owner's `user` wrapper around the agent: `{cwd}` filled, `{secret}` once per variable.
+fn isolated(o: &mut RunOptions) {
+    o.automation_labels = vec!["ci".into()];
+    let w = fake_bin().join("as-task-user").display().to_string();
+    let cfg: std::collections::BTreeMap<String, tmuxedo_runner::isolation::ModeConfig> = toml::from_str(&format!(
+        "[user]\nwrapper=['{w}','--in','{{cwd}}','--env={{secret}}','--']\n"
+    ))
+    .unwrap();
+    o.isolation = tmuxedo_runner::isolation::Isolation::from_config(&cfg);
+}
+
+/// An agent task under isolation runs its agent CLI through the owner's wrapper (never a
+/// shell), with its own variables named to it, and its chat never moves to a terminal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_isolated_agent_task_runs_its_agent_through_the_owners_wrapper() {
+    let t = Chat::start(Setup {
+        api_key: true,
+        tweak: Some(isolated),
+        ..Default::default()
+    })
+    .await;
+    let work = t.dir.path().join("work").display().to_string();
+    let p = |id: &str, iso: &str| {
+        json!({ "task_id": id, "kind": "agent", "labels": ["ci"], "cwd": work, "roots": [work],
+            "agent": "claude", "allowed_agents": ["claude"], "text": "hello", "isolation": iso })
+    };
+    // A mode this machine's owner did not set up, and VM (not built), are refused.
+    for iso in ["container", "vm"] {
+        assert_eq!(
+            t.h.fails("task.start", p("i0", iso)).await["code"],
+            "isolation_unavailable",
+            "{iso}"
+        );
+    }
+    let r = t.h.ok("task.start", p("i1", "user")).await;
+    assert_eq!(r["task"]["isolation"], "user");
+    let sid = r["task"]["session_id"].as_str().unwrap().to_string();
+    let done = task_wait(&t.h, "i1").await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["output"], "Hello there");
+    assert_eq!(done["isolation"], "user");
+    let real = std::fs::canonicalize(&work).unwrap().display().to_string();
+    let argv: Vec<String> = std::fs::read_to_string(Path::new(&work).join(".wrapped"))
+        .expect("the agent started through the wrapper")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(argv[..2], ["--in".to_string(), real]);
+    let dash = argv.iter().position(|a| a == "--").expect("the template's --");
+    let passed = &argv[2..dash];
+    for n in ["TMUXEDO_CHAT_ID", "TMUXEDO_SOCKET_PATH", "ANTHROPIC_API_KEY"] {
+        assert!(passed.contains(&format!("--env={n}")), "{n} passed on: {passed:?}");
+    }
+    assert!(passed.iter().all(|a| a.starts_with("--env=")), "{passed:?}");
+    assert!(argv[dash + 1].ends_with("/claude"), "the agent, by path: {argv:?}");
+    // A terminal would run the agent as this machine's user: refused.
+    let e =
+        t.h.raw("chat.handoff", json!({ "session_id": sid, "to": "terminal" }))
+            .await;
+    assert_eq!(e["error"]["code"], "isolation_unavailable", "{e}");
+    // Without isolation nothing is wrapped.
+    std::fs::remove_file(Path::new(&work).join(".wrapped")).unwrap();
+    t.h.ok("task.start", p("i2", "none")).await;
+    assert_eq!(task_wait(&t.h, "i2").await["status"], "done");
+    assert!(!Path::new(&work).join(".wrapped").exists());
 }

@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 /// The app's behaviour without a window: what the runner is started with, pairing, Unpair,
@@ -246,6 +247,35 @@ final class AppModelTests: XCTestCase {
         await drainMainAsync()
         await m.refreshSnapshot()
         XCTAssertEqual(m.snapshot, .empty)
+    }
+
+    /// Regression (the window lagged while in use): the 3 s refresh assigned the snapshot
+    /// even when nothing changed, re-rendering every view observing the model each time.
+    func testAnUnchangedSnapshotPublishesNothing() async throws {
+        _ = try pairKeyBound()
+        let m = model()
+        m.start()
+        let a = LocalAPI.Agent(id: "w1:p1", workspaceId: "w1", kind: "claude", name: nil, title: nil, cwd: nil, status: .working)
+        var agents = [a]
+        m.readSnapshot = { _ in .success(LocalAPI.Snapshot(workspaces: [], agents: agents)) }
+        await m.refreshSnapshot()
+        XCTAssertEqual(m.snapshot.agents, [a])
+        var changes = 0
+        let sub = m.objectWillChange.sink { changes += 1 }
+        await m.refreshSnapshot()
+        await m.refreshSnapshot()
+        XCTAssertEqual(changes, 0, "an identical snapshot was published")
+        agents = []
+        await m.refreshSnapshot()
+        XCTAssertEqual(changes, 1, "a changed snapshot publishes once")
+        XCTAssertTrue(m.snapshot.agents.isEmpty)
+        m.readSnapshot = { _ in .failure(LocalAPI.CallError.unavailable("the runner is not running")) }
+        await m.refreshSnapshot()
+        await m.refreshSnapshot()
+        XCTAssertEqual(changes, 2, "the same error twice publishes once")
+        sub.cancel()
+        m.supervisor.terminateNow()
+        await drainMainAsync()
     }
 
     func testKeepAwakeFollowsTheConnection() throws {

@@ -20,7 +20,9 @@
 //! most, and never says whether something exists outside the root.
 
 mod roots;
-#[cfg(test)]
+// Unix: FIFOs, sockets, modes and non-UTF-8 names (the Windows engine's
+// suite is jail/tests_windows.rs).
+#[cfg(all(test, unix))]
 mod tests;
 pub mod write;
 #[cfg(test)]
@@ -31,13 +33,13 @@ pub use roots::{Roots, Source};
 use crate::api::{err, ApiErr, ApiResult};
 use crate::chat::mask::Masker;
 use crate::jail::{self, EntryKind, Refusal};
+use crate::platform::fs::FileExt;
+use crate::platform::fs::MetadataExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::io::Read;
-use std::os::unix::fs::FileExt;
-use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tmuxedo_protocol::files::{FileFrame, FRAME_PAYLOAD, READ_WINDOW};

@@ -2,7 +2,6 @@
 //! machine's network interfaces for `hello.runner.network`, and `wol.send`,
 //! which wakes another machine on the same network.
 
-use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, UdpSocket};
 use tmuxedo_protocol::wake::{
     broadcast_of, format_mac, magic_packet, parse_mac, Interface, Network, MAX_INTERFACES, WOL_PORT,
@@ -78,9 +77,129 @@ pub fn discover() -> Network {
     pick(list())
 }
 
-/// getifaddrs, merged by interface name (first IPv4 per interface).
+/// Whether a Windows adapter can be a network another machine sleeps on:
+/// Ethernet or Wi-Fi by type, and not a virtual switch, VPN or tunnel
+/// adapter by its description (Hyper-V's and WSL's `vEthernet`, VPN TAP
+/// drivers, virtual machine host adapters).
+pub fn windows_adapter_ok(if_type: u32, description: &str, name: &str) -> bool {
+    const ETHERNET: u32 = 6;
+    const WIFI: u32 = 71;
+    if if_type != ETHERNET && if_type != WIFI {
+        return false;
+    }
+    let d = format!("{} {}", description.to_lowercase(), name.to_lowercase());
+    ![
+        "virtual",
+        "hyper-v",
+        "vethernet",
+        "vpn",
+        "tap-",
+        "tap adapter",
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "loopback",
+        "vmware",
+        "virtualbox",
+        "npcap",
+        "bluetooth",
+    ]
+    .iter()
+    .any(|w| d.contains(w))
+}
+
+/// `GetAdaptersAddresses` (IPv4): each adapter's friendly name, state, MAC
+/// and first IPv4 with its on-link prefix.
+#[cfg(windows)]
 fn list() -> Vec<RawIf> {
-    let mut by: BTreeMap<String, RawIf> = BTreeMap::new();
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    let wide = |p: *const u16| -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        // SAFETY: a NUL-terminated string the call returned, inside `buf`.
+        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+        // SAFETY: as above, `len` units.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+    };
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf: Vec<u64> = vec![0; 16 * 1024 / 8];
+    let mut ok = false;
+    for _ in 0..3 {
+        let mut size = (buf.len() * 8) as u32;
+        // SAFETY: an 8-aligned buffer of `size` bytes.
+        let r = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET),
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        const ERROR_BUFFER_OVERFLOW: u32 = 111;
+        if r == 0 {
+            ok = true;
+            break;
+        }
+        if r != ERROR_BUFFER_OVERFLOW {
+            return Vec::new();
+        }
+        buf = vec![0; (size as usize).div_ceil(8)];
+    }
+    if !ok {
+        return Vec::new();
+    }
+    let mut out = vec![];
+    let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !cur.is_null() {
+        // SAFETY: a list the call wrote into `buf`.
+        let a = unsafe { &*cur };
+        cur = a.Next;
+        let name = wide(a.FriendlyName);
+        if !windows_adapter_ok(a.IfType, &wide(a.Description), &name) {
+            continue;
+        }
+        let mac = (a.PhysicalAddressLength == 6).then(|| {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(&a.PhysicalAddress[..6]);
+            m
+        });
+        let mut ipv4 = None;
+        let mut u = a.FirstUnicastAddress;
+        while !u.is_null() && ipv4.is_none() {
+            // SAFETY: as above.
+            let ua = unsafe { &*u };
+            u = ua.Next;
+            let sa = ua.Address.lpSockaddr;
+            // SAFETY: a socket address of the length given.
+            if !sa.is_null() && unsafe { (*sa).sa_family } == AF_INET {
+                let sin = unsafe { &*(sa as *const SOCKADDR_IN) };
+                // SAFETY: a union of the same four bytes.
+                let raw = unsafe { sin.sin_addr.S_un.S_addr };
+                ipv4 = Some((Ipv4Addr::from(u32::from_be(raw)), ua.OnLinkPrefixLength));
+            }
+        }
+        out.push(RawIf {
+            name,
+            up: a.OperStatus == 1,
+            loopback: a.IfType == 24,
+            mac,
+            ipv4,
+        });
+    }
+    out
+}
+
+/// getifaddrs, merged by interface name (first IPv4 per interface).
+#[cfg(unix)]
+fn list() -> Vec<RawIf> {
+    let mut by: std::collections::BTreeMap<String, RawIf> = std::collections::BTreeMap::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return vec![];
@@ -152,7 +271,10 @@ unsafe fn link_mac(sa: *const libc::sockaddr) -> Option<[u8; 6]> {
     Some(mac)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "freebsd"))
+))]
 unsafe fn link_mac(_sa: *const libc::sockaddr) -> Option<[u8; 6]> {
     None
 }
@@ -235,6 +357,33 @@ impl crate::daemon::Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_adapters_are_ethernet_or_wifi_and_not_virtual() {
+        assert!(windows_adapter_ok(6, "Intel(R) Ethernet Connection I219-V", "Ethernet"));
+        assert!(windows_adapter_ok(71, "Intel(R) Wi-Fi 6 AX201 160MHz", "Wi-Fi"));
+        assert!(!windows_adapter_ok(
+            6,
+            "Hyper-V Virtual Ethernet Adapter",
+            "vEthernet (WSL)"
+        ));
+        assert!(!windows_adapter_ok(6, "TAP-Windows Adapter V9", "Ethernet 2"));
+        assert!(!windows_adapter_ok(
+            6,
+            "VirtualBox Host-Only Ethernet Adapter",
+            "Ethernet 3"
+        ));
+        assert!(
+            !windows_adapter_ok(53, "Some tunnel", "Ethernet 4"),
+            "not Ethernet or Wi-Fi"
+        );
+        assert!(!windows_adapter_ok(24, "Software Loopback Interface 1", "Loopback"));
+        assert!(!windows_adapter_ok(
+            6,
+            "Bluetooth Device (Personal Area Network)",
+            "Bluetooth Network Connection"
+        ));
+    }
     use serde_json::json;
 
     fn raw(name: &str, mac: [u8; 6], ip: [u8; 4], prefix: u8) -> RawIf {

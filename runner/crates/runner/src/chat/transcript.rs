@@ -43,10 +43,10 @@ pub fn valid_path(path: &str, vendor: &str) -> bool {
 
 /// The file, opened read-only without following a symlink; only a regular file.
 fn open(path: &str) -> Option<File> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use crate::platform::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(crate::platform::fs::O_NOFOLLOW | crate::platform::fs::O_NONBLOCK)
         .open(path)
         .ok()?;
     f.metadata().ok().filter(|m| m.is_file()).map(|_| f)
@@ -170,6 +170,25 @@ pub fn translate(bytes: &[u8], tr: &mut TState) -> Vec<Item> {
     out
 }
 
+/// The transcript as plain lines, the way `chat read --text` prints a chat: prompts as
+/// `> text`, the agent's messages in full, one line for each tool call. `pane.read` /
+/// `agent.read` source `transcript`: the whole conversation of a terminal agent, which a
+/// full-screen agent's screen never holds. Not masked here (the caller masks).
+pub fn text(bytes: &[u8]) -> String {
+    let mut tr = TState {
+        now_ms: crate::util::now_ms(),
+        ..TState::default()
+    };
+    let events: Vec<Value> = translate(bytes, &mut tr)
+        .into_iter()
+        .map(|i| match i {
+            Item::Prompt(p) => serde_json::json!({ "type": "message.user", "text": p }),
+            Item::Emit(e) => serde_json::to_value(&e.body).unwrap_or_default(),
+        })
+        .collect();
+    crate::cli::chat::events_text(&Value::Array(events))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,7 +280,7 @@ mod tests {
         assert_eq!(at, len(ps));
         // Never through a symlink.
         let link = dir.join("l.jsonl");
-        std::os::unix::fs::symlink(&p, &link).unwrap();
+        crate::platform::fs::symlink(&p, &link).unwrap();
         assert_eq!(read_from(link.to_str().unwrap(), 0), None);
         assert_eq!(len(link.to_str().unwrap()), 0);
     }

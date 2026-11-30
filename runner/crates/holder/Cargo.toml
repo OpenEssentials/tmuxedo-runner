@@ -1,6 +1,6 @@
 [package]
 name = "tmuxedo-holder"
-description = "The tmuxedo PTY holder: owns PTYs, rings and process groups; serves a versioned unix-socket protocol"
+description = "The tmuxedo PTY holder: owns PTYs, rings and process groups; serves a versioned local-socket protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,9 +9,30 @@ license.workspace = true
 tmuxedo-emu.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-portable-pty.workspace = true
 libc.workspace = true
 tokio.workspace = true
+
+# Unix panes (src/platform/unix.rs). Windows panes use ConPTY directly.
+[target.'cfg(unix)'.dependencies]
+portable-pty.workspace = true
+
+# The Windows platform layer (src/platform/windows.rs): named pipes with
+# DACLs, known folders, file locks; panes (src/platform/conpty.rs): ConPTY
+# and job objects. MIT OR Apache-2.0.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

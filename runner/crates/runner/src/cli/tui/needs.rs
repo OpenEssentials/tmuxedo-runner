@@ -235,7 +235,7 @@ impl App {
         }
     }
 
-    fn needs_send(&mut self, it: &NeedsYou, response: &str, option: Option<String>, text: Option<String>) {
+    pub(super) fn needs_send(&mut self, it: &NeedsYou, response: &str, option: Option<String>, text: Option<String>) {
         let mut p = json!({ "itemId": it.id, "responseId": response });
         if !it.pane_id.is_empty() {
             p["paneId"] = json!(it.pane_id);

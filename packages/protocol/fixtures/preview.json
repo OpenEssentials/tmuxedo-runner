@@ -1,0 +1,213 @@
+{
+  "comment": "Live previews (docs/protocol.md \"Live previews\"): PREVIEW frames (binary kind 7) and text frames, checked from TypeScript (test/preview.test.ts) and Rust (crates/protocol/src/preview.rs tests).",
+  "limits": {
+    "maxPayload": 262144,
+    "window": 1048576,
+    "ackEvery": 262144,
+    "maxStreams": 20,
+    "rate": 100,
+    "maxResponseBytes": 50000000
+  },
+  "frames": [
+    {
+      "stream": 1,
+      "session": "w1:p1",
+      "offset": 0,
+      "payload": "GET / HTTP/1.1\r\nHost: localhost:5173\r\n\r\n",
+      "hex": "0700000000010577313a70310000000000000000474554202f20485454502f312e310d0a486f73743a206c6f63616c686f73743a353137330d0a0d0a"
+    },
+    {
+      "stream": 4294967295,
+      "session": "w12:p3",
+      "offset": 1048576,
+      "payload": "",
+      "hex": "0700ffffffff067731323a70330000000000100000"
+    },
+    {
+      "stream": 7,
+      "session": "w1:p2",
+      "offset": 42,
+      "payload": "data: tick\n\n",
+      "hex": "0700000000070577313a7032000000000000002a646174613a207469636b0a0a"
+    }
+  ],
+  "bad": [
+    {
+      "why": "stream 0",
+      "hex": "0700000000000577313a70310000000000000000"
+    },
+    {
+      "why": "flags set",
+      "hex": "0701000000010577313a70310000000000000000"
+    },
+    {
+      "why": "empty session",
+      "hex": "0700000000010000000000000000000000"
+    },
+    {
+      "why": "session with a space",
+      "hex": "070000000001036120620000000000000000"
+    },
+    {
+      "why": "another kind",
+      "hex": "0600000000010577313a70310000000000000000"
+    },
+    {
+      "why": "truncated",
+      "hex": "070000000001"
+    }
+  ],
+  "text": {
+    "valid": [
+      {
+        "t": "preview_available",
+        "session": "w1:p1",
+        "port": 5173,
+        "name": "dev"
+      },
+      {
+        "t": "preview_available",
+        "session": "w1:p2",
+        "port": 6006,
+        "name": "storybook",
+        "place": "shop",
+        "asked": true
+      },
+      {
+        "t": "preview_gone",
+        "session": "w1:p1",
+        "port": 5173
+      },
+      {
+        "t": "preview_open",
+        "stream": 1,
+        "session": "w1:p1",
+        "port": 5173,
+        "ws": false
+      },
+      {
+        "t": "preview_opened",
+        "stream": 1,
+        "ok": true
+      },
+      {
+        "t": "preview_opened",
+        "stream": 2,
+        "ok": false,
+        "code": "not_offered"
+      },
+      {
+        "t": "preview_ack",
+        "stream": 1,
+        "offset": 262144
+      },
+      {
+        "t": "preview_end",
+        "stream": 1,
+        "reason": "closed"
+      }
+    ],
+    "invalidRunner": [
+      {
+        "t": "preview_available",
+        "session": "w1:p1",
+        "port": 0,
+        "name": "x"
+      },
+      {
+        "t": "preview_available",
+        "session": "w1:p1",
+        "port": 65536,
+        "name": "x"
+      },
+      {
+        "t": "preview_available",
+        "session": "bad session",
+        "port": 80,
+        "name": "x"
+      },
+      {
+        "t": "preview_opened",
+        "stream": 0,
+        "ok": true
+      },
+      {
+        "t": "preview_ack",
+        "stream": 1,
+        "offset": -1
+      }
+    ]
+  },
+  "names": [
+    {
+      "argv": [
+        "npm",
+        "run",
+        "dev"
+      ],
+      "comm": "node",
+      "want": "dev"
+    },
+    {
+      "argv": [
+        "pnpm",
+        "dev"
+      ],
+      "comm": "node",
+      "want": "dev"
+    },
+    {
+      "argv": [
+        "pnpm",
+        "run",
+        "storybook",
+        "--",
+        "-p",
+        "6006"
+      ],
+      "comm": "node",
+      "want": "storybook"
+    },
+    {
+      "argv": [
+        "yarn",
+        "start"
+      ],
+      "comm": "node",
+      "want": "start"
+    },
+    {
+      "argv": [
+        "bun",
+        "run",
+        "serve"
+      ],
+      "comm": "bun",
+      "want": "serve"
+    },
+    {
+      "argv": [
+        "python3",
+        "-m",
+        "http.server"
+      ],
+      "comm": "python3",
+      "want": "python3"
+    },
+    {
+      "argv": [
+        "/usr/local/bin/node",
+        "/srv/app/server.mjs",
+        "4000"
+      ],
+      "comm": "MainThread",
+      "want": "node"
+    },
+    {
+      "argv": [],
+      "comm": "",
+      "want": "port 8080",
+      "port": 8080
+    }
+  ]
+}

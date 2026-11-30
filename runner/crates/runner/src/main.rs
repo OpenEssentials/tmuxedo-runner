@@ -125,6 +125,13 @@ enum Cmd {
     InstallService,
     /// Stop and remove the user services.
     UninstallService,
+    /// Run this binary with ARGS and start it again whenever it exits (the
+    /// action of the Windows logon tasks; not used elsewhere).
+    #[command(hide = true)]
+    Supervise {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Update the runner binary from <server>/dl/manifest.json.
     Update {
         #[arg(long)]
@@ -289,6 +296,10 @@ fn main() {
         }
         Cmd::InstallService => report(tmuxedo_runner::service::install()),
         Cmd::UninstallService => report(tmuxedo_runner::service::uninstall()),
+        Cmd::Supervise { args } => {
+            let args: Vec<String> = args.into_iter().skip_while(|a| a == "--").collect();
+            tmuxedo_runner::service::supervise(&args)
+        }
         Cmd::Update { server, check, holder } => update(server, check, holder),
         Cmd::HolderAttach { socket, id, from, out } => holder_attach(&socket, &id, from, &out),
     };
@@ -398,6 +409,19 @@ fn run(
         );
         return 1;
     };
+    // Windows: an update or the installer may have put this binary in a new
+    // folder; the logon tasks follow it, and a binary set aside goes.
+    #[cfg(windows)]
+    if !managed {
+        if let Ok(exe) = tmuxedo_runner::update::current_exe() {
+            tmuxedo_runner::update::remove_set_aside(&exe);
+        }
+        match tmuxedo_runner::service::follow_binary() {
+            Ok(true) => log!("logon tasks registered again for this binary's path"),
+            Ok(false) => {}
+            Err(e) => log!("logon tasks: {e}"),
+        }
+    }
     let mut opts = RunOptions::new(gateway_url(&server), token);
     opts.http_base = Some(http_base(&server));
     opts.start_holder = start_holder;
@@ -443,6 +467,12 @@ fn run(
             }
         );
     }
+    // Test harnesses that play the person on the local socket (runner/scripts/chat-smoke.py).
+    // Never set on a real machine: agents there must not answer for the person (Phase 18c).
+    if tmuxedo_holder::env_var("TEST_LOCAL_ANSWERS").as_deref() == Some("1") {
+        opts.local_answers = true;
+        log!("TEST ONLY: the local socket answers needs-you items and takes a step-up");
+    }
     if let Some(s) = tmuxedo_holder::env_var("UPDATE_AFTER_SECS").and_then(|s| s.parse().ok()) {
         opts.update_after = std::time::Duration::from_secs(s);
     }
@@ -453,6 +483,21 @@ fn run(
         log!("automation: on, labels {}", a.labels.join(", "));
     }
     opts.automation_labels = automation;
+    opts.config_path = Some(paths::config_path());
+    if let Ok(c) = cfg.as_ref() {
+        opts.max_sessions = c.max_sessions.filter(|n| (1..=64).contains(n));
+        opts.machine_name = c.name.clone();
+        if let Some(n) = c.max_sessions {
+            log!("session limit on this machine: {n}");
+        }
+    }
+    if let Ok(c) = cfg.as_ref() {
+        opts.isolation = tmuxedo_runner::isolation::Isolation::from_config(&c.isolation);
+        let offered = opts.isolation.offered();
+        if !offered.is_empty() {
+            log!("automation: isolation {}", offered.join(", "));
+        }
+    }
     opts.history = tmuxedo_runner::config::HistorySize::resolve(
         tmuxedo_holder::env_var("HISTORY_LINES").as_deref(),
         tmuxedo_holder::env_var("HISTORY_MIB").as_deref(),
@@ -512,6 +557,9 @@ fn update(server: Option<String>, check: bool, holder: bool) -> i32 {
         return match tmuxedo_runner::update::fetch_manifest(&base) {
             Ok(m) => {
                 println!("installed {VERSION}, available {}", m.version);
+                if tmuxedo_runner::update::current_exe().is_ok_and(|e| tmuxedo_runner::update::npm_managed(&e)) {
+                    println!("{}", tmuxedo_runner::update::NPM_UPDATE_HINT);
+                }
                 0
             }
             Err(e) => {
@@ -523,6 +571,10 @@ fn update(server: Option<String>, check: bool, holder: bool) -> i32 {
     std::env::set_var("TMUXEDO_UPDATE_DEV", "1"); // an explicit update also replaces dev builds
     match tmuxedo_runner::update::update_runner(&base) {
         Ok(tmuxedo_runner::update::Outcome::Current) => println!("already at {VERSION}"),
+        Ok(tmuxedo_runner::update::Outcome::NpmManaged) => {
+            eprintln!("{}", tmuxedo_runner::update::NPM_UPDATE_HINT);
+            return 1;
+        }
         Ok(tmuxedo_runner::update::Outcome::Updated(v)) => {
             println!("updated to {v}; the runner service picks it up on its next restart")
         }
@@ -543,7 +595,7 @@ fn update(server: Option<String>, check: bool, holder: bool) -> i32 {
 fn holder_attach(socket: &std::path::Path, id: &str, from: u64, out: &std::path::Path) -> i32 {
     use std::io::Write;
     use tmuxedo_holder::wire::{self, Event, Msg, Request, HOLDER_PROTO};
-    let Ok(mut s) = std::os::unix::net::UnixStream::connect(socket) else {
+    let Ok(mut s) = tmuxedo_runner::platform::connect_local(socket) else {
         return 1;
     };
     let _ = wire::write_all(

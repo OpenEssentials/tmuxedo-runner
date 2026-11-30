@@ -57,7 +57,7 @@ env.update({
     "HOME": home, "PATH": f"{a.claude_dir}:{env.get('PATH', '/usr/bin:/bin')}",
     "ANTHROPIC_API_KEY": key, "ANTHROPIC_MODEL": a.model, "DISABLE_AUTOUPDATER": "1",
     "TMUXEDO_STATE_DIR": state, "TMUXEDO_HOLDER_SOCKET": hsock, "TMUXEDO_RUNNER_SOCKET": rsock,
-    "TMUXEDO_CONFIG": cfg, "TMUXEDO_RUNNER_TOKEN": "amr.smokesmokesmoke.smokesmokesmokesmokesmokesmokesmoke",
+    "TMUXEDO_CONFIG": cfg, "TMUXEDO_TEST_LOCAL_ANSWERS": "1", "TMUXEDO_RUNNER_TOKEN": "amr.smokesmokesmoke.smokesmokesmokesmokesmokesmokesmoke",
 })
 logs = open(os.path.join(tmp, "processes.log"), "w")
 procs = [subprocess.Popen([a.runner, "holder", "--socket", hsock], env=env, stdout=logs, stderr=logs)]

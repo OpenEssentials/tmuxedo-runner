@@ -3,6 +3,7 @@
 //! runner can restart or self-update without killing sessions.
 
 pub mod client;
+pub mod platform;
 pub mod queries;
 pub mod server;
 pub mod wire;
@@ -44,6 +45,18 @@ pub fn env_var(suffix: &str) -> Option<String> {
     env_os(suffix).and_then(|v| v.into_string().ok())
 }
 
+#[cfg(windows)]
+fn runtime_dir_named(name: &str) -> PathBuf {
+    // Pipes are names, not files: nothing needs a runtime folder. Files that
+    // used to sit beside the sockets go to the state folder.
+    match platform::windows_dirs() {
+        Ok(d) if name == NAME => d.state(),
+        Ok(d) => PathBuf::from(&d.local_app_data).join(name).join("state"),
+        Err(_) => home_dir().join(name),
+    }
+}
+
+#[cfg(unix)]
 fn runtime_dir_named(name: &str) -> PathBuf {
     if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
         if !d.is_empty() {
@@ -72,17 +85,34 @@ pub fn legacy_runtime_dir() -> Option<PathBuf> {
     Some(runtime_dir_named(LEGACY_NAME))
 }
 
+/// The home folder: `$HOME` on Unix (else `/tmp`), the profile known folder
+/// on Windows (never `HOME`; docs/design/windows.md §6).
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+    platform::home_dir()
 }
 
-/// The holder's socket: `$TMUXEDO_HOLDER_SOCKET` or `<runtime_dir>/holder.sock`.
+/// The holder's socket: `$TMUXEDO_HOLDER_SOCKET` or `<runtime_dir>/holder.sock`;
+/// on Windows the pipe `\\.\pipe\tmuxedo-<user SID>-holder` (§4.1).
 pub fn default_socket() -> PathBuf {
     env_os("HOLDER_SOCKET")
         .map(PathBuf::from)
-        .unwrap_or_else(|| runtime_dir().join("holder.sock"))
+        .unwrap_or_else(default_endpoint)
+}
+
+#[cfg(unix)]
+fn default_endpoint() -> PathBuf {
+    runtime_dir().join("holder.sock")
+}
+
+#[cfg(windows)]
+fn default_endpoint() -> PathBuf {
+    use platform::pipe::{pipe_name, Endpoint};
+    match platform::current_user_sid() {
+        Ok(sid) => PathBuf::from(pipe_name(&sid, Endpoint::Holder)),
+        // Without our SID nothing can be served or checked; a name no
+        // holder serves makes the failure an ordinary "not running".
+        Err(_) => PathBuf::from(format!(r"\\.\pipe\{NAME}-unknown-user-holder")),
+    }
 }
 
 /// An aimux-era holder's socket, unless a socket or runtime dir is set
@@ -113,19 +143,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// True while a holder holds the lock beside `socket` (`holder.lock`, flock'd
 /// for the holder's lifetime). The probe takes the lock only momentarily.
+/// On Windows: while some process serves the holder pipe.
 pub fn holder_alive(socket: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let Ok(f) = std::fs::OpenOptions::new()
-        .write(true)
-        .open(socket.with_extension("lock"))
-    else {
-        return false;
-    };
-    // SAFETY: flock on a valid fd; the lock is released when `f` drops.
-    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+    platform::holder_alive(socket)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

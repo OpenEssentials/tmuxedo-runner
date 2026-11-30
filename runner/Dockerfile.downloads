@@ -13,14 +13,19 @@
 #
 # Stages:
 #   toolchain  Rust 1.96.1 (+clippy, rustfmt), musl + Apple targets, zig, cargo-zigbuild
-#   test       cargo fmt --check, clippy -D warnings, cargo test (real PTYs, sockets)
-#   build      four release binaries (tmuxedo-runner-<key>, plus aimux-runner-<key>
+#   vpx        static libvpx (VP8/VP9 encoders only) for each release target, built with zig cc
+#   test       cargo fmt --check, clippy -D warnings, cargo test (real PTYs, sockets),
+#              plus the live video tests again with --features vpx against Debian's libvpx
+#   build      four release binaries with --features vpx (tmuxedo-runner-<key>, plus aimux-runner-<key>
 #              symlinks for pre-rename installers and links) + install.sh + manifest.json in /dist
 #   (final)    nginx-unprivileged on 8080 serving /dl/
 #
 # Apple targets link against zig's bundled libSystem stubs; nothing in the
 # dependency tree needs an Apple SDK framework (TLS is rustls + ring +
 # webpki-roots), so no SDK and no Mac runner are needed to build them.
+# libvpx (live view's software VP8/VP9, docs/design/live-view.md D-LV8) is
+# plain C built from source per target with the same zig, so it adds no SDK
+# either.
 
 # Public images by default; a registry mirror can be passed with --build-arg.
 ARG RUST_IMAGE=docker.io/library/rust:1.96.1-bookworm
@@ -42,22 +47,67 @@ RUN set -eux; \
       | tar -xJ -C /usr/local/cargo/bin --strip-components=1 "cargo-zigbuild-${arch}-unknown-linux-gnu/cargo-zigbuild"; \
     zig version; cargo-zigbuild --version
 
+# libvpx 1.15.2 (BSD), static, one prefix per release target under /opt/vpx/<target>.
+# Its own stage off `toolchain`, so runner source edits never rebuild it.
+# --target=generic-gnu is plain C with no assembly: cross asm per target is
+# awkward and the live view frame sizes are small. Encoders only; the runner
+# never decodes.
+FROM toolchain AS vpx
+ARG LIBVPX_VERSION=1.15.2
+ARG LIBVPX_SHA256=26fcd3db88045dee380e581862a6ef106f49b74b6396ee95c2993a260b4636aa
+RUN set -eux; \
+    mkdir -p /vpx-src && cd /vpx-src; \
+    curl -fsSL -o libvpx.tar.gz "https://github.com/webmproject/libvpx/archive/refs/tags/v${LIBVPX_VERSION}.tar.gz"; \
+    echo "${LIBVPX_SHA256}  libvpx.tar.gz" | sha256sum -c -; \
+    tar -xzf libvpx.tar.gz; \
+    for pair in x86_64-unknown-linux-musl:x86_64-linux-musl aarch64-unknown-linux-musl:aarch64-linux-musl \
+                x86_64-apple-darwin:x86_64-macos.10.12 aarch64-apple-darwin:aarch64-macos.11.0; do \
+      target="${pair%%:*}"; zt="${pair##*:}"; \
+      for t in cc c++ ar; do \
+        if [ "$t" = ar ]; then printf '#!/bin/sh\nexec zig ar "$@"\n'; \
+        else printf '#!/bin/sh\nexec zig %s -target %s "$@"\n' "$t" "$zt"; fi > "/usr/local/bin/vpx-$target-$t"; \
+        chmod +x "/usr/local/bin/vpx-$target-$t"; \
+      done; \
+      mkdir -p "/vpx-src/b-$target" && cd "/vpx-src/b-$target"; \
+      CC="vpx-$target-cc" CXX="vpx-$target-c++" LD="vpx-$target-cc" AR="vpx-$target-ar" \
+        "/vpx-src/libvpx-${LIBVPX_VERSION}/configure" --target=generic-gnu --prefix="/opt/vpx/$target" \
+        --disable-examples --disable-tools --disable-docs --disable-unit-tests \
+        --enable-pic --enable-static --disable-shared \
+        --disable-vp8-decoder --disable-vp9-decoder --enable-vp8-encoder --enable-vp9-encoder \
+        --disable-webm-io --disable-libyuv; \
+      make -j"$(nproc)"; make install; \
+      cd /vpx-src; \
+    done; \
+    rm -rf /vpx-src /usr/local/bin/vpx-*; \
+    ls /opt/vpx/*/lib/libvpx.a
+
 FROM toolchain AS src
 COPY packages/protocol/fixtures /w/packages/protocol/fixtures
 COPY runner /w/runner
 WORKDIR /w/runner
 
 FROM src AS test
-ENV CARGO_TERM_COLOR=never
-# sshd: the ssh-agent tests log in to a throwaway server (tests/ssh_agent.rs). Here, not in
-# the toolchain stage, so the toolchain layer stays cached (rebuilding it filled the CI disk).
-RUN apt-get update && apt-get install -y --no-install-recommends openssh-server \
+# Every "wait until it happens" in the runner's integration tests is multiplied by this
+# (tests/common/mod.rs, patience): a wait returns as soon as its condition holds, so it costs nothing
+# when the code works, and a busy CI pool no longer fails correct tests (11-24/25: six different flakes).
+ENV CARGO_TERM_COLOR=never TMUXEDO_TEST_WAIT_SCALE=4
+# sshd: the ssh-agent tests log in to a throwaway server (tests/ssh_agent.rs). libvpx-dev:
+# the live video tests run a second time with --features vpx so the encoder path is
+# exercised. Here, not in the toolchain stage, so the toolchain layer stays cached
+# (rebuilding it filled the CI disk). dbus-daemon: the Wayland portal tests talk to a fake
+# portal over a private bus (src/live_wayland.rs, --features wayland). swtpm: the TPM-held
+# ssh key test signs and logs in through a software TPM (tests/secrets/ssh_agent.rs).
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server libvpx-dev dbus-daemon swtpm \
  && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=tmuxedo-cargo-registry \
     --mount=type=cache,target=/w/runner/target,id=tmuxedo-runner-target-test \
     cargo fmt --all --check \
  && cargo clippy --locked --workspace --all-targets -- -D warnings \
  && cargo test --locked --workspace \
+ && TMUXEDO_REQUIRE_VPX=1 cargo clippy --locked -p tmuxedo-runner --all-targets --features vpx -- -D warnings \
+ && TMUXEDO_REQUIRE_VPX=1 cargo test --locked -p tmuxedo-runner --features vpx live \
+ && cargo clippy --locked -p tmuxedo-runner --all-targets --features wayland -- -D warnings \
+ && cargo test --locked -p tmuxedo-runner --features wayland --lib live_wayland \
  && touch /tested
 
 # Line and branch coverage of crates/detect, gated at 100 % (scripts/detect-coverage.sh).
@@ -78,14 +128,20 @@ RUN --mount=type=cache,target=/home/cov/.cargo/registry,id=tmuxedo-cargo-registr
 
 FROM src AS build
 ARG TMUXEDO_VERSION=dev
-ENV TMUXEDO_VERSION=${TMUXEDO_VERSION} CARGO_TERM_COLOR=never
+COPY --from=vpx /opt/vpx /opt/vpx
+# Static libvpx from the vpx stage, found per target through PKG_CONFIG_LIBDIR (set in the
+# loop, so the host's .pc files are never seen). TMUXEDO_REQUIRE_VPX=1 makes build.rs fail
+# rather than quietly ship a stills-only runner.
+ENV TMUXEDO_VERSION=${TMUXEDO_VERSION} CARGO_TERM_COLOR=never \
+    TMUXEDO_REQUIRE_VPX=1 PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_ALL_STATIC=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=tmuxedo-cargo-registry \
     --mount=type=cache,target=/w/runner/target,id=tmuxedo-runner-target-release \
     set -eu; mkdir -p /dist; \
     for pair in x86_64-unknown-linux-musl:linux-x86_64 aarch64-unknown-linux-musl:linux-aarch64 \
                 x86_64-apple-darwin:darwin-x86_64 aarch64-apple-darwin:darwin-aarch64; do \
       target="${pair%%:*}"; key="${pair##*:}"; \
-      cargo zigbuild --locked --release -p tmuxedo-runner --target "$target"; \
+      PKG_CONFIG_LIBDIR="/opt/vpx/$target/lib/pkgconfig" \
+        cargo zigbuild --locked --release -p tmuxedo-runner --features vpx --target "$target"; \
       cp "target/$target/release/tmuxedo-runner" "/dist/tmuxedo-runner-$key"; \
       ln -s "tmuxedo-runner-$key" "/dist/aimux-runner-$key"; \
     done; \

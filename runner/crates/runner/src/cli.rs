@@ -7,17 +7,26 @@
 //! - `tmuxedo machines` — your machines.
 //! - `tmuxedo attach <machine>[:<pane>]` — one pane through the gateway (see `attach`).
 //! - `tmuxedo login-callback <address>` — finish a pane's browser login (see `login_callback`).
+//! - `tmuxedo automation [list|show|stop]` — your service accounts and their kill
+//!   switch (see `automation`); the rest of their set-up is on the web.
 //! - `tmuxedo pane|agent|workspace|tab|events …` — runner API verbs against the
 //!   local runner socket (`$TMUXEDO_SOCKET_PATH`).
 
 pub mod attach;
+pub mod automation;
+pub mod away;
 pub mod changes;
+pub mod chat;
 pub mod files;
 pub mod filter;
 pub mod keys;
+pub mod live;
 pub mod login_callback;
 pub mod plugin;
+pub mod preview;
 pub mod secret;
+pub mod share;
+pub mod team;
 pub mod tui;
 pub mod widget;
 
@@ -227,7 +236,7 @@ fn reload_shell(rest: &[String]) -> Result<(), String> {
 
 pub fn call_local(method: &str, params: Value) -> Result<Value, String> {
     let sock = socket_path();
-    let mut s = std::os::unix::net::UnixStream::connect(&sock)
+    let mut s = crate::platform::connect_local(&sock)
         .map_err(|e| format!("runner socket {}: {e} (is tmuxedo-runner running?)", sock.display()))?;
     let mut line = serde_json::to_vec(&json!({ "id": "cli", "method": method, "params": params })).unwrap_or_default();
     line.push(b'\n');
@@ -262,6 +271,9 @@ const BOOL_FLAGS: &[&str] = &[
     "--observe",
     "--keep-alive",
     "--verbose",
+    "--yes",
+    "--text",
+    "--type",
 ];
 
 pub fn parse_args(a: &[String]) -> Args {
@@ -485,8 +497,34 @@ pub fn verb_to_request(group: &str, verb: &str, a: &Args) -> Result<(String, Val
         ),
         ("agent", "start") => (
             "agent.start",
-            json!({ "name": p0()?, "kind": a.f("--kind"), "pane_id": a.pane_or_current(), "args": a.all("--") }),
+            // The first word is the name, never the pane: `--pane`, else the caller's own.
+            json!({ "name": p0()?, "kind": a.f("--kind"), "pane_id": a.f("--pane").or_else(|| tmuxedo_holder::env_var("PANE_ID")), "args": a.all("--") }),
         ),
+        // Structured chats (Phase 18c): typed events, not screen text. Reading and
+        // sending only: answering a needs-you item and Auto-approve stay the person's.
+        ("chat", "list") => ("chat.list", json!({})),
+        ("chat", "get") => ("chat.get", json!({ "session_id": p0()? })),
+        ("chat", "read") => (
+            "chat.read",
+            json!({ "session_id": p0()?, "from_seq": a.num("--from-seq"), "limit": a.num("--limit") }),
+        ),
+        ("chat", "send") => {
+            let text = a.pos[1..].join(" ");
+            if text.is_empty() {
+                return Err("chat send <session> <text>".into());
+            }
+            (
+                "chat.send",
+                json!({ "session_id": p0()?, "text": text, "by": chat::sender() }),
+            )
+        }
+        // `chat wait` polls `chat.get` (cli::chat::wait); here it names that method.
+        ("chat", "wait") => {
+            for u in a.all("--until") {
+                chat::Until::parse(&u)?;
+            }
+            ("chat.get", json!({ "session_id": p0()? }))
+        }
         ("events", "wait") => {
             let m: Value =
                 serde_json::from_str(&a.f("--match-json").ok_or("events wait --match-json '{\"event\":…}'")?)
@@ -513,18 +551,116 @@ fn strip_nulls(v: Value) -> Value {
     }
 }
 
+/// `tmuxedo config get|set …`: the settings set at the machine.
+#[derive(Debug, PartialEq)]
+pub enum ConfigCmd {
+    /// `get max-sessions`
+    GetMaxSessions,
+    /// `set max-sessions <n|unlimited>` (None = unlimited)
+    SetMaxSessions(Option<u32>),
+}
+
+const CONFIG_USAGE: &str = "usage: tmuxedo config [get max-sessions | set max-sessions <1-64|unlimited>]";
+
+pub fn parse_config(rest: &[String]) -> Result<ConfigCmd, String> {
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["get", "max-sessions"] => Ok(ConfigCmd::GetMaxSessions),
+        ["set", "max-sessions", v] => crate::session_limit::parse_limit_text(v).map(ConfigCmd::SetMaxSessions),
+        ["set", "max-sessions"] => Err(format!("set max-sessions needs a number or unlimited\n{CONFIG_USAGE}")),
+        _ => Err(CONFIG_USAGE.to_string()),
+    }
+}
+
+/// "2 of 4 running" and where the limit comes from.
+pub fn sessions_lines(r: &Value) -> String {
+    let n = |k: &str| r[k].as_u64();
+    let running = n("running").unwrap_or(0);
+    let mut out = match n("limit") {
+        Some(l) => format!("sessions: {running} of {l} running\n"),
+        None => format!("sessions: {running} running (unlimited)\n"),
+    };
+    out += &format!(
+        "  on this machine: {}\n",
+        n("localLimit").map_or("no limit".to_string(), |l| l.to_string())
+    );
+    out += &format!(
+        "  from the website: {}\n",
+        n("serverLimit").map_or("unlimited".to_string(), |l| l.to_string())
+    );
+    out
+}
+
+fn config_cmd(c: ConfigCmd) -> Result<(), String> {
+    match c {
+        ConfigCmd::GetMaxSessions => match call_local(crate::session_limit::METHOD_SESSIONS, json!({})) {
+            Ok(v) => match v.get("result") {
+                Some(r) => {
+                    print!("{}", sessions_lines(r));
+                    Ok(())
+                }
+                None => Err(format!("runner: {}", v["error"]["message"].as_str().unwrap_or("error"))),
+            },
+            // The runner is not running: what runner.toml says.
+            Err(_) => {
+                let cfg = crate::config::RunnerConfig::load(&crate::paths::config_path())?;
+                println!(
+                    "max-sessions on this machine: {} (the runner is not running)",
+                    cfg.max_sessions.map_or("no limit".to_string(), |n| n.to_string())
+                );
+                Ok(())
+            }
+        },
+        ConfigCmd::SetMaxSessions(n) => {
+            let said = n.map_or("unlimited".to_string(), |n| n.to_string());
+            match call_local(crate::session_limit::METHOD_SET, json!({ "max_sessions": n })) {
+                Ok(v) => match v.get("result") {
+                    Some(r) => {
+                        println!("max-sessions on this machine: {said}");
+                        print!("{}", sessions_lines(r));
+                        Ok(())
+                    }
+                    None => Err(format!("runner: {}", v["error"]["message"].as_str().unwrap_or("error"))),
+                },
+                Err(_) => {
+                    let path = crate::paths::config_path();
+                    let mut cfg = crate::config::RunnerConfig::load(&path)?;
+                    cfg.max_sessions = n;
+                    cfg.save(&path)?;
+                    println!("max-sessions on this machine: {said} (saved; applies when the runner starts)");
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
 const HELP: &str = "tmuxedo — terminals on your machines, from anywhere (CLI: tmuxedo; `aimux` still works, deprecated)
 
   tmuxedo [tui] [--observe] [--machine M]         the terminal UI (prefix ctrl-b; ctrl-b d detaches)
   tmuxedo login [--server URL] [--name NAME]     sign this CLI in (device code)
   tmuxedo logout
   tmuxedo machines                                list your machines
+  tmuxedo config                                  the launch settings this machine's runner applies
+  tmuxedo config get|set max-sessions [N|unlimited]  most agent sessions at once on this machine
+                                                  (the website's limit still applies: the lower wins)
   tmuxedo attach <machine>[:<pane>] [--observe]   attach to a pane (detach: ctrl-b d)
   tmuxedo changes <machine>[:<pane>] [--diff PATH] what a session changed: files and counts
+  tmuxedo away [--json]                           what happened while you were away
+  tmuxedo automation [show|stop <name>] [--json]  your service accounts; stop one (kill switch)
+  tmuxedo share [with-me|create|stop] [--json]    sessions you share with one person, and with you
   tmuxedo login-callback <address> [--pane M:P]  finish a pane's browser login: the localhost
                                                   address your browser ended on, delivered once
   tmuxedo workspace|tab|pane|agent <verb> …       runner API verbs on this machine
+  tmuxedo chat list|get|read|wait|send …         structured chats on this machine (typed events)
+      chat read <session> [--from-seq N] [--limit N] [--text]
+      chat wait <session> [--until turn-done|needs] [--timeout MS]
+      chat send <session> <text>                  a message; never answers a needs-you item
   tmuxedo events wait --match-json JSON [--timeout MS]
+  tmuxedo team list|show <name>|plan <name>|run <name> [--input k=v]   your teams, in sentences
+  tmuxedo workflow run|plan <file|name> [--input k=v] [--cwd DIR]   run a team on this machine, or see what it would do
+  tmuxedo workflow list|show <run> [--text]|cancel <run>   its runs
+  tmuxedo workflow repo|approve <path> --hash H [--grant SECRET]…  a repository's teams; approve one version, granting each secret named (not from inside a pane)
   tmuxedo api <method> [JSON params]              raw local API call
   tmuxedo files list|newest|share|request|get|rm|pin   files between you and agents (see `tmuxedo files help`)
   tmuxedo upload <file> --machine M [--project P] send a file to a machine's inbox
@@ -532,6 +668,9 @@ const HELP: &str = "tmuxedo — terminals on your machines, from anywhere (CLI: 
   tmuxedo plugin list|enable|disable|actions|invoke|log   plugins on this machine
   tmuxedo skill [--plugin ID]                     what the agent is told about tmuxedo (the generated skill)
   tmuxedo keys [revoke|github <name>]             your SSH keys and secrets (never a value)
+  tmuxedo live list [--json]                      live view sources on this machine (windows, simulators…)
+  tmuxedo live open <source>                      a web link that opens the Live panel on that source
+  tmuxedo preview [open|stop|ask] [--json]        live previews of dev servers in your sessions
   tmuxedo widget [usage|machine|agents|needs]   a live dashboard for this pane (q quits)
   tmuxedo secret list                              secrets this machine may use (names only)
   tmuxedo secret exec NAME… -- cmd …               run an allowed program with secrets in its env
@@ -553,6 +692,9 @@ pub const TOP_COMMANDS: &[&str] = &[
     "tui",
     "attach",
     "changes",
+    "away",
+    "automation",
+    "share",
     "login-callback",
     "files",
     "upload",
@@ -561,12 +703,18 @@ pub const TOP_COMMANDS: &[&str] = &[
     "tab",
     "pane",
     "agent",
+    "chat",
     "events",
+    "workflow",
+    "team",
     "secret",
     "keys",
     "project-env",
     "plugin-gen",
     "widget",
+    "live-mcp",
+    "live",
+    "preview",
 ];
 
 /// Does `tmuxedo <args>` name a real command: a top-level one, and for the
@@ -577,7 +725,7 @@ pub fn names_a_command(args: &[String]) -> bool {
         return false;
     }
     match cmd.as_str() {
-        g @ ("workspace" | "tab" | "pane" | "agent" | "events") => args
+        g @ ("workspace" | "tab" | "pane" | "agent" | "chat" | "events") => args
             .get(1)
             .is_some_and(|verb| verb_to_request(g, verb, &parse_args(&args[2..])).is_ok()),
         _ => true,
@@ -618,6 +766,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "logout" => std::fs::remove_file(cli_config_path()).map_err(|e| e.to_string()),
         // Read-only: the launch/shell settings this machine's runner applies
         // (they come from web; change them in Settings).
+        "config" if !rest.is_empty() => parse_config(rest).and_then(config_cmd),
         "config" => call_local("runner.config", json!({})).and_then(|v| match v.get("result") {
             Some(r) => {
                 println!("{}", serde_json::to_string_pretty(r).unwrap_or_default());
@@ -656,6 +805,12 @@ pub fn main(args: Vec<String>) -> i32 {
         "keys" => keys::run(rest),
         // The shell's cd hook (crate::project): export/unset lines for this folder's project.
         "project-env" => secret::project_env(rest),
+        // The Live tools add-on's MCP server (crate::live_mcp), started by the agent.
+        "live-mcp" => return crate::live_mcp::run(),
+        // Live view sources on this machine, and a web link that opens one.
+        "live" => live::run(rest),
+        // Live previews: list, open (a link and a QR code), stop; an agent's ask.
+        "preview" => preview::run(rest),
         // A plugin's shim asks which generated arguments this folder gets (crate::plugin_gen).
         "plugin-gen" => {
             let cwd = std::env::current_dir().ok();
@@ -706,6 +861,9 @@ pub fn main(args: Vec<String>) -> i32 {
             }
         }
         "changes" => changes::run(rest),
+        "away" => away::run(rest),
+        "automation" => automation::run(rest),
+        "share" => share::run(rest),
         "login-callback" => login_callback::run(rest),
         "files" => files::run(rest),
         "upload" => files::upload(rest),
@@ -717,6 +875,9 @@ pub fn main(args: Vec<String>) -> i32 {
                 .transpose();
             params.and_then(|p| print_local(&method, p.unwrap_or(json!({}))))
         }
+        "workflow" => workflow_cli(rest),
+        "team" => team::cli(rest),
+        "chat" => chat::main(rest),
         g @ ("workspace" | "tab" | "pane" | "agent" | "events") => match rest.first() {
             Some(verb) => verb_to_request(g, verb, &parse_args(&rest[1..])).and_then(|(m, p)| print_local(&m, p)),
             None => Err(format!("{g} <verb>; see `tmuxedo help`")),
@@ -724,6 +885,75 @@ pub fn main(args: Vec<String>) -> i32 {
         other => Err(format!("unknown command {other}; see `tmuxedo help`")),
     };
     report(res)
+}
+
+/// A team named on the command line: a file (absolute, so the runner reads the
+/// one meant), or a name it looks up.
+pub(crate) fn workflow_target(p: &mut Value, target: &str) -> Result<(), String> {
+    if target.contains('/') || target.ends_with(".toml") {
+        let full = std::env::current_dir().map_err(|e| e.to_string())?.join(target);
+        p["path"] = json!(full.display().to_string());
+    } else {
+        p["name"] = json!(target);
+    }
+    Ok(())
+}
+
+/// `--input k=v` (repeated), as the runner's `inputs`; it checks them against the team.
+pub(crate) fn workflow_inputs(a: &Args) -> Result<Value, String> {
+    let mut inputs = serde_json::Map::new();
+    for kv in a.all("--input") {
+        let (k, v) = kv.split_once('=').ok_or("--input takes name=value")?;
+        inputs.insert(k.to_string(), json!(v));
+    }
+    Ok(Value::Object(inputs))
+}
+
+/// `tmuxedo workflow …`: teams on this machine (docs/api.md "Workflow runs").
+fn workflow_cli(rest: &[String]) -> Result<(), String> {
+    const USAGE: &str = "workflow run <file|name> [--input k=v] [--cwd dir] | plan <file|name> [--input k=v] [--cwd dir] | list | show <run> | cancel <run> | repo [--cwd dir] | approve <path> --hash <hash> [--grant SECRET]... [--cwd dir]";
+    let Some(verb) = rest.first() else {
+        return Err(USAGE.into());
+    };
+    let a = parse_args(&rest[1..]);
+    let here = || -> Result<String, String> {
+        match a.f("--cwd") {
+            Some(c) => Ok(c),
+            None => std::env::current_dir()
+                .map(|d| d.display().to_string())
+                .map_err(|e| e.to_string()),
+        }
+    };
+    let first = || a.pos.first().cloned().ok_or_else(|| USAGE.to_string());
+    match verb.as_str() {
+        "run" | "plan" => {
+            let mut p = json!({ "cwd": here()?, "inputs": workflow_inputs(&a)? });
+            workflow_target(&mut p, &first()?)?;
+            let m = if verb == "run" {
+                "workflow.start"
+            } else {
+                "workflow.plan"
+            };
+            print_local(m, p)
+        }
+        "list" => print_local("workflow.list", json!({})),
+        "show" => print_local(
+            "workflow.get",
+            json!({ "run_id": first()?, "include_text": a.has("--text") }),
+        ),
+        "cancel" => print_local("workflow.cancel", json!({ "run_id": first()? })),
+        "repo" => print_local("workflow.repo_list", json!({ "cwd": here()? })),
+        "approve" => {
+            let hash = a
+                .f("--hash")
+                .ok_or("approve needs --hash, from `tmuxedo workflow repo`")?;
+            print_local(
+                "workflow.approve",
+                json!({ "cwd": here()?, "path": first()?, "hash": hash, "grants": a.all("--grant") }),
+            )
+        }
+        _ => Err(USAGE.into()),
+    }
 }
 
 fn report(res: Result<(), String>) -> i32 {
@@ -736,7 +966,7 @@ fn report(res: Result<(), String>) -> i32 {
     }
 }
 
-fn print_local(method: &str, params: Value) -> Result<(), String> {
+pub(crate) fn print_local(method: &str, params: Value) -> Result<(), String> {
     let v = call_local(method, params)?;
     if let Some(e) = v.get("error") {
         return Err(format!(
@@ -755,6 +985,32 @@ mod tests {
 
     fn args(s: &str) -> Args {
         parse_args(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn config_get_and_set_max_sessions() {
+        let w = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(parse_config(&w("get max-sessions")), Ok(ConfigCmd::GetMaxSessions));
+        assert_eq!(
+            parse_config(&w("set max-sessions 3")),
+            Ok(ConfigCmd::SetMaxSessions(Some(3)))
+        );
+        assert_eq!(
+            parse_config(&w("set max-sessions unlimited")),
+            Ok(ConfigCmd::SetMaxSessions(None))
+        );
+        assert!(parse_config(&w("set max-sessions 0")).is_err());
+        assert!(parse_config(&w("set max-sessions 65")).is_err());
+        assert!(parse_config(&w("set max-sessions")).is_err());
+        assert!(parse_config(&w("set colour red")).is_err());
+        let r = json!({"running": 2, "limit": 3, "localLimit": 3, "serverLimit": 4});
+        assert_eq!(
+            sessions_lines(&r),
+            "sessions: 2 of 3 running\n  on this machine: 3\n  from the website: 4\n"
+        );
+        let r = json!({"running": 1, "limit": null, "localLimit": null, "serverLimit": null});
+        assert!(sessions_lines(&r).starts_with("sessions: 1 running (unlimited)"));
+        assert!(names_a_command(&w("config set max-sessions 3")));
     }
 
     #[test]
@@ -789,6 +1045,12 @@ mod tests {
             ("pane.send_input", Some("echo hi"), Some("Enter"))
         );
         assert!(verb_to_request("pane", "nope", &args("")).is_err());
+        // `agent start <name>`: the name is not the pane.
+        let (m, p) = verb_to_request("agent", "start", &args("helper --kind claude --pane w1:p2")).unwrap();
+        assert_eq!(
+            (m.as_str(), p["name"].as_str(), p["pane_id"].as_str()),
+            ("agent.start", Some("helper"), Some("w1:p2"))
+        );
     }
 
     #[test]

@@ -237,7 +237,7 @@ mod tests {
         std::fs::write(d.path().join("tests/hooks/a.jsonl"), "{}\n").unwrap();
         let f = read_dir(d.path()).unwrap();
         assert_eq!(f.keys().collect::<Vec<_>>(), ["plugin.toml", "tests/hooks/a.jsonl"]);
-        std::os::unix::fs::symlink("/etc/passwd", d.path().join("tests/link")).unwrap();
+        crate::platform::fs::symlink("/etc/passwd", d.path().join("tests/link")).unwrap();
         assert!(read_dir(d.path()).unwrap_err().contains("symlinks are not allowed"));
     }
 }

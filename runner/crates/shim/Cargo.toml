@@ -1,0 +1,21 @@
+[package]
+name = "tmuxedo-shim"
+description = "The PATH stand-in for agent CLIs on Windows: reads <name>.shim.json beside itself and starts the real program"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tmuxedo-shim"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+# Ignoring Ctrl+C while the real program runs (it gets its own). MIT OR Apache-2.0.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

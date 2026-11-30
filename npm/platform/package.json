@@ -1,0 +1,19 @@
+{
+  "name": "@tmuxedo/runner-OS-CPU",
+  "version": "0.0.0",
+  "description": "The tmuxedo runner binary for OS CPU. Install @tmuxedo/runner instead.",
+  "license": "Apache-2.0",
+  "homepage": "https://tmuxedo.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OpenEssentials/tmuxedo-runner.git"
+  },
+  "os": ["OS"],
+  "cpu": ["CPU"],
+  "files": [
+    "bin/tmuxedo-runner",
+    "README.md",
+    "LICENSE"
+  ],
+  "preferUnplugged": true
+}

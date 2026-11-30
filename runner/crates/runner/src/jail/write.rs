@@ -6,6 +6,9 @@
 //! target, so the swapped-out file can be checked after the fact.
 
 use super::*;
+use crate::platform::fs::MetadataExt;
+use std::ffi::{CStr, CString};
+use std::os::fd::{AsRawFd, FromRawFd};
 
 /// The folder a request's last component lives in, held open, and that
 /// name. `rel` is the stored (filesystem-reported) path of the target.

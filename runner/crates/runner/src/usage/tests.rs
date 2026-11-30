@@ -101,7 +101,7 @@ fn a_manifest_usage_section_is_parsed_strictly() {
     let e = lint("[usage]\nmodes = [\"plan\"]\n[[usage.sources]]\nkind = \"screen\"\n").unwrap();
     assert_eq!(e.len(), 1, "{e:?}");
     assert!(
-        e[0].contains("usage.sources[0].kind \"screen\" is not one of [\"statusline\", \"jsonl_tail\"]"),
+        e[0].contains("usage.sources[0].kind \"screen\" is not one of [\"statusline\", \"jsonl_tail\", \"otlp\"]"),
         "{e:?}"
     );
     // A key the section does not have.
@@ -541,7 +541,7 @@ fn a_session_log_is_read_from_its_end_only_and_only_under_its_folder() {
     let outside = d.path().join("rollout-x.jsonl");
     std::fs::write(&outside, codex_line(10.0, NOW + 100)).unwrap();
     assert_eq!(read_tail(&s, &outside, &root, NOW), None);
-    std::os::unix::fs::symlink(&outside, root.join("link.jsonl")).unwrap();
+    crate::platform::fs::symlink(&outside, root.join("link.jsonl")).unwrap();
     assert_eq!(read_tail(&s, &root.join("link.jsonl"), &root, NOW), None);
     assert_eq!(read_tail(&s, &root.join("../rollout-x.jsonl"), &root, NOW), None);
     std::fs::write(root.join("notes.txt"), codex_line(10.0, NOW + 100)).unwrap();
@@ -648,7 +648,7 @@ fn the_store_refuses_what_is_not_sound_and_keys_tell_nothing() {
     assert_eq!(k, Store::new(d.path()).account_key("claude"));
     let other = tempfile::tempdir().unwrap();
     assert_ne!(k, Store::new(other.path()).account_key("claude"));
-    use std::os::unix::fs::PermissionsExt;
+    use crate::platform::fs::PermissionsExt;
     let mode = std::fs::metadata(d.path().join("usage-salt"))
         .unwrap()
         .permissions()
@@ -837,4 +837,131 @@ fn what_sessions_used_is_bounded() {
     }
     // Each step was one token; only the newest SPENT_EVENTS_MAX steps are kept.
     assert_eq!(st.spent("w1:p9", 0).unwrap().tokens, Some(SPENT_EVENTS_MAX as u64));
+}
+
+#[test]
+fn per_session_use_survives_a_runner_restart() {
+    let d = tempfile::tempdir().unwrap();
+    let sec = section("claude");
+    let ms = NOW * 1000;
+    let reset = NOW + 3600;
+    {
+        let mut st = Store::new(d.path());
+        st.note(
+            &sec,
+            "claude",
+            Some("w1:p1"),
+            spent_reading(10.0, reset, Some(1000)),
+            ms,
+        );
+        st.note(
+            &sec,
+            "claude",
+            Some("w1:p1"),
+            spent_reading(14.0, reset, Some(3000)),
+            ms + 1000,
+        );
+        // Written at most every few seconds: the last change waits for the tick (or a forced flush).
+        st.flush_spent(Instant::now() + Duration::from_secs(60), false);
+    }
+    let file = d.path().join("usage-spent.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        !text.contains("rate_limits") && !text.contains("/home"),
+        "numbers only: {text}"
+    );
+    let mut st = Store::new(d.path());
+    let u = st.spent("w1:p1", 0).expect("kept across the restart");
+    assert_eq!(u.windows[0].spent_pct, 4.0);
+    // The first total is counted whole (a new session), then +2000.
+    assert_eq!(u.tokens, Some(3000));
+    // The running total carries on from where it was: +500, not 3500 counted again.
+    st.note(
+        &sec,
+        "claude",
+        Some("w1:p1"),
+        spent_reading(15.0, reset, Some(3500)),
+        ms + 2000,
+    );
+    assert_eq!(st.spent("w1:p1", 0).unwrap().tokens, Some(3500));
+    // A broken file is no use, never a failure.
+    std::fs::write(&file, b"{not json").unwrap();
+    assert!(Store::new(d.path()).spent("w1:p1", 0).is_none());
+    // Turning usage off forgets it on disk too.
+    let mut st = Store::new(d.path());
+    st.note(&sec, "claude", Some("w1:p1"), spent_reading(10.0, reset, Some(1)), ms);
+    st.note(
+        &sec,
+        "claude",
+        Some("w1:p1"),
+        spent_reading(12.0, reset, Some(9)),
+        ms + 1,
+    );
+    st.flush_spent(Instant::now() + Duration::from_secs(60), true);
+    st.forget("claude");
+    assert!(Store::new(d.path()).spent("w1:p1", 0).is_none());
+}
+
+#[test]
+fn an_api_key_login_gets_todays_metered_total_on_its_record() {
+    let d = tempfile::tempdir().unwrap();
+    let sec = section("claude");
+    let t0 = Instant::now();
+    // The real clock: a record read back after a restart counts only on the same local day.
+    let mut ms = crate::util::now_ms();
+    if local_day(ms) != local_day(ms + 60_000) {
+        ms -= 120_000;
+    }
+    let mut st = Store::new(d.path());
+    // Nothing to add: no record.
+    assert!(!st.note_metered("claude", 0, 0.0, ms));
+    assert!(!st.note_metered("claude", 1, f64::NAN, ms));
+    assert!(st.note_metered("claude", 1200, 0.25, ms));
+    assert!(st.note_metered("claude", 800, 0.125, ms + 10_000));
+    let r = st.due(t0);
+    assert_eq!(r.len(), 1);
+    assert!(r[0].ok());
+    assert_eq!((r[0].mode.as_str(), r[0].source.as_str()), ("metered", "otlp"));
+    let m = r[0].metered.clone().unwrap();
+    assert_eq!(
+        (m.tokens, m.cost_usd, m.estimate, m.period.as_str()),
+        (2000, 0.375, true, "today")
+    );
+    assert!(r[0].account_key.starts_with("m:"));
+    // A status line without plan windows (an API-key login) keeps the metered face and its total.
+    let mut none = reading(0.0);
+    none.windows.clear();
+    st.note(&sec, "claude", Some("w1:p1"), none, ms + 20_000);
+    let r = st.records();
+    assert_eq!(r[0].mode, "metered");
+    assert_eq!(r[0].metered.as_ref().unwrap().tokens, 2000);
+    assert_eq!(r[0].context.as_ref().unwrap().pane_id, "w1:p1");
+    // Kept across a restart on the same day.
+    let again = Store::new(d.path()).records();
+    assert_eq!(again[0].metered.as_ref().unwrap().tokens, 2000);
+    assert_eq!(again[0].mode, "metered");
+    // A plan reading turns it back to the plan face (the total stays beside it today).
+    st.note(
+        &sec,
+        "claude",
+        Some("w1:p1"),
+        spent_reading(10.0, ms / 1000 + 3600, None),
+        ms + 30_000,
+    );
+    assert_eq!(st.records()[0].mode, "plan");
+    // Another local day starts from zero.
+    let tomorrow = ms + 2 * 86_400_000;
+    assert_ne!(local_day(ms), local_day(tomorrow));
+    assert!(st.note_metered("claude", 5, 0.01, tomorrow));
+    assert_eq!(st.records()[0].metered.as_ref().unwrap().tokens, 5);
+    // A total from another day is not read back as today's.
+    let mut old = st.records()[0].clone();
+    old.windows.clear();
+    old.observed_at = ms - 3 * 86_400_000;
+    std::fs::write(
+        d.path().join("usage-latest.json"),
+        serde_json::to_vec(&vec![old]).unwrap(),
+    )
+    .unwrap();
+    assert!(Store::new(d.path()).records().is_empty());
 }

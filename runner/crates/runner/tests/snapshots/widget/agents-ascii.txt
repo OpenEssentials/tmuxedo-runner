@@ -6,7 +6,7 @@
 === 12x1 (strip) ===
 ! release +4
 === 20x1 (strip) ===
-! release +4
+! release  * +3
 === 20x3 (tiny) ===
 ! release
 * api-agent

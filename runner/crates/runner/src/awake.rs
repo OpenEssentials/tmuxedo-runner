@@ -91,7 +91,7 @@ impl Inhibitor for ChildInhibitor {
     }
 
     fn hold(&mut self) -> Result<(), String> {
-        use std::os::unix::process::CommandExt;
+        use crate::platform::CommandExt;
         if self.held() {
             return Ok(());
         }
@@ -112,9 +112,7 @@ impl Inhibitor for ChildInhibitor {
         if let Some(mut c) = self.child.take() {
             // The whole group: systemd-inhibit and its watcher shell.
             if let Ok(pid) = i32::try_from(c.id()) {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
+                crate::platform::signal(-pid, crate::platform::sig::SIGKILL);
             }
             let _ = c.wait();
         }

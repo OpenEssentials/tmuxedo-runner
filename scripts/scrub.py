@@ -14,6 +14,12 @@ A hit fails the run unless `scripts/scrub-allow.txt` explains it:
 Every allowlist entry needs a reason, and an entry that no longer matches anything fails the
 run too, so the list never outlives what it excuses.
 
+`--history` also reads `scripts/scrub-history-allow.txt`: blobs that are already public and that
+only a forced push could remove (this repository is never force-pushed). Each entry pins one exact
+blob, so the same text in any other blob, or in the tree, still fails:
+
+    <blob sha, 40 hex> | <path> | <why it stays>
+
 Secret scanning proper (keys, tokens) is gitleaks' and trufflehog's job (CI runs both over the
 whole history); this gate is about names, hosts and identifiers that are not secrets to a
 scanner but must not be published.
@@ -101,6 +107,7 @@ def load_private(path: str | None) -> int:
 
 SKIP_DIRS = {".git", "target", "node_modules", "build", "DerivedData", "dist", "__pycache__"}
 ALLOW_FILE = "scripts/scrub-allow.txt"
+HISTORY_ALLOW_FILE = "scripts/scrub-history-allow.txt"
 MAX_SNIPPET = 160
 
 
@@ -136,6 +143,25 @@ def load_allow(root: str) -> list[Allow]:
                 print(f"{ALLOW_FILE}:{n}: expected '<gate> | <path glob> | <text> | <reason>'", file=sys.stderr)
                 sys.exit(2)
             out.append(Allow(parts[0], parts[1], parts[2], parts[3], n))
+    return out
+
+
+def load_history_allow(root: str) -> dict[tuple[str, str], int]:
+    """(blob sha, path) -> line number in HISTORY_ALLOW_FILE."""
+    path = os.path.join(root, HISTORY_ALLOW_FILE)
+    out: dict[tuple[str, str], int] = {}
+    if not os.path.exists(path):
+        return out
+    with open(path, encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            line = raw.rstrip("\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = [p.strip() for p in line.split(" | ")]
+            if len(parts) != 3 or not all(parts) or not re.fullmatch(r"[0-9a-f]{40}", parts[0]):
+                print(f"{HISTORY_ALLOW_FILE}:{n}: expected '<blob sha, 40 hex> | <path> | <reason>'", file=sys.stderr)
+                sys.exit(2)
+            out[(parts[0], parts[1])] = n
     return out
 
 
@@ -210,6 +236,7 @@ def scan_history(root: str, allow: list[Allow], rep: Report) -> None:
     if not in_git(root):
         print("--history needs a git repository", file=sys.stderr)
         sys.exit(2)
+    kept = load_history_allow(root)
     seen: set[tuple[str, str]] = set()
     commits = git(root, "rev-list", "--all").decode().split()
     for c in commits:
@@ -221,7 +248,14 @@ def scan_history(root: str, allow: list[Allow], rep: Report) -> None:
             if kind != "blob" or mode == "120000" or (sha, path) in seen:
                 continue
             seen.add((sha, path))
+            if (sha, path) in kept:
+                rep.files += 1
+                rep.allowed += 1
+                continue
             scan_blob(path, git(root, "cat-file", "blob", sha), allow, rep, f"{sha[:10]} ")
+    for (sha, path), n in kept.items():
+        if (sha, path) not in seen:
+            rep.findings.append(f"{HISTORY_ALLOW_FILE}:{n}: {sha[:10]} {path} is not in the history any more; remove it")
     print(f"history: {len(commits)} commits, {len(seen)} distinct (blob, path) pairs")
 
 

@@ -95,6 +95,7 @@ fn test(dir: Option<&str>) -> Result<(), String> {
         }
         None => builtin::packages()
             .into_iter()
+            .chain(builtin::live_packages())
             .map(|(id, f)| (format!("builtin:{id}"), f, "built in (part of this binary)".into()))
             .collect(),
     };

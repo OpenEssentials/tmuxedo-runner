@@ -77,6 +77,9 @@ pub struct Pane {
     /// The name a person gave the pane ([`crate::names`] rules); absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The workflow run that started this pane; absent otherwise and from older runners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<crate::runs::PaneWorkflow>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +193,14 @@ pub struct RunnerInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Automation {
     pub labels: Vec<String>,
+    /// Isolation modes the owner set up for tasks (`user`, `container`);
+    /// `none` is implied and not listed. Absent from older runners.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolation: Vec<String>,
+    /// The runner hands SSH keys to command tasks (`task.start` `ssh_keys`).
+    /// Absent (false) from older runners: web refuses such a task for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_keys: bool,
 }
 
 pub const MAX_AUTOMATION_LABELS: usize = 16;
@@ -211,6 +222,20 @@ pub const FEATURE_LOGIN_CALLBACK: &str = "login_callback";
 /// The hello feature of a runner that sends `Pane.label` and applies the
 /// shared name rules on rename ([`crate::names`], docs/protocol.md "Names").
 pub const FEATURE_NAMES: &str = "names";
+/// The hello feature of a runner that counts agent sessions, refuses starts
+/// past the machine's limit (`machine_session_limit`) and sends `sessions`
+/// frames (docs/protocol.md "Session limit").
+pub const FEATURE_SESSION_LIMIT: &str = "session_limit";
+/// The hello feature of a runner whose `layout.arrange` takes
+/// `gather: "machine"` (a tab merged into a tab of another workspace, as one
+/// block) and refuses a field it does not know with `unknown_field`
+/// (docs/design/pane-layouts.md §15.1).
+pub const FEATURE_TAB_MERGE: &str = "tab_merge";
+/// The error code of a start refused at the machine's session limit.
+pub const MACHINE_SESSION_LIMIT: &str = "machine_session_limit";
+/// Bounds of a session limit (`config.maxSessions`, runner.toml `max_sessions`).
+pub const SESSION_LIMIT_MIN: u32 = 1;
+pub const SESSION_LIMIT_MAX: u32 = 64;
 /// Glance rate bounds and default (per pane, per second).
 pub const GLANCE_HZ_MIN: f64 = 0.1;
 pub const GLANCE_HZ_MAX: f64 = 1.0;
@@ -237,6 +262,11 @@ pub struct ErrorBody {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// A field that is present (even as `null`) is `Some`; only an absent one is `None` (`default`).
+fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<Value>>, D::Error> {
+    Ok(Some(Box::new(Value::deserialize(d)?)))
 }
 
 // ── runner → gateway ──────────────────────────────────────────────────────
@@ -333,6 +363,37 @@ pub enum RunnerFrame {
         #[serde(rename = "paneId")]
         pane_id: String,
         items: Vec<crate::needs::NeedsYou>,
+    },
+    /// A workflow run as it stands (crate::runs); replaces the run with that
+    /// id. Sent only after a `welcome` listing `runs`. Never a prompt or input.
+    Run(Box<crate::runs::RunFrame>),
+    /// Live view (crate::live): the runner stopped a stream. `reason` is one
+    /// of [`crate::live::END_REASONS`].
+    #[serde(rename = "live_end")]
+    LiveEnd {
+        stream: String,
+        reason: String,
+    },
+    /// Live tools (design §6): an agent's input landed on a stream. The
+    /// gateway audits it (`terminal.live_agent_input`). `tool` is the tool's
+    /// name (`live_tap`, …), `agent` the pane it came from; never the input.
+    #[serde(rename = "live_agent")]
+    LiveAgent {
+        stream: String,
+        tool: String,
+        agent: String,
+    },
+    /// Agent sessions running on this machine and its limits
+    /// (docs/protocol.md "Session limit"): after `welcome` and on change.
+    /// `null` limits mean unlimited (`limit`, `serverLimit`) or none set
+    /// (`localLimit`). `limit` is the lower of the two.
+    Sessions {
+        running: u32,
+        limit: Option<u32>,
+        #[serde(rename = "localLimit")]
+        local_limit: Option<u32>,
+        #[serde(rename = "serverLimit")]
+        server_limit: Option<u32>,
     },
     Ping {
         at: u64,
@@ -475,6 +536,23 @@ pub enum GatewayFrame {
         /// docs/protocol.md "Machine stats"). Absent = unchanged.
         #[serde(default, rename = "memoryWarn", skip_serializing_if = "Option::is_none")]
         memory_warn: Option<Box<Value>>,
+        /// The machine's session limit from web (docs/protocol.md "Session
+        /// limit"): 1–64, or `null` = unlimited. Absent = unchanged.
+        /// (A present `null` is kept as `Some(Null)`: it means unlimited, not unchanged.)
+        #[serde(
+            default,
+            rename = "maxSessions",
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        max_sessions: Option<Box<Value>>,
+    },
+    /// The machine's effective setup profile (docs/protocol.md "Setup
+    /// profiles"): kept as JSON, read by [`crate::profiles::parse_profile`].
+    #[serde(rename = "profile")]
+    Profile {
+        #[serde(flatten)]
+        fields: serde_json::Map<String, Value>,
     },
     /// Replay a chat's durable events from seq `from` (default 1) as CHAT
     /// frames tagged `req`, then `chat_attached`, then stream it live.
@@ -533,6 +611,16 @@ pub enum GatewayFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<ErrorBody>,
     },
+    /// The answer to a runner's `away_req` (docs/protocol.md "Away summary"):
+    /// its owner's `away_summary`, counts and titles only, or why not.
+    #[serde(rename = "away_res")]
+    AwayRes {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<ErrorBody>,
+    },
     /// The machine's secret policy (names and bindings, no values), the
     /// sealed mask list, and names to forget; after `welcome` and on change.
     Secrets {
@@ -542,6 +630,17 @@ pub enum GatewayFrame {
         policy: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revoked: Option<Vec<String>>,
+    },
+    /// Live view (crate::live): how many sockets watch `stream`; 0 starts
+    /// the runner's no-viewer idle clock. `who` names them (display names
+    /// only) so the machine can say it is watched or controlled; absent from
+    /// an older gateway. Only to runners with `live`.
+    #[serde(rename = "live_viewers")]
+    LiveViewers {
+        stream: String,
+        n: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        who: Vec<crate::live::LiveViewer>,
     },
     /// Every `event` with `seq <= up_to` is durably stored by web.
     #[serde(rename = "events_ack")]
@@ -580,6 +679,7 @@ const KNOWN: &[&str] = &[
     "req",
     "resize",
     "decision",
+    "profile",
     "events_ack",
     "events_rejected",
     "config",
@@ -590,6 +690,8 @@ const KNOWN: &[&str] = &[
     "chat_detach",
     "secret_res",
     "secrets",
+    "away_res",
+    "live_viewers",
     "ping",
     "pong",
 ];
@@ -637,6 +739,16 @@ pub fn parse_gateway(text: &str) -> Parsed {
                 return Parsed::Frame(GatewayFrame::Glance {
                     pane_ids,
                     hz: clamp_hz(hz),
+                });
+            }
+            if let GatewayFrame::LiveViewers { stream, n, who } = f {
+                if !crate::live::valid_stream_id(&stream) {
+                    return Parsed::Invalid("bad_live_viewers");
+                }
+                return Parsed::Frame(GatewayFrame::LiveViewers {
+                    stream,
+                    n,
+                    who: crate::live::clean_viewers(who),
                 });
             }
             if let GatewayFrame::Stats { hz } = f {
@@ -692,6 +804,8 @@ mod tests {
                 plugins: None,
                 automation: Some(Automation {
                     labels: vec!["automation".into()],
+                    isolation: vec!["user".into()],
+                    ssh_keys: true,
                 }),
                 keep_awake: Some(crate::wake::KeepAwake {
                     enabled: true,
@@ -742,6 +856,7 @@ mod tests {
                         exited: None,
                         agent: None,
                         label: Some("build".into()),
+                        workflow: None,
                     },
                     Pane {
                         id: "w1:p2".into(),
@@ -757,6 +872,7 @@ mod tests {
                         }),
                         agent: Some(sample_agent()),
                         label: None,
+                        workflow: None,
                     },
                 ],
             },
@@ -801,6 +917,24 @@ mod tests {
                 lines: json!([[]]),
             },
         ]
+    }
+
+    #[test]
+    fn away_res_parses() {
+        let ok = r#"{"t":"away_res","id":"a1","result":{"type":"away_summary"}}"#;
+        match parse_gateway(ok) {
+            Parsed::Frame(GatewayFrame::AwayRes { id, result, error }) => {
+                assert_eq!(id, "a1");
+                assert_eq!(result.unwrap()["type"], "away_summary");
+                assert!(error.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        let refused = r#"{"t":"away_res","id":"a2","error":{"code":"rate_limited"}}"#;
+        assert!(matches!(
+            parse_gateway(refused),
+            Parsed::Frame(GatewayFrame::AwayRes { error: Some(e), .. }) if e.code == "rate_limited"
+        ));
     }
 
     #[test]
@@ -1027,5 +1161,45 @@ mod tests {
             })
         );
         assert_eq!(clamp_hz(f64::NAN), GLANCE_HZ_DEFAULT);
+    }
+
+    #[test]
+    fn config_max_sessions_null_is_not_absent() {
+        let f = |t: &str| match serde_json::from_str::<GatewayFrame>(t).unwrap() {
+            GatewayFrame::Config { max_sessions, .. } => max_sessions.map(|b| *b),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(f(r#"{"t":"config"}"#), None);
+        assert_eq!(f(r#"{"t":"config","maxSessions":null}"#), Some(Value::Null));
+        assert_eq!(f(r#"{"t":"config","maxSessions":4}"#), Some(serde_json::json!(4)));
+        let s = RunnerFrame::Sessions {
+            running: 2,
+            limit: Some(3),
+            local_limit: Some(3),
+            server_limit: None,
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&s.to_json()).unwrap(),
+            serde_json::json!({"t": "sessions", "running": 2, "limit": 3, "localLimit": 3, "serverLimit": null})
+        );
+    }
+}
+
+#[cfg(test)]
+mod profile_frame_tests {
+    use super::*;
+
+    #[test]
+    fn profile_frame_keeps_its_fields() {
+        let h = "a".repeat(64);
+        let text = format!(r#"{{"t":"profile","v":1,"hash":"{h}","version":7,"doc":{{"v":1}}}}"#);
+        match parse_gateway(&text) {
+            Parsed::Frame(GatewayFrame::Profile { fields }) => {
+                assert!(!fields.contains_key("t"));
+                let p = crate::profiles::parse_profile(&Value::Object(fields)).unwrap();
+                assert_eq!(p.version, 7);
+            }
+            _ => panic!("not a profile frame"),
+        }
     }
 }

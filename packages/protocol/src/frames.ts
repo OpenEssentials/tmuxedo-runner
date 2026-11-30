@@ -13,9 +13,11 @@
 import type { GlanceCrop, GlanceFrame } from './glance.js';
 import type { PluginInfo, UiItem } from './plugins.js';
 import type { NeedsYou } from './needs.js';
+import type { ProfileLogFrame, ProfileStatusFrame } from './profiles.js';
 import type { StatsFrame, StatsSample } from './stats.js';
 import type { UsageFrame, UsageRecord } from './usage.js';
 import type { KeepAwake, Network } from './wake.js';
+import { parsePreviewRunnerFrame } from './preview.js';
 
 export const PROTOCOL_VERSION = 1;
 /** The WebSocket subprotocol clients offer first and the gateway selects when offered. */
@@ -186,6 +188,10 @@ export interface Agent {
 export interface AgentChat { id?: string }
 /** The hello feature of a runner that sends `Agent.chat` and keeps chats bound to a pane's agent session. */
 export const FEATURE_CHAT_OFFER = 'chat_offer';
+/** The hello feature of a runner whose `layout.arrange` takes `gather: "machine"` (merge a tab into a tab of
+ * another workspace on the same machine) and refuses unknown fields (`unknown_field`). Without it, offer
+ * merges within the same workspace only. */
+export const FEATURE_TAB_MERGE = 'tab_merge';
 export type Layout = { pane: string } | { dir: 'h' | 'v'; ratio: number; a: Layout; b: Layout };
 /** `activeTab` / `focusedPane` (and topology `focusedWorkspace`): shared focus, absent from older runners. */
 export interface Workspace { id: string; name: string; cwd: string; position: number; activeTab?: string }
@@ -195,6 +201,8 @@ export interface Pane {
   exited?: { code: number | null; at: string }; agent: Agent | null;
   /** The name a person gave the pane (names.ts rules); absent when none, and from runners without the `names` feature. */
   label?: string;
+  /** The workflow run that started this pane; absent otherwise and from older runners. */
+  workflow?: { runId: string; stepId: string; index: number };
 }
 export type ClaudeAuthState = 'ok' | 'missing' | 'expired' | 'failed';
 /** Claude Code login health (docs/protocol.md "Claude auth health"); absent when the machine has no Claude Code. */
@@ -203,7 +211,7 @@ export interface ClaudeAuth { state: ClaudeAuthState; reason: string; since: str
 export const AUTH_EVENT_TYPES = ['auth_ok', 'auth_missing', 'auth_expired', 'auth_failed'] as const;
 /** `features`: optional protocol additions this runner serves (e.g. `glance`); absent on older runners. */
 /** `plugins`: the runner's plugins (plugins.ts); a runner that sends it understands `plugin_action` and sends `ui`. */
-export interface RunnerInfo { version: string; holderVersion: string; os: string; arch: string; hostname: string; claudeVersion?: string; claudeAuth?: ClaudeAuth; features?: string[]; plugins?: PluginInfo[]; /** Automation the machine's owner turned on (tasks.ts); absent = off. */ automation?: { labels: string[] }; /** Keep-awake state (wake.ts). */ keepAwake?: KeepAwake; /** Interfaces it can be woken through (wake.ts). */ network?: Network }
+export interface RunnerInfo { version: string; holderVersion: string; os: string; arch: string; hostname: string; claudeVersion?: string; claudeAuth?: ClaudeAuth; features?: string[]; plugins?: PluginInfo[]; /** Automation the machine's owner turned on (tasks.ts); absent = off. */ automation?: { labels: string[]; isolation?: string[]; /** Hands SSH keys to command tasks (`task.start` `ssh_keys`); absent = an older runner that cannot. */ ssh_keys?: boolean }; /** Keep-awake state (wake.ts). */ keepAwake?: KeepAwake; /** Interfaces it can be woken through (wake.ts). */ network?: Network }
 /** The welcome feature a gateway lists when it relays `ui` frames (a runner sends none before it). */
 export const UI_FEATURE = 'ui';
 
@@ -243,12 +251,26 @@ export type RunnerToGateway =
   | { t: 'secret_key'; id: string; alg: string; publicKey: string }
   /** Values for a use (`purpose`); answered with `secret_res {sealed}` (ciphertext only). */
   | { t: 'secret_req'; id: string; names: string[]; purpose: Record<string, unknown> }
+  /** How applying a setup profile went (profiles.ts; docs/protocol.md "Setup profiles"). Only from a runner listing `profiles`. */
+  | ProfileStatusFrame
+  /** A setup script run's masked log, in chunks (profiles.ts parseProfileLog). Only from a runner listing `profiles`. */
+  | ProfileLogFrame
+  /** The owner's away summary for the machine's own menu line (docs/protocol.md "Away summary"); answered with `away_res`. */
+  | { t: 'away_req'; id: string }
   /** Files (files.ts): chunk `n` of an upload was written and its SHA-256 checked, or why not. */
   | { t: 'file_ack'; uploadId: string; n: number; ok: boolean; sha256?: string; code?: string; message?: string }
   /** The home disk (files.ts DiskState): after hello, and when the level or the numbers change much. */
   | { t: 'disk'; freeBytes: number; totalBytes: number; filesBytes: number; level: 'ok' | 'low' | 'critical' | 'alert' }
   /** A pane's open needs-you items (needs.ts); replaces the set for the pane ("" = machine-level). Only after a welcome listing `needs`. */
   | { t: 'needs'; paneId: string; items: NeedsYou[] }
+  /** A workflow run as it stands (workflow-run.ts); replaces the run with that id. Only after a welcome listing `runs`. */
+  | import('./workflow-run.js').RunFrame
+  /** Live view (live.ts): the runner stopped a stream (idle, closed, source gone). */
+  | { t: 'live_end'; stream: string; reason: import('./live.js').LiveEndReason }
+  /** Live tools (design §6): an agent's input landed on a stream; the gateway audits it. `tool` is the tool name, `agent` the pane. */
+  | { t: 'live_agent'; stream: string; tool: string; agent: string }
+  /** Live previews (preview.ts): offered ports and per-request streams. Only from runners with the `preview` feature. */
+  | import('./preview.js').PreviewRunnerFrame
   | { t: 'ping' | 'pong'; at: number };
 
 export type GatewayToRunner =
@@ -279,6 +301,10 @@ export type GatewayToRunner =
   | { t: 'file_put'; uploadId: string; n: number; size: number; sha256: string }
   /** The chunk's sender went away mid-chunk: forget what arrived of it. */
   | { t: 'file_put_cancel'; uploadId: string; n: number }
+  /** Live view (live.ts): how many sockets watch a stream (0 starts the runner's 2-minute idle clock). */
+  | { t: 'live_viewers'; stream: string; n: number }
+  /** Live previews (preview.ts): open a stream to an offered port, acknowledge bytes, end a stream. */
+  | import('./preview.js').PreviewGatewayFrame
   | { t: 'ping' | 'pong'; at: number };
 
 /** One pane a client wants glances of; `machineId` may be left out on a socket bound to one machine. */
@@ -314,6 +340,8 @@ export type ClientToGateway =
   | { t: 'ping' | 'pong'; at?: number };
 
 export type GatewayToClient =
+  /** Live previews: every port the machine offers now (owner's sockets only; preview.ts). */
+  | { t: 'preview_ports'; ports: import('./preview.js').PreviewPort[] }
   | { t: 'welcome'; sub: string; mid: string | null; scope: 'observe' | 'control'; machine: { online: boolean; hello?: RunnerInfo } }
   | { t: 'machine'; online: boolean; hello?: RunnerInfo }
   | { t: 'topology'; rev: number; workspaces: Workspace[]; tabs: Tab[]; panes: Pane[] }
@@ -330,12 +358,18 @@ export type GatewayToClient =
   | UsageFrame
   /** The replay of `chat_attach` is complete (or refused: `chat_not_found`, `not_supported`, `machine_offline`). */
   | { t: 'chat_attached'; sessionId: string; ok: boolean; lastSeq?: number; code?: string }
+  /** Live view: a stream this socket watches ended (live.ts). */
+  | { t: 'live_end'; stream: string; reason: import('./live.js').LiveEndReason }
+  /** Live view: who watches and who controls a stream on this machine, on every change (live.ts). */
+  | import('./live.js').LivePresenceFrame
   /** A plugin's surfaces on this machine (the last set is replayed after welcome). */
   | { t: 'ui'; pluginId: string; scope: 'machine' | 'pane'; paneId?: string; items: UiItem[] }
   /** The runner's disk, as it reported it (with `machineId` on a machine-list socket). */
   | { t: 'disk'; freeBytes: number; totalBytes: number; filesBytes: number; level: 'ok' | 'low' | 'critical' | 'alert' }
   /** A pane's open needs-you items (the last set per pane is replayed after welcome). */
   | { t: 'needs'; paneId: string; items: NeedsYou[] }
+  /** A workflow run as it stands (active runs and the newest ended ones are replayed after welcome). */
+  | import('./workflow-run.js').RunFrame
   | { t: 'ping' | 'pong'; at?: number };
 
 export type Parsed<T> = { ok: true; frame: T } | { ok: false; reason: string };
@@ -498,6 +532,9 @@ export function parseRunnerFrame(text: string): Parsed<RunnerToGateway> {
         || !o.purpose || typeof o.purpose !== 'object' || Array.isArray(o.purpose) || JSON.stringify(o.purpose).length > 4096) return { ok: false, reason: 'bad_secret_req' };
       return { ok: true, frame: { t: 'secret_req', id: o.id, names: names as string[], purpose: o.purpose as Record<string, unknown> } };
     }
+    case 'away_req':
+      if (!isStr(o.id, 64)) return { ok: false, reason: 'bad_away_req' };
+      return { ok: true, frame: { t: 'away_req', id: o.id } };
     case 'file_ack': {
       if (typeof o.uploadId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(o.uploadId) || !isU32(o.n) || typeof o.ok !== 'boolean') return { ok: false, reason: 'bad_file_ack' };
       return { ok: true, frame: {
@@ -512,10 +549,42 @@ export function parseRunnerFrame(text: string): Parsed<RunnerToGateway> {
       if (!n(o.freeBytes) || !n(o.totalBytes) || !n(o.filesBytes) || !['ok', 'low', 'critical', 'alert'].includes(o.level as string)) return { ok: false, reason: 'bad_disk' };
       return { ok: true, frame: { t: 'disk', freeBytes: o.freeBytes as number, totalBytes: o.totalBytes as number, filesBytes: o.filesBytes as number, level: o.level as 'ok' } };
     }
+    case 'profile_status':
+      // Shape only here; the gateway rebuilds it with profiles.ts parseProfileStatus.
+      if (typeof o.hash !== 'string' || typeof o.state !== 'string' || !Array.isArray(o.steps)) return { ok: false, reason: 'bad_profile_status' };
+      return { ok: true, frame: o as unknown as ProfileStatusFrame };
+    case 'profile_log':
+      // Shape only here; the gateway rebuilds it with profiles.ts parseProfileLog.
+      if (typeof o.runId !== 'string' || typeof o.scriptId !== 'string' || typeof o.chunk !== 'string') return { ok: false, reason: 'bad_profile_log' };
+      return { ok: true, frame: o as unknown as ProfileLogFrame };
     case 'needs':
       // Shape only here; the gateway checks each item with needs.ts parseNeedsFrame.
       if (typeof o.paneId !== 'string' || o.paneId.length > 255 || !Array.isArray(o.items)) return { ok: false, reason: 'bad_needs' };
       return { ok: true, frame: o as unknown as RunnerToGateway };
+    case 'run':
+      // Shape only here; the gateway rebuilds it with workflow-run.ts parseRunFrame.
+      if (typeof o.id !== 'string' || !Array.isArray(o.nodes)) return { ok: false, reason: 'bad_run' };
+      return { ok: true, frame: o as unknown as RunnerToGateway };
+    case 'preview_available':
+    case 'preview_gone':
+    case 'preview_opened':
+    case 'preview_ack':
+    case 'preview_end': {
+      const f = parsePreviewRunnerFrame(o);
+      return f ? { ok: true, frame: f } : { ok: false, reason: `bad_${o.t}` };
+    }
+    case 'live_end': {
+      // The same rule as live.ts parseLiveEnd (no value import here: the phone's Jest maps this file alone).
+      if (typeof o.stream !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(o.stream)) return { ok: false, reason: 'bad_live_end' };
+      if (!['closed', 'idle_viewer', 'idle_input', 'source_gone'].includes(o.reason as string)) return { ok: false, reason: 'bad_live_end' };
+      return { ok: true, frame: { t: 'live_end', stream: o.stream, reason: o.reason as 'closed' } };
+    }
+    case 'live_agent': {
+      if (typeof o.stream !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(o.stream)) return { ok: false, reason: 'bad_live_agent' };
+      if (typeof o.tool !== 'string' || !/^live_[a-z_]{1,30}$/.test(o.tool)) return { ok: false, reason: 'bad_live_agent' };
+      if (typeof o.agent !== 'string' || !/^[A-Za-z0-9_:.-]{1,64}$/.test(o.agent)) return { ok: false, reason: 'bad_live_agent' };
+      return { ok: true, frame: { t: 'live_agent', stream: o.stream, tool: o.tool, agent: o.agent } };
+    }
     case 'proof':
       if (!isStr(o.sig, 200)) return { ok: false, reason: 'bad_proof' };
       return { ok: true, frame: { t: 'proof', sig: o.sig as string } };

@@ -7,6 +7,9 @@
 //! watchdog and detection), reset the stalled connection itself, and
 //! reconnect and resync.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
 #![allow(clippy::result_large_err)]
 
 mod common;
@@ -35,7 +38,7 @@ fn listener() -> TcpListener {
 }
 
 async fn accept(l: &TcpListener) -> Ws {
-    let (tcp, _) = tokio::time::timeout(S, l.accept())
+    let (tcp, _) = tokio::time::timeout(common::patience(S), l.accept())
         .await
         .expect("runner connects")
         .unwrap();
@@ -51,7 +54,7 @@ async fn accept(l: &TcpListener) -> Ws {
 }
 
 async fn text(ws: &mut Ws, pred: impl Fn(&Value) -> bool) -> Value {
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         let left = until.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left, ws.next()).await.expect("frame in time") {

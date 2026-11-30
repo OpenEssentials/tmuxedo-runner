@@ -3,6 +3,10 @@
 //! plugin (this test is the CI step for built-ins), on a plugin directory,
 //! and on broken packages that it must catch.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tmuxedo_runner::plugin::{builtin, conformance, sign};
@@ -69,6 +73,14 @@ fn every_builtin_plugin_passes_conformance() {
         "ok   prompts.jsonl: 4 cases",
         "ok   cli: 5 hooks through the shim",
         "source builtin:cursor; built in",
+        // The live section (live-view.md §7), driven by the test-pattern source.
+        "plugin test-pattern",
+        "ok   live/admit: input true, devices false",
+        "ok   live/sources: 1 source(s)",
+        "ok   live/capture: 1 opened",
+        "ok   live/host rules: no picture unwatched, no input without control",
+        "ok   live/input echo: dot at 80,90",
+        "source builtin:test-pattern; built in",
     ] {
         assert!(!stdout.contains("FAIL"), "a check failed:\n{stdout}");
         assert!(stdout.contains(want), "missing {want:?} in:\n{stdout}");
@@ -100,6 +112,41 @@ fn a_plugin_directory_is_tested_and_its_signature_reported() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("symlinks are not allowed"));
+}
+
+/// The live section refuses what v1 does not allow (live-view.md §2, §7).
+#[test]
+fn live_sources_outside_the_built_ins_fail_the_live_section() {
+    let run = |toml: String| {
+        let mut f = sign::Files::new();
+        f.insert("plugin.toml".into(), toml.into_bytes());
+        conformance::run(&f, None)
+    };
+    let failed = |r: &conformance::Report, name: &str| -> String {
+        let c = r.checks.iter().find(|c| c.name == name && !c.ok);
+        c.map(|c| c.detail.clone())
+            .unwrap_or_else(|| panic!("{name} did not fail:\n{}", r.render()))
+    };
+    // A third-party device source: live.devices is built-in only.
+    let r = run(
+        "schema = 1\nid = \"sims\"\nname = \"Sims\"\nversion = \"1.0.0\"\ncontract = \"1\"\n\
+                 kind = \"live-source\"\ncapabilities = [\"live.capture\", \"live.devices\"]\n\
+                 [live]\nkinds = [\"simulator\"]\n"
+            .into(),
+    );
+    let why = failed(&r, "live/admit");
+    assert!(why.contains("live.devices is built-in only in v1"), "{why}");
+    assert!(
+        !r.checks.iter().any(|c| c.name.starts_with("screens")),
+        "no agent steps"
+    );
+    // The test pattern with its manifest edited is not the built-in one.
+    let tp = String::from_utf8(builtin::live_package("test-pattern").unwrap()["plugin.toml"].clone()).unwrap();
+    let r = run(tp.replace("\"live.capture\", \"live.input\"", "\"live.capture\""));
+    assert!(failed(&r, "live/admit").contains("not the manifest built into this runner"));
+    let r = run(tp.replace("\"live.capture\", ", ""));
+    assert!(failed(&r, "lint").contains("needs capability live.capture"));
+    assert!(run(tp).ok());
 }
 
 /// Mutations of the Claude package the suite must catch, one per check.

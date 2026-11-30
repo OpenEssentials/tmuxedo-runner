@@ -1,0 +1,74 @@
+#!/bin/bash
+# A scripted stand-in for OpenAI's Codex CLI (PLAN Phase 16), started through
+# the runner's `codex` shim exactly as the real one would be: it takes the
+# hook command from the `-c 'hooks.<Event>=[…]'` the shim passes and drives
+# the REAL `tmuxedo-runner hook --plugin codex`. Modelled on
+# runner/crates/runner/tests/codex_cursor.rs.
+#
+#   codex --version          answers only once ~/.e2e-agents exists, so the
+#                            runner treats Codex as installed only for the
+#                            journeys that want it (17-codex-cursor)
+#   codex login status       logged in iff ~/.codex/auth.json exists
+#   codex login --device-auth  prints the device link and code, then "signs
+#                            in" after a few seconds (writes ~/.codex/auth.json)
+#   codex resume <id>        the hook-driven session, resumed
+#   FAKE_HOOKS=1 codex       the hook-driven session: for every line typed at
+#                            "prompt>": UserPromptSubmit (working) →
+#                            PermissionRequest (blocked; held until a decision
+#                            arrives from the web UI) → PostToolUse → Stop (done)
+#   codex                    otherwise the screen-only stand-in (10-agent-status)
+cmd=""; args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -c) case "$2" in hooks.*=*) [ -n "$cmd" ] || cmd=$(printf '%s' "$2" | sed -n 's/.*command="\(.*\)"}]}]$/\1/p') ;; esac; shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+set -- "${args[@]}"
+case "${1-}" in
+  --version) [ -e "$HOME/.e2e-agents" ] && { echo "codex-cli 0.160.0"; exit 0; }; exit 1 ;;
+  login)
+    if [ "${2-}" = status ]; then
+      [ -f "$HOME/.codex/auth.json" ] && { echo "Logged in using ChatGPT"; exit 0; }
+      echo "Not logged in"; exit 1
+    fi
+    echo "Follow these steps to sign in with ChatGPT using device code authorization:"
+    echo
+    echo "1. Open this link in your browser and sign in to your account"
+    echo "   https://auth.openai.com/codex/device"
+    echo
+    echo "2. Enter this one-time code (expires in 15 minutes)"
+    echo "   EEYJ-1J3G7"
+    sleep 6
+    mkdir -p "$HOME/.codex"
+    printf '{"auth_mode":"chatgpt","last_refresh":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$HOME/.codex/auth.json"
+    echo "Successfully logged in"
+    exit 0 ;;
+esac
+sid="e2e-codex-$$"
+if [ "${1-}" = resume ]; then
+  sid="$2"
+  echo "FAKE-CODEX resumed $sid"
+elif [ "${FAKE_HOOKS:-}" != 1 ]; then
+  exec /opt/standin/bin/codex "$@"
+fi
+[ -n "$cmd" ] || { echo "FAKE-CODEX: no -c hooks (not started through the tmuxedo shim)"; exit 3; }
+hook() { printf '%s' "$1" | eval "$cmd"; }
+echo "FAKE-CODEX up (session $sid)"
+started=""
+n=0
+while true; do
+  printf 'prompt> '
+  IFS= read -r line || break
+    line=${line#$'\e[200~'}; line=${line%$'\e[201~'}
+  # SessionStart fires at the first prompt, as Codex's does.
+  [ -n "$started" ] || { hook '{"hook_event_name":"SessionStart","session_id":"'$sid'","cwd":"'"$PWD"'","source":"startup"}' >/dev/null; started=1; }
+  n=$((n+1))
+  hook '{"hook_event_name":"UserPromptSubmit","session_id":"'$sid'","turn_id":"t'$n'","prompt":"x"}' >/dev/null
+  echo "working on: $line"
+  out=$(hook '{"hook_event_name":"PermissionRequest","session_id":"'$sid'","turn_id":"t'$n'","tool_name":"Bash","tool_input":{"command":"touch e2e-codex-'$n'","description":"e2e"}}')
+  echo "DECISION$n:$out"
+  hook '{"hook_event_name":"PostToolUse","session_id":"'$sid'","tool_name":"Bash"}' >/dev/null
+  hook '{"hook_event_name":"Stop","session_id":"'$sid'","turn_id":"t'$n'"}' >/dev/null
+  echo "FAKE-CODEX turn $n done"
+done

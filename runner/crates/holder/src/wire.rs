@@ -109,6 +109,15 @@ pub enum Request {
         rid: u64,
         id: String,
     },
+    /// Which live pane process `pid` belongs to (hook trust and secret
+    /// delivery, docs/design/windows.md §4.3): answers `{"id": "<pane>"}` or
+    /// `{"id": null}`. On Windows membership is the pane's job object; on
+    /// Unix the pane's session. Older holders ignore this op (the caller
+    /// times out and treats the process as outside every pane).
+    PaneOf {
+        rid: u64,
+        pid: u32,
+    },
 }
 
 /// Holder → client.

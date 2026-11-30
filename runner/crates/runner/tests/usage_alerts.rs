@@ -3,6 +3,10 @@
 //! it, a level turned off is skipped, and at the limit "Resume at reset"
 //! plans the stopped agent's resume ("Don't resume" calls it off).
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, FakeGateway, H};

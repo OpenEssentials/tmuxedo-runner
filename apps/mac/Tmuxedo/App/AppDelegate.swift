@@ -35,6 +35,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var hosting: NSHostingView<StatusIcon>?
     private let popover = NSPopover()
     private var displayObserver: AnyCancellable?
+    private var watchedObserver: AnyCancellable?
+    /// This Mac's windows for Live (window share through the runner's live.sock).
+    private var windowShare: WindowShareProvider?
     private var dashboard: NSWindow?
     private var pairingWindow: NSWindow?
     private var onboardingWindow: NSWindow?
@@ -63,13 +66,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         popover.behavior = .transient
         popover.contentSize = NSSize(width: 360, height: 480)
         popover.contentViewController = NSHostingController(rootView: MenuView()
-            .environmentObject(model).environmentObject(settings).environmentObject(model.supervisor))
+            .environmentObject(model).environmentObject(settings).environmentObject(model.supervisor)
+            .environmentObject(model.supervisor.runnerLog))
 
         // Repaint the icon whenever the state changes (the hosting view observes nothing itself).
         displayObserver = model.supervisor.$display.sink { [weak self] _ in
             DispatchQueue.main.async { self?.refreshIcon() }
         }
+        watchedObserver = model.supervisor.$watchedBy.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshIcon() }
+        }
         model.onNeedsYou = { [weak self] agent in self?.notifyNeedsYou(agent) }
+        windowShare = WindowShareProvider(runnerSocket: model.runnerSocket)
+        windowShare?.start()
         iso?.note = { [weak self] in self?.model.supervisor.note($0) }
         wireConfirm()
 
@@ -116,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if dashboard == nil {
             let host = NSHostingController(rootView: DashboardView()
                 .environmentObject(model).environmentObject(settings).environmentObject(model.supervisor)
+                .environmentObject(model.supervisor.runnerLog)
                 .environmentObject(updates).environmentObject(monitor))
             let w = NSWindow(contentViewController: host)
             let b = BuildInfo.current
@@ -188,7 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func installIcon() {
         guard let button = statusItem.button else { return }
-        let view = NSHostingView(rootView: StatusIcon(display: model.supervisor.display))
+        let view = NSHostingView(rootView: StatusIcon(display: model.supervisor.display, watchedBy: model.supervisor.watchedBy))
         view.translatesAutoresizingMaskIntoConstraints = false
         button.addSubview(view)
         NSLayoutConstraint.activate([
@@ -200,12 +210,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         hosting = view
         button.action = #selector(togglePopover(_:))
         button.target = self
-        button.toolTip = model.supervisor.display.sentence
+        button.toolTip = model.supervisor.display.sentence(watchedBy: model.supervisor.watchedBy)
     }
 
     private func refreshIcon() {
-        hosting?.rootView = StatusIcon(display: model.supervisor.display)
-        statusItem.button?.toolTip = model.supervisor.display.sentence
+        hosting?.rootView = StatusIcon(display: model.supervisor.display, watchedBy: model.supervisor.watchedBy)
+        statusItem.button?.toolTip = model.supervisor.display.sentence(watchedBy: model.supervisor.watchedBy)
     }
 
     @objc private func togglePopover(_ sender: Any?) {

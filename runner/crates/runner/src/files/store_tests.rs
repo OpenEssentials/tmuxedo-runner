@@ -5,9 +5,9 @@
 use super::store::{valid_entry_name, Store};
 use super::worker::{Msg, Out, Worker};
 use super::Limits;
+use crate::platform::fs::PermissionsExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tmuxedo_protocol::files::{FileAck, FileCtl, FileFrame, CHUNK_MIN, FRAME_PAYLOAD};
 
@@ -353,10 +353,10 @@ fn confinement_traversal_and_symlinks() {
     let outside = t._dir.path().join("outside");
     std::fs::create_dir_all(outside.join("inbox")).unwrap();
     std::fs::write(outside.join("inbox/secret.txt"), "secret").unwrap();
-    std::os::unix::fs::symlink(&outside, t.root.join("linked")).unwrap();
+    crate::platform::fs::symlink(&outside, t.root.join("linked")).unwrap();
     assert_eq!(s.list(&json!({"project": "linked"})).unwrap_err().code, "file_refused");
     s.ensure_project("p2").unwrap();
-    std::os::unix::fs::symlink(outside.join("inbox/secret.txt"), t.root.join("p2/inbox/link.txt")).unwrap();
+    crate::platform::fs::symlink(outside.join("inbox/secret.txt"), t.root.join("p2/inbox/link.txt")).unwrap();
     let l = s.list(&json!({"project": "p2", "dir": "inbox"})).unwrap();
     assert_eq!(l["files"], json!([]), "a link is not listed");
     let e = s
@@ -475,7 +475,7 @@ fn sweeps_pins_and_deletes() {
     let outside = t._dir.path().join("outside2");
     std::fs::create_dir_all(outside.join("inbox")).unwrap();
     std::fs::write(outside.join("inbox/keep.txt"), "x").unwrap();
-    std::os::unix::fs::symlink(&outside, t.root.join("evil")).unwrap();
+    crate::platform::fs::symlink(&outside, t.root.join("evil")).unwrap();
     s.sweep(later, true);
     assert!(outside.join("inbox/keep.txt").exists());
     // Unpin, delete.
@@ -533,7 +533,7 @@ fn share_copies_from_the_work_folder_only_and_never_secrets() {
         .unwrap_err();
     assert_eq!(e.code, "file_refused");
     assert!(e.message.contains("secrets"));
-    std::os::unix::fs::symlink(t._dir.path().join("elsewhere.txt"), work.join("sneaky.txt")).unwrap();
+    crate::platform::fs::symlink(t._dir.path().join("elsewhere.txt"), work.join("sneaky.txt")).unwrap();
     let e = s
         .share(&json!({"project": "p5", "path": work.join("sneaky.txt"), "allowed": allowed}))
         .unwrap_err();

@@ -24,7 +24,7 @@
 //! pane could call it). A chat's items stay the chat's (crate::chat); a
 //! `needs.respond` naming a chat is handed to `chat.respond`.
 
-use crate::api::{err, respond, ApiResult, ReplyTo};
+use crate::api::{err, respond, ApiErr, ApiResult, ReplyTo};
 use crate::daemon::Daemon;
 use crate::log;
 use serde_json::{json, Value};
@@ -32,7 +32,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use tmuxedo_protocol::frames::{AgentStatus, Behavior, RunnerFrame};
 use tmuxedo_protocol::needs::{
-    forbidden_text_char, parse_respond, NeedsOption, NeedsResponse, NeedsYou, RespondParams, FEATURE_NEEDS, MAX_TITLE,
+    forbidden_text_char, needs_fresh_stepup, parse_respond, NeedsOption, NeedsResponse, NeedsYou, RespondParams,
+    FEATURE_NEEDS, MAX_TITLE,
 };
 
 /// Runner API methods answered here.
@@ -96,6 +97,14 @@ pub fn save_keystroke_wishes(state_dir: &std::path::Path, w: &BTreeMap<String, b
 }
 
 impl Needs {
+    /// When `needs_tick` next looks at the keystroke answers waiting, if any wait.
+    pub fn poll_due(&self) -> Option<Instant> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        Some(self.next_poll.unwrap_or_else(Instant::now))
+    }
+
     /// Forget what was sent (a new gateway connection gets every set again).
     pub fn reset_sent(&mut self) {
         self.sent.clear();
@@ -373,15 +382,23 @@ impl Daemon {
         if rt.track.effective != AgentStatus::Blocked {
             return vec![];
         }
+        // A keystroke item read before its question reached the screen (the hook can beat the
+        // pane's output on a loaded machine) is read again until the question shows.
+        let blank = existing
+            .iter()
+            .find(|i| i.kind == "question")
+            .filter(|i| i.answer_via == "keystroke" && i.detail.is_none());
         if let Some(it) = existing.iter().find(|i| i.kind == "question") {
-            return vec![it.clone()];
+            if blank.is_none() {
+                return vec![it.clone()];
+            }
         }
-        if self.needs.settled.get(pane_id) == Some(&rt.track.state_change_seq) {
+        if blank.is_none() && self.needs.settled.get(pane_id) == Some(&rt.track.state_change_seq) {
             return vec![];
         }
         // The dialog is still being drawn: take its fingerprint once the screen is quiet.
         if rt.track.last_output.is_some_and(|t| t.elapsed() < SCREEN_QUIET) || rt.emu.in_sync() {
-            return vec![];
+            return blank.into_iter().cloned().collect();
         }
         let source = match rt.track.reported.as_ref().map(|r| r.source.as_str()) {
             Some("hook") => "hook",
@@ -398,7 +415,8 @@ impl Daemon {
         };
         let reg = region(&rt.emu.visible_text(), rows);
         let title = question(&reg).unwrap_or_else(|| cut(&format!("{name} is waiting for an answer"), MAX_TITLE));
-        let id = format!("q-{}", crate::util::random_id());
+        let id = blank.map_or_else(|| format!("q-{}", crate::util::random_id()), |b| b.id.clone());
+        let now = blank.map_or(now, |b| b.created_at.clone());
         let open = resp("open", "open", "Open terminal", "none");
         let item =
             |answer_via: &str, fp: Option<String>, responses: Vec<NeedsResponse>, detail: Option<Value>| NeedsYou {
@@ -438,6 +456,9 @@ impl Daemon {
                 }
                 responses.push(open);
                 let text = question(&reg).map(|q| json!({ "text": q }));
+                if let Some(b) = blank.filter(|_| text.is_none()) {
+                    return vec![b.clone()];
+                }
                 vec![item("keystroke", Some(fingerprint(&reg)), responses, text)]
             }
             None => vec![item("none", None, vec![open], None)],
@@ -464,6 +485,7 @@ impl Daemon {
         out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         let mut files = self.file_items(MACHINE);
         files.extend(self.ci_items(MACHINE));
+        files.extend(self.workflow_items());
         out.truncate(tmuxedo_protocol::needs::MAX_ITEMS.saturating_sub(1 + files.len()));
         out.extend(files);
         out.extend(self.needs_login_item(&existing));
@@ -527,9 +549,20 @@ impl Daemon {
         // The events are part of the needs contract: only for a gateway (and
         // so a web) that knows it. An older one hears what it always heard.
         let tell = self.gateway_relays_needs();
+        // An item that moves between panes (the memory warning follows the largest process) keeps its id: it is
+        // open on the other pane, so neither its close here nor its opening there is news (owner 2026-11-24: one
+        // notification per alert, no flapping).
+        let elsewhere: std::collections::HashSet<String> = self
+            .needs
+            .open
+            .iter()
+            .filter(|(p, _)| p.as_str() != pane_id)
+            .flat_map(|(_, items)| items.iter().map(|i| i.id.clone()))
+            .collect();
         for old in had
             .iter()
             .filter(|o| !want.iter().any(|w| w.id == o.id) && o.chat_id.is_none())
+            .filter(|o| !elsewhere.contains(&o.id))
         {
             let (by, response) = self.needs.hints.remove(&old.id).unwrap_or_else(|| {
                 let alive = self
@@ -557,6 +590,7 @@ impl Daemon {
         for new in want
             .iter()
             .filter(|w| !had.iter().any(|h| h.id == w.id) && w.chat_id.is_none())
+            .filter(|w| !elsewhere.contains(&w.id))
         {
             log!(
                 "needs you: {} {} in {} ({}, {})",
@@ -683,11 +717,7 @@ impl Daemon {
             let e = err("invalid_params", format!("this item has no response {}", p.response_id));
             return respond(reply, Err(e), self);
         };
-        if item.risk == "high" && r.kind == "approve" && p.fresh_stepup != Some(true) {
-            let e = err(
-                "stepup_required",
-                "a high-risk action needs a fresh confirmation (within 5 minutes); confirm it's you and answer again",
-            );
+        if let Some(e) = stepup_refusal(&item, &r, p.fresh_stepup) {
             return respond(reply, Err(e), self);
         }
         if let Some(outcome) = self.memory_warn_respond(&item, &r).await {
@@ -695,6 +725,10 @@ impl Daemon {
         }
         if let Some(outcome) = self.usage_alert_respond(&item, &r.id).await {
             return respond(reply, Ok(json!({ "type": "needs_respond", "outcome": outcome })), self);
+        }
+        if let Some(outcome) = self.workflow_respond(&item, &r, &p).await {
+            let answer = outcome.map(|o| json!({ "type": "needs_respond", "outcome": o }));
+            return respond(reply, answer, self);
         }
         let pane = item.pane_id.clone();
         match item.answer_via.as_str() {
@@ -915,9 +949,66 @@ impl Daemon {
     }
 }
 
+/// `stepup_required` when answering `item` with `r` acts for the agent on a
+/// high-risk item without web's fresh step-up (protocol `needs_fresh_stepup`:
+/// approve, answers, approve_plan, choose, reply; the same rule web applies).
+fn stepup_refusal(item: &NeedsYou, r: &NeedsResponse, fresh_stepup: Option<bool>) -> Option<ApiErr> {
+    (needs_fresh_stepup(&item.risk, &r.kind) && fresh_stepup != Some(true)).then(|| {
+        err(
+            "stepup_required",
+            "a high-risk action needs a fresh confirmation (within 5 minutes); confirm it's you and answer again",
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(risk: &str, kinds: &[&str]) -> NeedsYou {
+        NeedsYou {
+            id: "q-1".into(),
+            pane_id: "w1:p1".into(),
+            chat_id: None,
+            plugin: "claude".into(),
+            kind: "question".into(),
+            title: "t".into(),
+            detail: None,
+            context: None,
+            risk: risk.into(),
+            risk_class: None,
+            why: None,
+            responses: kinds.iter().map(|k| resp(k, k, k, "stepup")).collect(),
+            answer_via: "keystroke".into(),
+            fingerprint: None,
+            source: "hook".into(),
+            created_at: "2026-11-09T00:00:00Z".into(),
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn stepup_every_acting_answer() {
+        let kinds = ["approve", "answers", "approve_plan", "choose", "reply", "deny", "open"];
+        let hi = item("high", &kinds);
+        let lo = item("normal", &kinds);
+        for k in ["approve", "answers", "approve_plan", "choose", "reply"] {
+            let r = hi.response(k).unwrap();
+            for fresh in [None, Some(false)] {
+                let e = stepup_refusal(&hi, r, fresh).unwrap_or_else(|| panic!("{k} {fresh:?} not refused"));
+                assert_eq!(e.code, "stepup_required", "{k}");
+            }
+            assert!(stepup_refusal(&hi, r, Some(true)).is_none(), "{k} with a fresh step-up");
+            assert!(
+                stepup_refusal(&lo, lo.response(k).unwrap(), None).is_none(),
+                "{k} normal risk"
+            );
+        }
+        // Saying no, or opening the terminal, never needs one.
+        for k in ["deny", "open"] {
+            assert!(stepup_refusal(&hi, hi.response(k).unwrap(), None).is_none(), "{k}");
+        }
+    }
 
     fn screen() -> &'static str {
         "some output\n\n? Which colour should the button be?\n  1. Red\n❯ 2. Blue\n  3) Green\n\nEsc to cancel\n"

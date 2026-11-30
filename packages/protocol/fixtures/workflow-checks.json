@@ -1,0 +1,927 @@
+{
+  "context": {
+    "roles": [
+      {
+        "role": {
+          "schema": 1,
+          "id": "builder",
+          "name": "Builder",
+          "access": "edit+shell",
+          "delegates": [
+            "tester",
+            "explorer"
+          ]
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "tester",
+          "name": "Tester",
+          "cli": "claude",
+          "access": "edit+shell"
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "explorer",
+          "name": "Explorer"
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "reviewer",
+          "name": "Reviewer",
+          "cli": "codex"
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "judge",
+          "name": "Judge",
+          "cli": "claude"
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "editor",
+          "name": "Editor",
+          "access": "edit+shell"
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "taught",
+          "name": "Taught",
+          "instructions": "Be careful."
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "wired",
+          "name": "Wired",
+          "mcp": [
+            "github"
+          ]
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "keyed",
+          "name": "Keyed",
+          "secrets": [
+            "GH_TOKEN"
+          ]
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "keyed-mcp",
+          "name": "Keyed-mcp",
+          "secrets": [
+            "GH_TOKEN"
+          ]
+        },
+        "secrets_via_mcp": [
+          "GH_TOKEN"
+        ]
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "starter",
+          "name": "Starter"
+        },
+        "builtin": true
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "repo-role",
+          "name": "Repo-role"
+        },
+        "unapproved": true
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "uses-repo",
+          "name": "Uses-repo",
+          "delegates": [
+            "repo-role"
+          ]
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "capped",
+          "name": "Capped",
+          "cli": "codex",
+          "limits": {
+            "max_subagents": 6
+          }
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "deep",
+          "name": "Deep",
+          "cli": "codex",
+          "limits": {
+            "max_depth": 3
+          }
+        }
+      },
+      {
+        "role": {
+          "schema": 1,
+          "id": "mid",
+          "name": "Mid",
+          "delegates": [
+            "explorer"
+          ]
+        }
+      }
+    ],
+    "caps": {
+      "claude": {
+        "name": "Claude",
+        "subagents": "native",
+        "role_fields": [
+          "purpose",
+          "instructions",
+          "model",
+          "tools",
+          "access",
+          "mcp?",
+          "skills?"
+        ],
+        "hosts": [
+          "claude"
+        ]
+      },
+      "codex": {
+        "name": "Codex",
+        "subagents": "native",
+        "role_fields": [
+          "purpose",
+          "model"
+        ],
+        "hosts": [
+          "codex"
+        ],
+        "limits": {
+          "max_concurrency": 4,
+          "max_depth": 1
+        }
+      },
+      "cursor": {
+        "name": "Cursor",
+        "subagents": "none"
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "the-design-example-with-roles-that-fit",
+      "toml": "name = \"T\"\ninputs = { task = { type = \"text\" }, n = { type = \"int\", default = 3 } }\n[[step]]\nid = \"build\"\nrole = \"builder\"\nprompt = \"go\"\nfanout = \"{inputs.n}\"\nalternate = [\"claude\", \"codex\"]\nworktree = \"wf-{run}-{i}\"\nsubagents = [\"explorer\"]\n[[step]]\nid = \"judge\"\nrole = \"judge\"\nprompt = \"go\"\nafter = [\"build\"]\n[[step]]\nid = \"ship\"\nkind = \"gate\"\nafter = [\"judge\"]\nneeds_you = \"approve\"\ntitle = \"Merge?\"\n[[step]]\nid = \"note\"\nagent = { plugin = \"claude\" }\nafter = \"ship\"\nprompt = \"Announce.\"\n[layout]\nbuild = [80, 140]\n",
+      "problems": [
+        "info helper_field_parent step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "a-file-with-no-steps-is-a-blank-team",
+      "toml": "name = \"T\"\n",
+      "problems": []
+    },
+    {
+      "name": "unknown-keys-are-listed-and-never-refused",
+      "toml": "name = \"T\"\nmystery = 1\n[extra]\nx = 1\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\", odd = true }\nprompt = \"go\"\nweird = \"yes\"\n[step.sub]\ny = 2\n",
+      "problems": [],
+      "unknown": [
+        "extra",
+        "mystery",
+        "step.0.agent.odd",
+        "step.0.sub",
+        "step.0.weird"
+      ]
+    },
+    {
+      "name": "after-may-be-one-name",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\n[[step]]\nid = \"bb\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = \"aa\"\n",
+      "problems": []
+    },
+    {
+      "name": "a-pinned-role-version-is-read",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"judge@4\"\nprompt = \"go\"\n",
+      "problems": []
+    },
+    {
+      "name": "a-bad-position-loses-the-position-not-the-team",
+      "toml": "name = \"T\"\n[layout]\naa = \"here\"\n",
+      "problems": [
+        "warning layout layout.aa"
+      ]
+    },
+    {
+      "name": "not-toml",
+      "toml": "name = \n",
+      "problems": [
+        "error toml"
+      ],
+      "refused": true
+    },
+    {
+      "name": "no-name",
+      "toml": "schema = 1\n",
+      "problems": [
+        "error required name"
+      ],
+      "refused": true
+    },
+    {
+      "name": "another-schema",
+      "toml": "schema = 2\nname = \"T\"\n",
+      "problems": [
+        "error schema schema"
+      ],
+      "refused": true
+    },
+    {
+      "name": "a-step-with-no-id",
+      "toml": "name = \"T\"\n[[step]]\nagent = { plugin = \"claude\" }\n",
+      "problems": [
+        "error step_id step.0.id"
+      ],
+      "refused": true
+    },
+    {
+      "name": "a-step-id-with-capitals",
+      "toml": "name = \"T\"\n[[step]]\nid = \"Build\"\nagent = { plugin = \"claude\" }\n",
+      "problems": [
+        "error step_id step.0.id"
+      ],
+      "refused": true
+    },
+    {
+      "name": "the-reserved-step-id",
+      "toml": "name = \"T\"\n[[step]]\nid = \"inputs\"\nagent = { plugin = \"claude\" }\n",
+      "problems": [
+        "error step_id step.0.id"
+      ],
+      "refused": true
+    },
+    {
+      "name": "two-steps-with-one-id",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\n",
+      "problems": [
+        "error step_id_duplicate step.1.id"
+      ],
+      "refused": true
+    },
+    {
+      "name": "a-step-with-no-one-to-do-it",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nprompt = \"go\"\n",
+      "problems": [
+        "error step_agent step.0"
+      ],
+      "refused": true
+    },
+    {
+      "name": "an-unknown-kind",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nkind = \"loop\"\nagent = { plugin = \"claude\" }\n",
+      "problems": [
+        "error invalid step.0.kind"
+      ],
+      "refused": true
+    },
+    {
+      "name": "a-role-that-is-no-ref",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"Reviewer@x\"\n",
+      "problems": [
+        "error role_ref step.0.role"
+      ],
+      "refused": true
+    },
+    {
+      "name": "a-role-version-of-zero",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"reviewer@0\"\n",
+      "problems": [
+        "error role_ref step.0.role"
+      ],
+      "refused": true
+    },
+    {
+      "name": "fanout-too-large",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = 9\n",
+      "problems": [
+        "error invalid step.0.fanout"
+      ],
+      "refused": true
+    },
+    {
+      "name": "fanout-zero",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = 0\n",
+      "problems": [
+        "error invalid step.0.fanout"
+      ],
+      "refused": true
+    },
+    {
+      "name": "fanout-a-template-with-text-around-it",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = \"x{inputs.n}\"\n",
+      "problems": [
+        "error invalid step.0.fanout"
+      ],
+      "refused": true
+    },
+    {
+      "name": "subagents-not-a-list",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nsubagents = \"tester\"\n",
+      "problems": [
+        "error invalid step.0.subagents"
+      ],
+      "refused": true
+    },
+    {
+      "name": "subagents-named-twice",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nsubagents = [\"tester\", \"tester\"]\n",
+      "problems": [
+        "error duplicate step.0.subagents.1"
+      ],
+      "refused": true
+    },
+    {
+      "name": "after-named-twice",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\n[[step]]\nid = \"bb\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = [\"aa\", \"aa\"]\n",
+      "problems": [
+        "error duplicate step.1.after.1"
+      ],
+      "refused": true
+    },
+    {
+      "name": "a-gate-that-starts-an-agent",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nkind = \"gate\"\nneeds_you = \"approve\"\ntitle = \"Ok?\"\nprompt = \"go\"\nrole = \"judge\"\n",
+      "problems": [
+        "error gate_field step.0.prompt",
+        "error gate_field step.0.role"
+      ],
+      "refused": true
+    },
+    {
+      "name": "a-gate-with-no-question",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nkind = \"gate\"\nneeds_you = \"approve\"\n",
+      "problems": [
+        "error gate_title step.0.kind"
+      ],
+      "refused": true
+    },
+    {
+      "name": "a-gate-with-no-needs-you",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nkind = \"gate\"\ntitle = \"Ok?\"\n",
+      "problems": [
+        "error gate_needs_you step.0.kind"
+      ],
+      "refused": true
+    },
+    {
+      "name": "a-gate-that-asks-for-review",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nkind = \"gate\"\nneeds_you = \"review\"\ntitle = \"Ok?\"\n",
+      "problems": [
+        "error invalid step.0.needs_you"
+      ],
+      "refused": true
+    },
+    {
+      "name": "a-step-that-asks-for-approval",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nneeds_you = \"approve\"\n",
+      "problems": [
+        "error invalid step.0.needs_you"
+      ],
+      "refused": true
+    },
+    {
+      "name": "stop-on-something-else",
+      "toml": "name = \"T\"\nstop_on = [\"done\"]\n",
+      "problems": [
+        "error invalid stop_on"
+      ],
+      "refused": true
+    },
+    {
+      "name": "an-input-of-an-unknown-type",
+      "toml": "name = \"T\"\ninputs = { n = { type = \"float\" } }\n",
+      "problems": [
+        "error invalid inputs.n.type"
+      ],
+      "refused": true
+    },
+    {
+      "name": "an-int-input-with-a-text-default",
+      "toml": "name = \"T\"\ninputs = { n = { type = \"int\", default = \"3\" } }\n",
+      "problems": [
+        "error invalid inputs.n.default"
+      ],
+      "refused": true
+    },
+    {
+      "name": "helper-on-another-cli",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"reviewer\"\nprompt = \"go\"\nsubagents = [\"tester\"]\n",
+      "problems": [
+        "error helper_cli_mismatch step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "an-ad-hoc-step-counts-by-its-plugin",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nsubagents = [\"reviewer\"]\n",
+      "problems": [
+        "error helper_cli_mismatch step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "a-role-for-any-cli-fits-every-host",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"reviewer\"\nprompt = \"go\"\nsubagents = [\"explorer\"]\n",
+      "problems": []
+    },
+    {
+      "name": "a-role-for-the-same-cli-fits",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"judge\"\nprompt = \"go\"\nsubagents = [\"tester\"]\n",
+      "problems": [
+        "warning helper_access_capped step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "the-role-s-delegates-are-the-default",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"builder\"\nprompt = \"go\"\nagent = { plugin = \"codex\" }\n",
+      "problems": [
+        "error helper_cli_mismatch step.0.role",
+        "info helper_field_parent step.0.role"
+      ]
+    },
+    {
+      "name": "an-empty-list-means-no-helpers",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"builder\"\nprompt = \"go\"\nagent = { plugin = \"codex\" }\nsubagents = []\n",
+      "problems": []
+    },
+    {
+      "name": "an-undecided-step-with-a-fixed-helper",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"explorer\"\nprompt = \"go\"\nsubagents = [\"tester\"]\n",
+      "problems": [
+        "warning helper_cli_open step.0.subagents.0",
+        "warning helper_access_capped step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "only-the-affected-branches",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"builder\"\nprompt = \"go\"\nfanout = 3\nalternate = [\"claude\", \"codex\", \"cursor\"]\nsubagents = [\"tester\"]\n",
+      "problems": [
+        "error helper_cli_mismatch step.0.subagents.0 #2",
+        "error helper_cli_mismatch step.0.subagents.0 #3"
+      ]
+    },
+    {
+      "name": "a-shorter-fanout-reaches-fewer-clis",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"builder\"\nprompt = \"go\"\nfanout = 1\nalternate = [\"claude\", \"codex\", \"cursor\"]\nsubagents = [\"tester\"]\n",
+      "problems": []
+    },
+    {
+      "name": "alternates-wrap-around",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"builder\"\nprompt = \"go\"\nfanout = 4\nalternate = [\"claude\", \"codex\"]\nsubagents = [\"tester\"]\n",
+      "problems": [
+        "error helper_cli_mismatch step.0.subagents.0 #2",
+        "error helper_cli_mismatch step.0.subagents.0 #4"
+      ]
+    },
+    {
+      "name": "a-branch-whose-cli-runs-no-helpers",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"builder\"\nprompt = \"go\"\nfanout = 3\nalternate = [\"claude\", \"codex\", \"cursor\"]\nsubagents = [\"explorer\"]\n",
+      "problems": [
+        "warning helpers_unsupported step.0.subagents.0 #3",
+        "info helper_field_parent step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "fanout-from-an-input-default",
+      "toml": "name = \"T\"\ninputs = { n = { type = \"int\", default = 2 } }\n[[step]]\nid = \"aa\"\nrole = \"builder\"\nprompt = \"go\"\nfanout = \"{inputs.n}\"\nalternate = [\"claude\", \"codex\", \"cursor\"]\nsubagents = [\"tester\"]\n",
+      "problems": [
+        "error helper_cli_mismatch step.0.subagents.0 #2"
+      ]
+    },
+    {
+      "name": "fanout-from-the-run-s-input",
+      "toml": "name = \"T\"\ninputs = { n = { type = \"int\", default = 1 } }\n[[step]]\nid = \"aa\"\nrole = \"builder\"\nprompt = \"go\"\nfanout = \"{inputs.n}\"\nalternate = [\"claude\", \"codex\"]\nsubagents = [\"tester\"]\n",
+      "problems": [
+        "error helper_cli_mismatch step.0.subagents.0 #2"
+      ],
+      "context": {
+        "inputs": {
+          "n": 2
+        }
+      }
+    },
+    {
+      "name": "fanout-unknown-yet-covers-every-alternate",
+      "toml": "name = \"T\"\ninputs = { n = { type = \"int\" } }\n[[step]]\nid = \"aa\"\nrole = \"builder\"\nprompt = \"go\"\nfanout = \"{inputs.n}\"\nalternate = [\"claude\", \"codex\"]\nsubagents = [\"tester\"]\n",
+      "problems": [
+        "error helper_cli_mismatch step.0.subagents.0 #2"
+      ]
+    },
+    {
+      "name": "alternate-needs-a-role-for-any-cli",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"reviewer\"\nprompt = \"go\"\nfanout = 2\nalternate = [\"claude\", \"codex\"]\n",
+      "problems": [
+        "error alternate_needs_any step.0.alternate"
+      ]
+    },
+    {
+      "name": "a-fixed-role-can-t-take-another-plugin",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"reviewer\"\nprompt = \"go\"\nagent = { plugin = \"claude\" }\n",
+      "problems": [
+        "error role_cli_conflict step.0.agent"
+      ]
+    },
+    {
+      "name": "fanout-from-an-input-that-does-not-exist",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = \"{inputs.n}\"\n",
+      "problems": [
+        "error fanout_input step.0.fanout"
+      ]
+    },
+    {
+      "name": "fanout-from-a-text-input",
+      "toml": "name = \"T\"\ninputs = { n = { type = \"text\" } }\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = \"{inputs.n}\"\n",
+      "problems": [
+        "error fanout_input step.0.fanout"
+      ]
+    },
+    {
+      "name": "an-input-that-fans-out-too-far",
+      "toml": "name = \"T\"\ninputs = { n = { type = \"int\", default = 12 } }\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = \"{inputs.n}\"\n",
+      "problems": [
+        "error fanout_range step.0.fanout"
+      ]
+    },
+    {
+      "name": "a-cycle-in-after",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = [\"bb\"]\n[[step]]\nid = \"bb\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = [\"aa\"]\n",
+      "problems": [
+        "error after_cycle step.1.after"
+      ]
+    },
+    {
+      "name": "a-longer-cycle",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = [\"cc\"]\n[[step]]\nid = \"bb\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = [\"aa\"]\n[[step]]\nid = \"cc\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = [\"bb\"]\n",
+      "problems": [
+        "error after_cycle step.1.after"
+      ]
+    },
+    {
+      "name": "a-step-waiting-for-itself",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = \"aa\"\n",
+      "problems": [
+        "error after_cycle step.0.after"
+      ]
+    },
+    {
+      "name": "a-diamond-is-no-cycle",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\n[[step]]\nid = \"bb\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = \"aa\"\n[[step]]\nid = \"cc\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = \"aa\"\n[[step]]\nid = \"dd\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = [\"bb\", \"cc\"]\n",
+      "problems": []
+    },
+    {
+      "name": "after-names-nothing",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = [\"zz\"]\n",
+      "problems": [
+        "error after_unknown step.0.after.0"
+      ]
+    },
+    {
+      "name": "more-helpers-than-the-cli-allows",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"reviewer\"\nprompt = \"go\"\nsubagents = [\"explorer\", \"mid\", \"wired\", \"keyed-mcp\"]\n",
+      "problems": [
+        "warning helper_depth_over_limit step.0.subagents",
+        "warning helpers_over_limit step.0.subagents",
+        "info helper_field_parent step.0.subagents.2"
+      ]
+    },
+    {
+      "name": "the-role-s-own-max-helpers-counts",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"capped\"\nprompt = \"go\"\nsubagents = [\"explorer\"]\n",
+      "problems": [
+        "warning helpers_over_limit step.0.subagents"
+      ]
+    },
+    {
+      "name": "the-role-s-own-max-depth-counts",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"deep\"\nprompt = \"go\"\nsubagents = [\"explorer\"]\n",
+      "problems": [
+        "warning helper_depth_over_limit step.0.subagents"
+      ]
+    },
+    {
+      "name": "helpers-of-helpers-count-as-depth",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"reviewer\"\nprompt = \"go\"\nsubagents = [\"mid\"]\n",
+      "problems": [
+        "warning helper_depth_over_limit step.0.subagents"
+      ]
+    },
+    {
+      "name": "a-cli-without-limits-is-not-capped",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nsubagents = [\"explorer\", \"mid\", \"editor\", \"keyed-mcp\", \"wired\"]\n",
+      "problems": [
+        "info helper_field_parent step.0.subagents.4"
+      ]
+    },
+    {
+      "name": "a-helper-that-wants-more-than-its-parent",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"judge\"\nprompt = \"go\"\nsubagents = [\"editor\"]\n",
+      "problems": [
+        "warning helper_access_capped step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "the-same-access-is-not-capped",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"builder\"\nprompt = \"go\"\nagent = { plugin = \"claude\" }\nsubagents = [\"editor\"]\n",
+      "problems": []
+    },
+    {
+      "name": "a-helper-s-secret-in-the-agent-env",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"judge\"\nprompt = \"go\"\nsubagents = [\"keyed\"]\n",
+      "problems": [
+        "warning helper_secret_env step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "a-helper-s-secret-through-mcp",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"judge\"\nprompt = \"go\"\nsubagents = [\"keyed-mcp\"]\n",
+      "problems": []
+    },
+    {
+      "name": "a-field-the-cli-can-t-carry",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"reviewer\"\nprompt = \"go\"\nsubagents = [\"taught\"]\n",
+      "problems": [
+        "info helper_field_parent step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "a-field-only-some-versions-carry",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"judge\"\nprompt = \"go\"\nsubagents = [\"wired\"]\n",
+      "problems": [
+        "info helper_field_parent step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "a-field-the-cli-carries",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"judge\"\nprompt = \"go\"\nsubagents = [\"taught\"]\n",
+      "problems": []
+    },
+    {
+      "name": "a-built-in-role-is-no-helper",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"judge\"\nprompt = \"go\"\nsubagents = [\"starter\"]\n",
+      "problems": [
+        "warning helper_builtin step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "a-role-that-is-gone",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"nobody\"\nprompt = \"go\"\n",
+      "problems": [
+        "error role_not_found step.0.role"
+      ]
+    },
+    {
+      "name": "a-helper-that-is-gone",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"judge\"\nprompt = \"go\"\nsubagents = [\"nobody\"]\n",
+      "problems": [
+        "error role_not_found step.0.subagents.0"
+      ]
+    },
+    {
+      "name": "a-cli-nobody-knows",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"gemini\" }\nprompt = \"go\"\n",
+      "problems": [
+        "warning cli_unknown step.0"
+      ]
+    },
+    {
+      "name": "a-repo-team-not-approved",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\n",
+      "problems": [
+        "blocks_run not_approved"
+      ],
+      "context": {
+        "unapproved": true
+      }
+    },
+    {
+      "name": "a-repo-role-not-approved",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"repo-role\"\nprompt = \"go\"\n",
+      "problems": [
+        "blocks_run not_approved step.0"
+      ]
+    },
+    {
+      "name": "a-repo-helper-not-approved",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"judge\"\nprompt = \"go\"\nsubagents = [\"repo-role\"]\n",
+      "problems": [
+        "blocks_run not_approved step.0"
+      ]
+    },
+    {
+      "name": "a-repo-role-behind-another-role",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nrole = \"uses-repo\"\nprompt = \"go\"\nsubagents = []\n",
+      "problems": [
+        "blocks_run not_approved step.0"
+      ]
+    },
+    {
+      "name": "a-gate-with-nothing-after-it",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\n[[step]]\nid = \"ship\"\nkind = \"gate\"\nafter = \"aa\"\nneeds_you = \"approve\"\ntitle = \"Ok?\"\n",
+      "problems": [
+        "info gate_last step.1"
+      ]
+    },
+    {
+      "name": "a-step-with-no-prompt",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\n",
+      "problems": [
+        "info prompt_empty step.0"
+      ]
+    },
+    {
+      "name": "a-step-with-a-blank-prompt",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"   \"\n",
+      "problems": [
+        "info prompt_empty step.0"
+      ]
+    },
+    {
+      "name": "machine-has-it-all",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\n",
+      "problems": [],
+      "context": {
+        "machine": {
+          "name": "laptop",
+          "plugins": {
+            "claude": {
+              "installed": true,
+              "signed_in": true
+            },
+            "codex": {
+              "installed": true,
+              "signed_in": true
+            }
+          },
+          "free_bytes": 10737418240
+        }
+      }
+    },
+    {
+      "name": "machine-without-the-cli",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"cursor\" }\nprompt = \"go\"\n",
+      "problems": [
+        "error cli_not_installed step.0"
+      ],
+      "context": {
+        "machine": {
+          "name": "laptop",
+          "plugins": {
+            "claude": {
+              "installed": true,
+              "signed_in": true
+            },
+            "codex": {
+              "installed": true,
+              "signed_in": true
+            }
+          },
+          "free_bytes": 10737418240
+        }
+      }
+    },
+    {
+      "name": "machine-signed-out",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\n",
+      "problems": [
+        "warning cli_signed_out step.0"
+      ],
+      "context": {
+        "machine": {
+          "name": "laptop",
+          "plugins": {
+            "claude": {
+              "installed": true,
+              "signed_in": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "machine-too-small",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = 3\n",
+      "problems": [
+        "error memory_over"
+      ],
+      "context": {
+        "machine": {
+          "name": "laptop",
+          "plugins": {
+            "claude": {
+              "installed": true,
+              "signed_in": true
+            },
+            "codex": {
+              "installed": true,
+              "signed_in": true
+            }
+          },
+          "free_bytes": 1073741824
+        }
+      }
+    },
+    {
+      "name": "machine-nearly-full",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = 2\n",
+      "problems": [
+        "warning memory_tight"
+      ],
+      "context": {
+        "machine": {
+          "name": "laptop",
+          "plugins": {
+            "claude": {
+              "installed": true,
+              "signed_in": true
+            },
+            "codex": {
+              "installed": true,
+              "signed_in": true
+            }
+          },
+          "free_bytes": 1073741824
+        }
+      }
+    },
+    {
+      "name": "steps-one-after-another-share-the-memory",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = 2\n[[step]]\nid = \"bb\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nafter = \"aa\"\nfanout = 2\n",
+      "problems": [
+        "warning memory_tight"
+      ],
+      "context": {
+        "machine": {
+          "name": "laptop",
+          "plugins": {
+            "claude": {
+              "installed": true,
+              "signed_in": true
+            },
+            "codex": {
+              "installed": true,
+              "signed_in": true
+            }
+          },
+          "free_bytes": 1073741824
+        }
+      }
+    },
+    {
+      "name": "steps-side-by-side-add-up",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = 2\n[[step]]\nid = \"bb\"\nagent = { plugin = \"claude\" }\nprompt = \"go\"\nfanout = 1\n",
+      "problems": [
+        "error memory_over"
+      ],
+      "context": {
+        "machine": {
+          "name": "laptop",
+          "plugins": {
+            "claude": {
+              "installed": true,
+              "signed_in": true
+            },
+            "codex": {
+              "installed": true,
+              "signed_in": true
+            }
+          },
+          "free_bytes": 1073741824
+        }
+      }
+    },
+    {
+      "name": "no-machine-no-machine-checks",
+      "toml": "name = \"T\"\n[[step]]\nid = \"aa\"\nagent = { plugin = \"cursor\" }\nprompt = \"go\"\nfanout = 8\n",
+      "problems": []
+    }
+  ]
+}

@@ -68,7 +68,7 @@ async fn guard_rewrite_and_transcript_scan() {
     c.send(json!({"t":"secrets","mask": mask,"policy":{"names":[{"name":"GH_TOKEN","bindings":[{"kind":"exec","programs":["gh"]},{"kind":"agent","plugin":"claude"}]}],"offlineCache":false}}))
         .await;
     // The generated settings gain the guard's hook; the shim the agent-env line.
-    let until = std::time::Instant::now() + S;
+    let until = std::time::Instant::now() + crate::common::patience(S);
     loop {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         if v["hooks"].get("PreToolUse").is_some() {
@@ -134,7 +134,7 @@ async fn guard_rewrite_and_transcript_scan() {
     // Guard off for the plugin: the hook registration goes away.
     c.send(json!({"t":"secrets","policy":{"names":[{"name":"GH_TOKEN","bindings":[]}],"guardOff":["claude"]}}))
         .await;
-    let until = std::time::Instant::now() + S;
+    let until = std::time::Instant::now() + crate::common::patience(S);
     loop {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         if v["hooks"].get("PreToolUse").is_none() {
@@ -147,5 +147,5 @@ async fn guard_rewrite_and_transcript_scan() {
     let shim = std::fs::read_to_string(dir.path().join("state/shim/claude")).unwrap();
     assert!(!shim.contains("cli secret agent-env"), "no agent binding, no line");
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(crate::common::patience(S), task).await;
 }

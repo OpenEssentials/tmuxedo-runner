@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 /// A stand-in holder: a shell whose CHILD spins (so the spinner is a descendant, as a terminal's
@@ -197,6 +198,22 @@ final class SystemMonitorTests: XCTestCase {
         m.append(sample(10, agent: false))
         m.noteWorking(false, at: Date(timeIntervalSince1970: 10))
         XCTAssertTrue(m.workSpans.isEmpty, "a span that ended before the oldest sample is gone")
+    }
+
+    /// Regression (the window lagged while in use): an idle tick must not publish the
+    /// work spans as well, or every tick re-renders twice.
+    func testAnIdleNoteWorkingPublishesNothing() {
+        let m = SystemMonitor(agentGroup: { nil })
+        m.noteWorking(true, at: Date(timeIntervalSince1970: 20))
+        m.noteWorking(false, at: Date(timeIntervalSince1970: 22))
+        m.append(sample(10, agent: false))
+        var changes = 0
+        let sub = m.objectWillChange.sink { changes += 1 }
+        m.noteWorking(false, at: Date(timeIntervalSince1970: 24))
+        m.noteWorking(false, at: Date(timeIntervalSince1970: 26))
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(m.workSpans.count, 1, "a span newer than the oldest sample stays")
+        sub.cancel()
     }
 
     /// The runner's status → shading: only "working" counts (needs-you and done do not).

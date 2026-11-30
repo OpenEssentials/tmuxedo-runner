@@ -389,6 +389,11 @@ impl Sampler {
         }
     }
 
+    /// When [`Sampler::tick`] next takes a sample, while active.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.period.map(|_| self.next)
+    }
+
     pub fn active(&self) -> bool {
         self.period.is_some()
     }
@@ -396,6 +401,15 @@ impl Sampler {
     /// Samples taken since this sampler was made (tests: none without a rate).
     pub fn taken(&self) -> u64 {
         self.taken
+    }
+
+    /// Memory right now, whatever the rate: the same reading a sample carries.
+    /// Reads only; the sampler's state doesn't move.
+    pub fn memory_now(&self) -> Option<StatsMem> {
+        let rel = self.roots.proc.as_deref().and_then(|p| {
+            read_capped(&p.join(self.roots.pid.to_string()).join("cgroup")).and_then(|t| parse_cgroup_rel(&t))
+        });
+        self.mem(self.roots.cgroup.as_deref().zip(rel.as_deref()))
     }
 
     /// A sample when one is due; `None` (and no file touched) when no rate is set or it is not time yet.
@@ -968,6 +982,32 @@ File-backed pages:                       300000.
 Anonymous pages:                        1400000.
 Pages occupied by compressor:            400000.
 ";
+
+    #[test]
+    fn memory_now_reads_a_limit_or_the_machine_and_moves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (proc, cg) = (d.path().join("proc"), d.path().join("cg"));
+        std::fs::create_dir_all(proc.join("7")).unwrap();
+        std::fs::create_dir_all(&cg).unwrap();
+        std::fs::write(proc.join("7/cgroup"), "0::/\n").unwrap();
+        std::fs::write(proc.join("meminfo"), MEMINFO).unwrap();
+        let s = Sampler::new(Roots {
+            proc: Some(proc),
+            cgroup: Some(cg.clone()),
+            home: d.path().to_path_buf(),
+            pid: 7,
+            host_api: false,
+        });
+        let m = s.memory_now().unwrap();
+        assert!(!m.limited);
+        assert_eq!(m.limit - m.used, 12_000_000 * 1024, "MemAvailable");
+        std::fs::write(cg.join("memory.max"), "1000\n").unwrap();
+        std::fs::write(cg.join("memory.current"), "400\n").unwrap();
+        let m = s.memory_now().unwrap();
+        assert!(m.limited);
+        assert_eq!(m.limit - m.used, 600, "the container's limit");
+        assert_eq!(s.taken(), 0);
+    }
 
     #[test]
     fn mac_memory_counts_app_wired_and_compressed_against_physical() {

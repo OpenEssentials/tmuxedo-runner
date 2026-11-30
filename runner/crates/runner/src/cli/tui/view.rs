@@ -175,6 +175,10 @@ pub fn draw(app: &App, f: &mut Frame) {
         draw_needs(app, *cursor, a.main, buf);
         return;
     }
+    if let Mode::Runs(cursor) = &app.mode {
+        draw_runs(app, *cursor, a.main, buf);
+        return;
+    }
     if let (Mode::AgentSettings(top), Some(v)) = (&app.mode, &app.agent_settings) {
         draw_agent_settings(v, *top, a.main, buf);
         return;
@@ -184,7 +188,12 @@ pub fn draw(app: &App, f: &mut Frame) {
         return;
     }
     if let (Mode::Search, Some(v)) = (&app.mode, &app.search) {
-        super::search::draw(v, a.main, buf);
+        let name = v
+            .machine
+            .as_ref()
+            .and_then(|id| app.machines.iter().find(|m| &m.id == id))
+            .map(|m| m.name.as_str());
+        super::search::draw(v, name, a.main, buf);
         return;
     }
     if let (Mode::Files, Some(v)) = (&app.mode, &app.files) {
@@ -234,6 +243,33 @@ fn draw_needs(app: &App, cursor: usize, main: Rect, buf: &mut Buffer) {
             .take(w.saturating_sub(2) as usize)
             .collect();
         buf.set_string(r.x + 1, y, text, style);
+    }
+    buf.set_string(
+        r.x + 1,
+        r.bottom() - 1,
+        "Esc closes",
+        Style::default().fg(Color::DarkGray),
+    );
+}
+
+/// `prefix T` (super::runs): the team runs as a tree, the chosen line kept in view.
+fn draw_runs(app: &App, cursor: usize, r: Rect, buf: &mut Buffer) {
+    let lines = app.runs_lines();
+    for y in r.y..r.bottom() {
+        buf.set_string(r.x, y, " ".repeat(r.width as usize), Style::default());
+    }
+    buf.set_string(r.x + 1, r.y, "Team runs", Style::default().add_modifier(Modifier::BOLD));
+    let cursor = cursor.min(lines.len().saturating_sub(1));
+    let room = r.height.saturating_sub(3) as usize;
+    let top = (cursor + 1).saturating_sub(room);
+    for (i, l) in lines.iter().enumerate().skip(top).take(room) {
+        let y = r.y + 1 + (i - top) as u16;
+        let mark = if i == cursor { "▶ " } else { "  " };
+        let text: String = format!("{mark}{l}")
+            .chars()
+            .take(r.width.saturating_sub(2) as usize)
+            .collect();
+        buf.set_string(r.x + 1, y, text, Style::default());
     }
     buf.set_string(
         r.x + 1,
@@ -586,6 +622,17 @@ fn draw_panes(app: &App, area: Rect, buf: &mut Buffer) -> Option<Position> {
             }
         }
     }
+    // A divider being dragged: drawn where it would land, over the panes.
+    if let Some(g) = app.divider_guide().map(|g| g.intersection(area)) {
+        let vertical = g.width == 1 && g.height > 1;
+        for y in g.top()..g.bottom() {
+            for x in g.left()..g.right() {
+                buf[(x, y)]
+                    .set_symbol(if vertical { "┃" } else { "━" })
+                    .set_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+            }
+        }
+    }
     cursor
 }
 
@@ -613,6 +660,7 @@ fn draw_status(app: &App, area: Rect, buf: &mut Buffer) {
             "needs you: ↑↓ choose · a approve · d deny · r reply · 1-9 choice · enter go to pane · esc close"
                 .to_string()
         }
+        Mode::Runs(_) => "team runs: ↑↓ choose · a approve · d deny · enter go to pane · esc close".to_string(),
         Mode::Arrange(_) => {
             let pick = match app.arrange_patterns().len().min(9) {
                 0 => String::new(),

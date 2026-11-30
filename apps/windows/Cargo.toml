@@ -1,0 +1,25 @@
+# The tmuxedo Windows app (docs/design/windows.md §11, D-WIN5: Tauri 2).
+# Its own workspace, apart from the runner's: the app is not part of the runner build.
+#
+#   core  the app's logic: TPM key (NCrypt), Credential Manager, the signer, launching the
+#         runner, pairing. Pure parts unit-tested on any OS; Windows calls in core/src/win.
+#   app   the Tauri shell (tray + pairing screen); its Windows build needs a Windows host or
+#         the MSVC headers (see windows.md §20).
+[workspace]
+resolver = "2"
+members = ["core"]
+exclude = ["app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "0.10"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+windows-sys = "0.61"

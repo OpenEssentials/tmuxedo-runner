@@ -8,7 +8,6 @@ use crate::util::sha256_hex;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,6 +27,21 @@ pub struct Manifest {
 pub enum Outcome {
     Current,
     Updated(String),
+    /// Installed by npm: npm owns these files, so self-update stays off.
+    NpmManaged,
+}
+
+/// What to run instead when [`Outcome::NpmManaged`].
+pub const NPM_UPDATE_HINT: &str = "this runner was installed with npm; update it with `npm update -g @tmuxedo/runner`";
+
+/// True when `exe` sits inside an npm platform package
+/// (`…/node_modules/@tmuxedo/runner-<platform>/…`), the layout the
+/// `@tmuxedo/runner` launcher installs. Overwriting it would fight npm.
+pub fn npm_managed(exe: &Path) -> bool {
+    let parts: Vec<_> = exe.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+    parts
+        .windows(3)
+        .any(|w| w[0] == "node_modules" && w[1] == "@tmuxedo" && w[2].starts_with("runner-"))
 }
 
 fn agent() -> ureq::Agent {
@@ -87,9 +101,19 @@ pub fn install_bytes(target: &Path, bytes: &[u8], sha256: &str) -> Result<(), St
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         f.write_all(bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
+        crate::platform::set_file_mode(&f, 0o755).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
+    }
+    // Windows: a running program cannot be replaced, but it can be renamed:
+    // move it aside first (removed by the next start, [`remove_set_aside`]).
+    #[cfg(windows)]
+    if target.exists() {
+        let aside = set_aside_name(target, std::process::id());
+        let _ = std::fs::remove_file(&aside);
+        std::fs::rename(target, &aside).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: {e}", target.display())
+        })?;
     }
     std::fs::rename(&tmp, target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -99,6 +123,29 @@ pub fn install_bytes(target: &Path, bytes: &[u8], sha256: &str) -> Result<(), St
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// Where Windows puts the replaced binary while it still runs.
+pub fn set_aside_name(target: &Path, pid: u32) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    target.with_file_name(format!(".{name}.old.{pid}"))
+}
+
+/// Remove binaries an update set aside (Windows) that nothing runs any more.
+pub fn remove_set_aside(exe: &Path) {
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().map(|n| n.to_string_lossy().into_owned())) else {
+        return;
+    };
+    let prefix = format!(".{name}.old.");
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(&prefix) {
+            // Still running: refused, tried again next time.
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -136,6 +183,13 @@ pub fn current_exe() -> Result<PathBuf, String> {
 
 /// Check and, if needed, install. Never touches the holder.
 pub fn update_runner(base: &str) -> Result<Outcome, String> {
+    update_exe(base, &current_exe()?)
+}
+
+fn update_exe(base: &str, exe: &Path) -> Result<Outcome, String> {
+    if npm_managed(exe) {
+        return Ok(Outcome::NpmManaged);
+    }
     if crate::VERSION.ends_with("-dev") && tmuxedo_holder::env_os("UPDATE_DEV").is_none() {
         return Ok(Outcome::Current);
     }
@@ -145,8 +199,7 @@ pub fn update_runner(base: &str) -> Result<Outcome, String> {
     };
     // Already these exact bytes (e.g. a build whose version string differs
     // from the manifest's): nothing to install, no re-exec loop.
-    let exe = current_exe()?;
-    if std::fs::read(&exe).is_ok_and(|b| sha256_hex(&b).eq_ignore_ascii_case(entry.sha256.trim())) {
+    if std::fs::read(exe).is_ok_and(|b| sha256_hex(&b).eq_ignore_ascii_case(entry.sha256.trim())) {
         return Ok(Outcome::Current);
     }
     let url = resolve(base, &entry.url);
@@ -162,13 +215,13 @@ pub fn update_runner(base: &str) -> Result<Outcome, String> {
     if bytes.len() as u64 > DOWNLOAD_MAX {
         return Err(format!("{url}: larger than {} MiB", DOWNLOAD_MAX >> 20));
     }
-    install_bytes(&exe, &bytes, &entry.sha256)?;
+    install_bytes(exe, &bytes, &entry.sha256)?;
     Ok(Outcome::Updated(m.version))
 }
 
 /// Replace this process with the (new) binary, same arguments.
 pub fn reexec() -> std::io::Error {
-    use std::os::unix::process::CommandExt;
+    use crate::platform::CommandExt;
     let exe = match current_exe() {
         Ok(e) => e,
         Err(e) => return std::io::Error::other(e),
@@ -180,6 +233,21 @@ pub fn reexec() -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::fs::PermissionsExt;
+
+    #[test]
+    fn set_aside_binaries_are_named_and_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("tmuxedo-runner.exe");
+        std::fs::write(&exe, b"new").unwrap();
+        let aside = set_aside_name(&exe, 42);
+        assert_eq!(aside.file_name().unwrap(), ".tmuxedo-runner.exe.old.42");
+        std::fs::write(&aside, b"old").unwrap();
+        std::fs::write(d.path().join("other"), b"x").unwrap();
+        remove_set_aside(&exe);
+        assert!(!aside.exists());
+        assert!(exe.exists() && d.path().join("other").exists());
+    }
 
     #[test]
     fn deleted_suffix_is_stripped() {
@@ -214,6 +282,48 @@ mod tests {
         );
         assert_eq!(resolve("https://a.b/", "/dl/x"), "https://a.b/dl/x");
         assert_eq!(resolve("https://a.b", "https://c/d"), "https://c/d");
+    }
+
+    #[test]
+    fn npm_layout_is_detected() {
+        for p in [
+            "/usr/lib/node_modules/@tmuxedo/runner-linux-x64/bin/tmuxedo-runner",
+            "/home/u/.npm-global/lib/node_modules/@tmuxedo/runner/node_modules/@tmuxedo/runner-darwin-arm64/bin/tmuxedo-runner",
+            "/p/node_modules/.pnpm/@tmuxedo+runner-linux-arm64@0.1.0/node_modules/@tmuxedo/runner-linux-arm64/bin/tmuxedo-runner",
+        ] {
+            assert!(npm_managed(Path::new(p)), "{p}");
+        }
+        for p in [
+            "/home/u/.local/bin/tmuxedo-runner",
+            "/usr/local/bin/tmuxedo-runner",
+            "/opt/node_modules/other/bin/tmuxedo-runner",
+            "/opt/@tmuxedo/runner-linux-x64/tmuxedo-runner",
+        ] {
+            assert!(!npm_managed(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn update_refused_under_npm_only() {
+        // Port 1 refuses: an update that proceeds fails on the fetch, one that
+        // is refused never makes a request.
+        let base = "http://127.0.0.1:1";
+        let d = tempfile::tempdir().unwrap();
+        let npm = d
+            .path()
+            .join("node_modules/@tmuxedo/runner-linux-x64/bin/tmuxedo-runner");
+        std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
+        std::fs::write(&npm, b"bin").unwrap();
+        assert_eq!(update_exe(base, &npm), Ok(Outcome::NpmManaged));
+        assert_eq!(std::fs::read(&npm).unwrap(), b"bin");
+
+        // An install.sh layout goes on to check the manifest as before.
+        std::env::set_var("TMUXEDO_UPDATE_DEV", "1");
+        let local = d.path().join(".local/bin/tmuxedo-runner");
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, b"bin").unwrap();
+        let r = update_exe(base, &local);
+        assert!(r.is_err(), "expected the manifest fetch to be attempted, got {r:?}");
     }
 
     #[test]

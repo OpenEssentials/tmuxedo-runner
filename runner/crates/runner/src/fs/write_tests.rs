@@ -5,7 +5,7 @@
 use super::write::{self, Store};
 use super::*;
 use crate::jail::Root;
-use std::os::unix::fs::symlink;
+use crate::platform::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AO};
 use tmuxedo_protocol::fs::parse_write_params;
@@ -439,9 +439,9 @@ fn mkdir_rename_and_delete_with_undo() {
 
 #[test]
 fn a_deleted_file_comes_back_with_its_bytes_and_mode() {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::platform::fs::PermissionsExt;
     let mut t = tree();
-    std::fs::set_permissions(t.root.join("solo.md"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    crate::platform::set_mode(t.root.join("solo.md"), 0o640).unwrap();
     let d = t
         .call("fs.delete", json!({ "path": "solo.md", "base": t.version("solo.md") }))
         .unwrap();
@@ -515,7 +515,11 @@ fn swap_race_never_writes_outside() {
     };
     let started = std::time::Instant::now();
     let (mut ok, mut tries) = (0, 0);
-    while started.elapsed() < std::time::Duration::from_millis(1500) {
+    // At least 1.5 s of racing, and on a loaded CI box keep going (up to 10 s)
+    // until one write has landed, or the flipper can win every round.
+    while (started.elapsed() < std::time::Duration::from_millis(1500) || ok == 0)
+        && started.elapsed() < std::time::Duration::from_secs(10)
+    {
         tries += 1;
         let rel = format!("docs/w{tries}.md");
         if t.call("fs.write", json!({ "path": rel, "text": "w", "create": true }))

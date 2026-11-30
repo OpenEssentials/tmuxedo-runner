@@ -1,0 +1,4 @@
+[
+  { "op": "move_step", "step": "check", "before": "plan" },
+  { "op": "move_step", "step": "plan" }
+]

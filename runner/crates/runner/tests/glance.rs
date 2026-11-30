@@ -3,6 +3,10 @@
 //! one per change, never more than `hz` a second; an unchanged screen sends
 //! nothing; scrollback never appears; an empty set stops all glances.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, Conn, FakeGateway};
@@ -50,6 +54,7 @@ async fn glances_follow_changes_at_most_hz() {
             "glance",
             "login_callback",
             "names",
+            "profiles",
             "chat",
             "chat_offer",
             "files",
@@ -61,7 +66,11 @@ async fn glances_follow_changes_at_most_hz() {
             "queued_prompts",
             "checkpoints",
             "session_summary",
-            "replay"
+            "replay",
+            "runs",
+            "session_limit",
+            "tab_merge",
+            "preview"
         ])
     );
     c.text_t(S, "topology").await;

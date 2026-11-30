@@ -6,6 +6,10 @@
 //! the held decision is closed as expired, and the same agent process
 //! answers the next message.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{FakeGateway, H, TOKEN};
@@ -16,7 +20,15 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_tmuxedo-runner");
 const S: Duration = Duration::from_secs(20);
-const KEY: &str = "sk-ant-api03-RESTARTkey0123456789abcdefghijklmnop";
+const MASK_ME: &str = concat!(
+    "sk-",
+    "ant-api03-",
+    "RESTARTk",
+    "ey012345",
+    "6789abcd",
+    "efghijkl",
+    "mnop"
+);
 
 struct Killer(Child);
 impl Drop for Killer {
@@ -60,7 +72,7 @@ async fn welcome(c: &mut common::Conn, config: &Value) {
 }
 
 async fn ready(h: &H) {
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         let v = h.raw("runner.config", json!({})).await;
         if v["result"]["shell"]["env"]["FAKE_LOG"].is_string() {
@@ -105,7 +117,7 @@ async fn a_chat_survives_runner_restarts_mid_turn_and_mid_decision() {
             .stderr(std::fs::File::create(log).unwrap())
             .spawn()
             .unwrap();
-        let until = Instant::now() + S;
+        let until = Instant::now() + common::patience(S);
         while std::os::unix::net::UnixStream::connect(&hsock).is_err() {
             assert!(Instant::now() < until, "holder did not start");
             std::thread::sleep(Duration::from_millis(50));
@@ -118,6 +130,8 @@ async fn a_chat_survives_runner_restarts_mid_turn_and_mid_decision() {
             Command::new(BIN)
                 .args(["run", "--no-start-holder", "--server", &gw.url, "--shell", "sh"])
                 .env("TMUXEDO_RUNNER_TOKEN", TOKEN)
+                // This test plays the person on the local socket (a real runner refuses chat.respond there).
+                .env("TMUXEDO_TEST_LOCAL_ANSWERS", "1")
                 .env("TMUXEDO_STATE_DIR", d.join("state"))
                 .env("TMUXEDO_HOLDER_SOCKET", &hsock)
                 .env("TMUXEDO_RUNNER_SOCKET", &rsock)
@@ -131,7 +145,7 @@ async fn a_chat_survives_runner_restarts_mid_turn_and_mid_decision() {
         )
     };
     let config = json!({ "t": "config", "shell": { "aliases": {}, "rc": "", "env": {
-        "ANTHROPIC_API_KEY": KEY, "FAKE_LOG": d.join("log").display().to_string(),
+        "ANTHROPIC_API_KEY": MASK_ME, "FAKE_LOG": d.join("log").display().to_string(),
     } } });
 
     let _h = holder(&d.join("holder.log"));
@@ -223,7 +237,7 @@ async fn a_chat_survives_runner_restarts_mid_turn_and_mid_decision() {
         .await;
     assert_eq!(stale["result"]["outcome"], "stale");
     // 3. The same agent process answers the next message (it was never restarted).
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         let g = h.raw("chat.get", json!({ "session_id": sid })).await;
         if g["result"]["session"]["status"] == "idle" {

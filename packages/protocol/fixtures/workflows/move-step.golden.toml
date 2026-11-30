@@ -1,0 +1,26 @@
+# A file with its own order.
+name = "Move a step"
+
+# The check.
+[[step]]
+id = "check"
+kind = "gate"
+needs_you = "approve"
+title = "Ship it?"
+
+# The build, with a note.
+[[step]]
+id = "build"
+agent = { plugin = "codex" }
+prompt = "Build it."
+
+# The plan comes first.
+[[step]]
+id = "plan" # short
+agent = { plugin = "claude" }
+prompt = "Plan it."
+
+[layout] # positions stay where they are
+plan = [10, 10]
+
+# The end of the file.

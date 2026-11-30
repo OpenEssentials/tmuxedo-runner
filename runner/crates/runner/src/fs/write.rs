@@ -23,12 +23,12 @@
 use super::{has_private_key, masks, refusal, Ctx};
 use crate::api::{err, ApiErr, ApiResult};
 use crate::jail::{self, Kind, Parent};
+use crate::platform::fs::MetadataExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tmuxedo_protocol::fs::{Version, WriteOp, EDITABLE_MAX};
@@ -82,7 +82,7 @@ fn sys(e: i32) -> ApiErr {
         libc::ELOOP => err("symlink_refused", "Links are not followed."),
         libc::EXDEV => err("outside_root", "That is outside this folder."),
         libc::EINVAL => err("invalid_path", "That path is not allowed."),
-        libc::ENOSPC | libc::EDQUOT => err("insufficient_storage", "The machine is out of space."),
+        libc::ENOSPC | crate::platform::fs::EDQUOT => err("insufficient_storage", "The machine is out of space."),
         _ => err("permission_denied", "The machine refused that change."),
     }
 }
@@ -135,7 +135,7 @@ impl Store {
     }
 
     fn ensure(&self) -> Result<(), ApiErr> {
-        use std::os::unix::fs::DirBuilderExt;
+        use crate::platform::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -350,7 +350,9 @@ fn staged(p: &Parent, bytes: &[u8], mode: u32) -> Result<(std::fs::File, std::ff
 
 /// Replace the file at `p` (whose content must be `base`) with `bytes`.
 fn replace(store: &Store, ctx: &Ctx, p: &Parent, bytes: &[u8], base: &Version) -> ApiResult {
-    let (_, meta, old, cur) = current(ctx, p)?;
+    let (cur_file, meta, old, cur) = current(ctx, p)?;
+    let old_id = jail::identity(&cur_file, &meta);
+    drop(cur_file);
     if !cur.same_content(base) {
         return Err(conflict());
     }
@@ -368,7 +370,7 @@ fn replace(store: &Store, ctx: &Ctx, p: &Parent, bytes: &[u8], base: &Version) -
         Err(e)
     };
     let nm = new.metadata().map_err(io)?;
-    match swap_in(p, &tmp, &meta, (nm.dev(), nm.ino()), base) {
+    match swap_in(p, &tmp, old_id, jail::identity(&new, &nm), base) {
         Ok(()) => {}
         Err(Swap::Before(e)) => return fail(e),
         Err(Swap::After(e)) => {
@@ -378,7 +380,7 @@ fn replace(store: &Store, ctx: &Ctx, p: &Parent, bytes: &[u8], base: &Version) -
     }
     let _ = p.sync();
     // Only the file that was checked goes: what is under the temporary name is the old file.
-    if p.identity_of(&tmp).ok() == Some((meta.dev(), meta.ino())) {
+    if p.identity_of(&tmp).ok() == Some(old_id) {
         let _ = p.unlink(&tmp, false);
     }
     let nm = new.metadata().map_err(io)?;
@@ -416,9 +418,9 @@ enum Swap {
 /// while the target is still our new file (`ours`). A link that came out is
 /// removed (it holds no data); anything else is kept, never deleted.
 #[cfg(target_os = "linux")]
-fn swap_in(p: &Parent, tmp: &CStr, meta: &std::fs::Metadata, ours: (u64, u64), base: &Version) -> Result<(), Swap> {
+fn swap_in(p: &Parent, tmp: &CStr, old_id: (u64, u64), ours: (u64, u64), base: &Version) -> Result<(), Swap> {
     p.exchange(tmp).map_err(|e| Swap::Before(sys(e)))?;
-    let same = p.identity_of(tmp).is_ok_and(|id| id == (meta.dev(), meta.ino()))
+    let same = p.identity_of(tmp).is_ok_and(|id| id == old_id)
         && p.open_named(tmp)
             .ok()
             .and_then(|mut f| read_all(&mut f, EDITABLE_MAX).ok())
@@ -440,9 +442,9 @@ fn swap_in(p: &Parent, tmp: &CStr, meta: &std::fs::Metadata, ours: (u64, u64), b
 }
 
 #[cfg(not(target_os = "linux"))]
-fn swap_in(p: &Parent, tmp: &CStr, meta: &std::fs::Metadata, _ours: (u64, u64), _base: &Version) -> Result<(), Swap> {
+fn swap_in(p: &Parent, tmp: &CStr, old_id: (u64, u64), _ours: (u64, u64), _base: &Version) -> Result<(), Swap> {
     // No exchange here: the target's identity checked immediately before a plain rename.
-    if p.identity_of(p.cname()).ok() != Some((meta.dev(), meta.ino())) {
+    if p.identity_of(p.cname()).ok() != Some(old_id) {
         return Err(Swap::Before(conflict()));
     }
     p.replace(tmp).map_err(|e| Swap::Before(sys(e)))
@@ -484,15 +486,15 @@ fn mkdir(store: &Store, ctx: &Ctx, p: &Parent) -> ApiResult {
 fn rename(store: &Store, ctx: &Ctx, from: &Parent, to: &Parent, base: Option<&Version>) -> ApiResult {
     let (handle_id, version) = match from.kind().map_err(|r| refusal(&r, false))? {
         Kind::File => {
-            let (_, meta, _, cur) = current(ctx, from)?;
+            let (f, meta, _, cur) = current(ctx, from)?;
             if base.is_some_and(|b| !cur.same_content(b)) {
                 return Err(conflict());
             }
-            ((meta.dev(), meta.ino()), Some(cur))
+            (jail::identity(&f, &meta), Some(cur))
         }
         Kind::Dir => {
-            let (_, meta) = ctx.root.open_in(from, true).map_err(|r| refusal(&r, true))?;
-            ((meta.dev(), meta.ino()), None)
+            let (f, meta) = ctx.root.open_in(from, true).map_err(|r| refusal(&r, true))?;
+            (jail::identity(&f, &meta), None)
         }
         Kind::Link => return Err(refusal(&jail::Refusal::Symlink, false)),
         Kind::Missing => return Err(refusal(&jail::Refusal::NotFound, false)),
@@ -542,7 +544,7 @@ fn delete(store: &Store, ctx: &Ctx, p: &Parent, base: Option<&Version>) -> ApiRe
                 .open_parent(&aside_rel(&p.rel, &aside))
                 .map_err(|r| refusal(&r, false))?;
             p.rename_noreplace(p.cname(), &aside_p).map_err(sys)?;
-            let still = p.identity_of(&aside).ok() == Some((meta.dev(), meta.ino()))
+            let still = p.identity_of(&aside).ok() == Some(jail::identity(&f, &meta))
                 && read_all(&mut f, EDITABLE_MAX).is_ok_and(|b| b == bytes);
             if !still {
                 let _ = aside_p.rename_noreplace(&aside, p);

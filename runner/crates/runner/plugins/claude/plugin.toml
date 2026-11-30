@@ -140,6 +140,13 @@ resume = ["--resume", "{session_id}"]
 # --session-id instead of --resume (src/chat/transcript.rs).
 transcript = "claude-jsonl"
 mode_flag = "--permission-mode"
+# A chat may pick its model (an alias like "sonnet" or a full name); none = the CLI's default.
+model_flag = "--model"
+# A chat may keep only some MCP servers (chat.start {mcp: {servers, strict}}): strict is the
+# generated --mcp-config with --strict-mcp-config, and no claude.ai connectors.
+mcp_config_flag = "--mcp-config"
+mcp_strict_flag = "--strict-mcp-config"
+mcp_strict_env = { ENABLE_CLAUDEAI_MCP_SERVERS = "false" }
 modes = [
   { id = "ask_first", native = "default" },
   { id = "plan_first", native = "plan" },
@@ -210,6 +217,10 @@ min_agent = "2.1.0"
 subagents = "native"
 role_fields = ["purpose", "instructions", "model", "tools", "access", "mcp?", "skills?"]
 hosts = ["claude"]
+# Background sessions (`claude --bg`) run outside tmuxedo's panes (D-18):
+# `claude agents --json` lists them, `claude attach <id>` opens one in a pane.
+background_list = ["agents", "--json"]
+attach_argv = ["attach", "{id}"]
 
 [[ui]]
 key = "sign-in"
@@ -224,7 +235,7 @@ action = "login"
 # person's own status line with the same stdin, printing its output unchanged.
 # `rate_limits` is there only on a claude.ai plan, after the first reply.
 [usage]
-modes = ["plan"]
+modes = ["plan", "metered"]
 
 [[usage.sources]]
 kind = "statusline"
@@ -235,3 +246,30 @@ windows = [
 context = { pct = "context_window.used_percentage", size = "context_window.context_window_size" }
 tokens = ["context_window.total_input_tokens", "context_window.total_output_tokens"]
 model = "model.display_name"
+
+# Tokens and cost (docs/design/multi-agent-workflows.md §4.4): Claude Code's
+# OpenTelemetry metrics (code.claude.com/docs/en/monitoring-usage), sent as
+# OTLP/HTTP JSON every 10 s to the runner's receiver on 127.0.0.1, with the
+# receiver's token. Set through the generated settings' `env`, only while AI
+# usage is on, and never when the person has telemetry of their own.
+# ANTHROPIC_API_KEY means pay per use: the cost counts against a run's cap.
+[[usage.sources]]
+kind = "otlp"
+
+[usage.sources.otlp]
+cost = "claude_code.cost.usage"
+tokens = "claude_code.token.usage"
+session = "session.id"
+own_env = ["CLAUDE_CODE_ENABLE_TELEMETRY", "OTEL_METRICS_EXPORTER", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"]
+own_settings = ["{home}/.claude/settings.json"]
+metered_env = ["ANTHROPIC_API_KEY"]
+
+[usage.sources.otlp.env]
+CLAUDE_CODE_ENABLE_TELEMETRY = "1"
+OTEL_METRICS_EXPORTER = "otlp"
+OTEL_LOGS_EXPORTER = "none"
+OTEL_EXPORTER_OTLP_METRICS_PROTOCOL = "http/json"
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = "{otlp.endpoint}"
+OTEL_EXPORTER_OTLP_HEADERS = "Authorization=Bearer {otlp.token}"
+OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE = "delta"
+OTEL_METRIC_EXPORT_INTERVAL = "10000"

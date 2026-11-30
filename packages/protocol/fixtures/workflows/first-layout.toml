@@ -1,0 +1,8 @@
+# No positions yet, and no newline trouble after the last step.
+name = "First layout"
+retries = 3 # unknown, stays
+
+[[step]]
+id = "only"
+agent = { plugin = "claude", args = ["--verbose"] } # keeps its args
+prompt = "Do it."

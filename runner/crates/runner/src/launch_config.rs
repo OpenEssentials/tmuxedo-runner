@@ -50,6 +50,51 @@ pub struct LaunchConfig {
     /// `config.memoryWarn`: None = on (the default), Some(false) = off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_warn: Option<bool>,
+    /// `config.maxSessions`: web's session limit; None = unlimited (crate::session_limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u32>,
+    /// The setup profile's env (crate::profile): a layer under `shell.env`,
+    /// and its locked entries over it. Never a secret value.
+    #[serde(default, rename = "profileEnv", skip_serializing_if = "ProfileEnv::is_empty")]
+    pub profile_env: ProfileEnv,
+}
+
+/// The env a setup profile contributes (docs/design/setup-profiles.md §4):
+/// `under` sits below the Phase 14 user and machine env, `over` (entries a
+/// team or template locked) above every layer, project env included.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProfileEnv {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub under: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub over: BTreeMap<String, String>,
+}
+
+impl ProfileEnv {
+    pub fn is_empty(&self) -> bool {
+        self.under.is_empty() && self.over.is_empty()
+    }
+}
+
+impl LaunchConfig {
+    /// The shell settings new panes and agents get: profile env, then web's
+    /// `shell` (which wins), then the profile's locked entries (which win over it).
+    pub fn effective_shell(&self) -> ShellConfig {
+        if self.profile_env.is_empty() {
+            return self.shell.clone();
+        }
+        let mut s = self.shell.clone();
+        let mut env = self.profile_env.under.clone();
+        env.append(&mut s.env);
+        env.extend(self.profile_env.over.clone());
+        s.env = env;
+        s
+    }
+
+    /// Is `name` locked by the profile (no project or pane layer may change it)?
+    pub fn env_locked(&self, name: &str) -> bool {
+        self.profile_env.over.contains_key(name)
+    }
 }
 
 /// `config.projects`: keys ≤ 512 printable bytes; names as shell env names
@@ -508,7 +553,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let home = d.path().join("home");
         std::fs::create_dir(&home).unwrap();
-        std::os::unix::fs::symlink(&home, d.path().join("alias")).unwrap();
+        crate::platform::fs::symlink(&home, d.path().join("alias")).unwrap();
         let alias = d.path().join("alias").to_string_lossy().into_owned();
         let real = std::fs::canonicalize(&home).unwrap();
         let w = resolve_work_dir(&alias, None).unwrap();
@@ -540,7 +585,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let home = d.path().join("home");
         std::fs::create_dir_all(home.join("proj")).unwrap();
-        std::os::unix::fs::symlink(&home, d.path().join("alias")).unwrap();
+        crate::platform::fs::symlink(&home, d.path().join("alias")).unwrap();
         let h = home.to_string_lossy();
         assert!(
             is_home(&d.path().join("alias").to_string_lossy(), &h, LEGACY_HOME),

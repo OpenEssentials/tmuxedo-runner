@@ -124,7 +124,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_file_is_private() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let f = fx();
         apply(dir.path(), Some(&f["config"]["full"]["pluginSet"])).unwrap();

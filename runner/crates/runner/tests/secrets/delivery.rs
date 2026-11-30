@@ -205,7 +205,7 @@ async fn secrets_are_delivered_sealed_and_used_without_being_seen() {
         assert!(!s.contains(&token) && !s.contains(&old), "a data frame held a value");
     }
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(crate::common::patience(S), task).await;
 }
 
 trait Refuse {

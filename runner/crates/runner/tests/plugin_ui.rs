@@ -1,6 +1,10 @@
 //! Manifest `[[ui]]` and `[skill]` (PLAN Phase 12 UI primitives and skill):
 //! the linter's rules, the shim's `{skill.argv...}`, and local / dev plugins.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use std::collections::BTreeMap;

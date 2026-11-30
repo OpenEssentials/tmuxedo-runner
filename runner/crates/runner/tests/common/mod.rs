@@ -14,6 +14,22 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+/// How long a "wait until it happens" may take: `t` times `TMUXEDO_TEST_WAIT_SCALE` (default 1; CI sets
+/// more, runner/Dockerfile.downloads). A wait returns the moment its condition holds, so a larger limit
+/// costs nothing when the code works; it only stops a busy CI pool from failing a correct test.
+/// Never applied to a fixed "collect for `t`" ([`Conn::drain`]).
+pub fn patience(t: Duration) -> Duration {
+    static SCALE: OnceLock<f64> = OnceLock::new();
+    let k = *SCALE.get_or_init(|| {
+        std::env::var("TMUXEDO_TEST_WAIT_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|k| k.is_finite())
+            .map_or(1.0, |k| k.clamp(1.0, 20.0))
+    });
+    t.mul_f64(k)
+}
+
 pub const TOKEN: &str = "amr.testlookuptestlookup.testsecrettestsecrettestsecrettestsecret";
 
 pub struct FakeGateway {
@@ -31,6 +47,8 @@ pub struct Conn {
     pub chats: Vec<ChatFrame>,
     /// FILE frames (downloads), in arrival order.
     pub files: Vec<tmuxedo_protocol::files::FileFrame>,
+    /// LIVE frames (live view), in arrival order.
+    pub lives: Vec<tmuxedo_protocol::live::LiveFrame>,
     pub closed: bool,
 }
 
@@ -46,7 +64,10 @@ impl FakeGateway {
 
     /// Accept one runner connection (or None after `t`).
     pub async fn accept(&self, t: Duration) -> Option<Conn> {
-        let (tcp, _) = tokio::time::timeout(t, self.listener.accept()).await.ok()?.ok()?;
+        let (tcp, _) = tokio::time::timeout(patience(t), self.listener.accept())
+            .await
+            .ok()?
+            .ok()?;
         let mut auth = String::new();
         let mut protocol = String::new();
         let ws = tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, mut resp: Response| {
@@ -76,6 +97,7 @@ impl FakeGateway {
             bins: vec![],
             chats: vec![],
             files: vec![],
+            lives: vec![],
             closed: false,
         })
     }
@@ -90,7 +112,7 @@ impl FakeGateway {
     /// Connections that close (or fail the handshake) before saying hello are
     /// dropped here.
     pub async fn accept_hello(&self, t: Duration) -> Option<(Conn, Value)> {
-        let until = Instant::now() + t;
+        let until = Instant::now() + patience(t);
         loop {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -120,6 +142,9 @@ impl Conn {
                 if tmuxedo_protocol::files::is_file_frame(&b) {
                     self.files
                         .push(tmuxedo_protocol::files::FileFrame::decode(&b).expect("runner sends valid file frames"));
+                } else if b.first() == Some(&tmuxedo_protocol::live::KIND_LIVE) {
+                    self.lives
+                        .push(tmuxedo_protocol::live::LiveFrame::decode(&b).expect("runner sends valid live frames"));
                 } else if b.first() == Some(&KIND_CHAT) {
                     self.chats
                         .push(ChatFrame::decode(&b).expect("runner sends valid chat frames"));
@@ -140,7 +165,7 @@ impl Conn {
 
     /// The next text frame matching `pred` (consumed), within `t`.
     pub async fn text(&mut self, t: Duration, pred: impl Fn(&Value) -> bool) -> Value {
-        let until = Instant::now() + t;
+        let until = Instant::now() + patience(t);
         loop {
             if let Some(i) = self.texts.iter().position(&pred) {
                 return self.texts.remove(i);
@@ -165,16 +190,19 @@ impl Conn {
         self.text(t, move |v| v["t"] == k.as_str()).await
     }
 
+    /// Longer than any budget the server gives itself (`review::GIT_TIME` is 10s,
+    /// `checkpoint::GIT_TIME` 120s), so a slow git on a loaded machine shows up as the server's
+    /// own `git_timeout` instead of as this wait expiring first and reporting a missing frame.
+    const RES: Duration = Duration::from_secs(30);
+
     pub async fn res(&mut self, id: &str) -> Value {
         let id = id.to_string();
-        self.text(Duration::from_secs(10), move |v| {
-            v["t"] == "res" && v["id"] == id.as_str()
-        })
-        .await
+        self.text(Self::RES, move |v| v["t"] == "res" && v["id"] == id.as_str())
+            .await
     }
 
     pub async fn bin(&mut self, t: Duration, pred: impl Fn(&DataFrame) -> bool) -> DataFrame {
-        let until = Instant::now() + t;
+        let until = Instant::now() + patience(t);
         loop {
             if let Some(i) = self.bins.iter().position(&pred) {
                 return self.bins.remove(i);
@@ -186,9 +214,27 @@ impl Conn {
         }
     }
 
+    /// Pump until a LIVE frame matching `pred` arrives (consumed), within `t`.
+    pub async fn live(
+        &mut self,
+        t: Duration,
+        pred: impl Fn(&tmuxedo_protocol::live::LiveFrame) -> bool,
+    ) -> tmuxedo_protocol::live::LiveFrame {
+        let until = Instant::now() + patience(t);
+        loop {
+            if let Some(i) = self.lives.iter().position(&pred) {
+                return self.lives.remove(i);
+            }
+            if Instant::now() >= until || self.closed {
+                panic!("no matching live frame");
+            }
+            self.pump(until).await;
+        }
+    }
+
     /// Pump until `pred` holds over the CHAT frames received so far.
     pub async fn chats_until(&mut self, t: Duration, pred: impl Fn(&[ChatFrame]) -> bool) {
-        let until = Instant::now() + t;
+        let until = Instant::now() + patience(t);
         while !pred(&self.chats) {
             if Instant::now() >= until || self.closed {
                 let seen: Vec<String> = self
@@ -213,7 +259,7 @@ impl Conn {
     /// Collect OUTPUT frames with `req` until their text contains `needle`;
     /// returns the frames (in order). Frames stay out of `bins`.
     pub async fn output_until(&mut self, req: u32, needle: &str, t: Duration) -> Vec<DataFrame> {
-        let until = Instant::now() + t;
+        let until = Instant::now() + patience(t);
         let mut got = vec![];
         loop {
             let mut i = 0;
@@ -333,15 +379,33 @@ pub fn hermetic_disk() {
                     || tmp.iter().any(|t| d.starts_with(t))
                     || !AGENTS.iter().any(|a| d.join(a).exists())
             });
+            let _g = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             std::env::set_var("PATH", std::env::join_paths(keep).expect("PATH"));
         }
     });
 }
 
+/// Held while this process's PATH is read and set again.
+static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Put `dir` (a test's fake agent CLIs) first on this process's PATH, which
+/// the panes it starts inherit. Read and set under one lock: the tests in one
+/// binary run at once, and two bare `var` + `set_var` calls can both read the
+/// old PATH, so the later write drops the other test's folder (usage_lazy's
+/// restart test then found no `claude` once the other test's folder was gone).
+pub fn prepend_path(dir: &Path) {
+    let _g = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&old));
+    std::env::set_var("PATH", std::env::join_paths(dirs).expect("PATH"));
+}
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tmuxedo_runner::daemon::{self, ExitReason, RunOptions};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 /// A temp dir whose path is canonical. On macOS the temp root (`/var/folders/…`)
@@ -353,8 +417,23 @@ pub fn tempdir() -> tempfile::TempDir {
     tempfile::Builder::new().tempdir_in(root).unwrap()
 }
 
+/// Windows: the endpoints are pipes, one set per test (the name, not a
+/// folder, keeps tests apart). `<stem>-holder`, `<stem>-runner`, and the
+/// runner's siblings (`-exec`, `-ssh-agent`, …) beside it.
+#[cfg(windows)]
+pub fn pipe_stem(dir: &Path) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in dir.as_os_str().to_string_lossy().bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    format!(r"\\.\pipe\tmuxedo-test-{h:016x}")
+}
+
 pub fn start_holder(dir: &Path) -> PathBuf {
+    #[cfg(unix)]
     let sock = dir.join("holder.sock");
+    #[cfg(windows)]
+    let sock = PathBuf::from(format!("{}-holder", pipe_stem(dir)));
     let bound = tmuxedo_holder::server::bind(&tmuxedo_holder::Config {
         socket: sock.clone(),
         ring_capacity: tmuxedo_holder::DEFAULT_RING,
@@ -387,9 +466,22 @@ pub fn options(dir: &Path, url: &str, holder: PathBuf) -> RunOptions {
     // Most tests play the agent from this process (`hook.event` on the socket);
     // tests/needs.rs turns the ancestry check back on, as every real runner has it.
     o.verify_hook_callers = false;
+    // The live tests drive control from this process; a real runner takes it
+    // from the gateway only (tests/live.rs checks the refusal).
+    o.live.local_control = true;
+    // Tests play the person on the local socket (answers, step-up); a real runner
+    // refuses both there (tests/chat_cli.rs checks the refusal).
+    o.local_answers = true;
     o.worktree_dir = dir.join("worktrees");
     o.files_root = Some(dir.join("files"));
     o.checkpoints_root = Some(dir.join("checkpoints"));
+    #[cfg(windows)]
+    {
+        o.runner_socket = PathBuf::from(format!("{}-runner", pipe_stem(dir)));
+        // cmd.exe: what a line typed into it prints is predictable.
+        o.shell = Some(vec!["cmd.exe".into(), "/d".into(), "/q".into()]);
+        o.home = dir.display().to_string();
+    }
     o
 }
 
@@ -436,7 +528,7 @@ impl H {
     }
 
     pub async fn wait_alive(&self, pane: &str) {
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + patience(Duration::from_secs(10));
         loop {
             let r = self
                 .raw("pane.read", json!({"pane_id": pane, "source": "visible"}))
@@ -481,7 +573,7 @@ impl H {
         // with the whole suite running on a loaded host. Returns as soon as it appears.
         // Soft-wrapped rows joined: a needle must not depend on the pane width
         // (long temp paths wrap differently from one OS to another).
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + patience(Duration::from_secs(30));
         loop {
             let r = self
                 .raw("pane.read", json!({"pane_id": pane, "source": "recent_unwrapped"}))
@@ -496,8 +588,9 @@ impl H {
     }
 }
 
+#[cfg(unix)]
 pub async fn connect(sock: &Path) -> UnixStream {
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + patience(Duration::from_secs(10));
     loop {
         match UnixStream::connect(sock).await {
             Ok(s) => return s,
@@ -507,6 +600,33 @@ pub async fn connect(sock: &Path) -> UnixStream {
     }
 }
 
+/// Windows: one request over the runner's pipe, on a blocking thread.
+#[cfg(windows)]
+pub async fn call_once(sock: &Path, req: &Value) -> Value {
+    let (sock, req2) = (sock.to_path_buf(), req.clone());
+    let resp = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, Write};
+        let until = Instant::now() + patience(Duration::from_secs(10));
+        let mut s = loop {
+            match tmuxedo_runner::platform::connect_local(&sock) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() > until => panic!("runner pipe {}: {e}", sock.display()),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        s.set_read_timeout(Some(patience(Duration::from_secs(30)))).unwrap();
+        s.write_all(format!("{req2}\n").as_bytes()).unwrap();
+        let mut l = String::new();
+        std::io::BufReader::new(s).read_line(&mut l).expect("response in time");
+        serde_json::from_str::<Value>(&l).unwrap_or_else(|_| panic!("bad response line {l:?}"))
+    })
+    .await
+    .unwrap();
+    record(json!({"request": req, "response": resp}));
+    resp
+}
+
+#[cfg(unix)]
 pub async fn call_once(sock: &Path, req: &Value) -> Value {
     let s = connect(sock).await;
     let (rd, mut wr) = s.into_split();
@@ -514,7 +634,7 @@ pub async fn call_once(sock: &Path, req: &Value) -> Value {
     line.push(b'\n');
     wr.write_all(&line).await.unwrap();
     let mut lines = BufReader::new(rd).lines();
-    let l = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+    let l = tokio::time::timeout(patience(Duration::from_secs(30)), lines.next_line())
         .await
         .expect("response in time")
         .unwrap()
@@ -543,6 +663,7 @@ pub fn record(v: Value) {
 }
 
 /// A subscription connection: returns a line reader after `subscription_started`.
+#[cfg(unix)]
 pub async fn subscribe(sock: &Path, subs: Value) -> tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>> {
     let s = connect(sock).await;
     let (rd, mut wr) = s.into_split();
@@ -558,8 +679,9 @@ pub async fn subscribe(sock: &Path, subs: Value) -> tokio::io::Lines<BufReader<t
     lines
 }
 
+#[cfg(unix)]
 pub async fn next_json(lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>) -> Value {
-    let l = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+    let l = tokio::time::timeout(patience(Duration::from_secs(10)), lines.next_line())
         .await
         .expect("event in time")
         .unwrap()

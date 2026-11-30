@@ -68,6 +68,9 @@ pub struct PaneRt {
     pub history_saved: Option<(Instant, u64)>,
     /// Recording, when the owner turned it on for this session (crate::replay).
     pub rec: Option<crate::replay::store::Recorder>,
+    /// The foreground job's last reading: detection follows it instead of
+    /// scanning every process on the machine each round (tmuxedo_detect::platform::JobCache).
+    pub job_cache: tmuxedo_detect::platform::JobCache,
 }
 
 impl PaneRt {
@@ -100,6 +103,7 @@ impl PaneRt {
             masks,
             history_saved: None,
             rec: None,
+            job_cache: Default::default(),
         }
     }
 

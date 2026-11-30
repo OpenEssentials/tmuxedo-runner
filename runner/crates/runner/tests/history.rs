@@ -3,6 +3,10 @@
 //! for a project that has not opted in, and the `search` request's filters,
 //! bounds and time box.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use serde_json::{json, Value};

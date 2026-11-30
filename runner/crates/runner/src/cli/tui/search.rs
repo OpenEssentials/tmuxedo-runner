@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! Search everything: deploy▏
-//! All · Tab changes what is searched
+//! All · Any time · All machines   Tab what · ^T when · ^O machine
 //! Sessions
 //! ▶ api tests — …the deploy failed at step 3… · box
 //! box
@@ -20,7 +20,10 @@
 //!
 //! Typing searches after a short pause (the web's 250 ms); Tab and Shift-Tab
 //! change the kind (All, Sessions, Projects, Machines, Activity, Terminal,
-//! Chats; the same rules as the web's chips); ↑↓ choose; Enter opens a
+//! Chats; the same rules as the web's chips); Ctrl-T changes when (the
+//! web's When: any time, the last 24 hours, 7 days, 30 days) and Ctrl-O
+//! which machine (all, or one: the server's hits about it and only its
+//! history, the web's Machine picker); ↑↓ choose; Enter opens a
 //! result (a pane, scrolled to the line when this terminal still has it;
 //! a chat; a project or a machine; anything else in the browser); Esc
 //! closes. An offline machine is searched once it comes back while this is
@@ -118,6 +121,40 @@ impl Kind {
     }
 }
 
+/// When: the web's time picker (`?time=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    Any,
+    Day,
+    Week,
+    Month,
+}
+
+impl When {
+    pub const EVERY: [When; 4] = [When::Any, When::Day, When::Week, When::Month];
+    /// The web's TIME_TITLES.
+    pub fn title(self) -> &'static str {
+        match self {
+            When::Any => "Any time",
+            When::Day => "Last 24 hours",
+            When::Week => "Last 7 days",
+            When::Month => "Last 30 days",
+        }
+    }
+    fn param(self) -> Option<&'static str> {
+        match self {
+            When::Any => None,
+            When::Day => Some("day"),
+            When::Week => Some("week"),
+            When::Month => Some("month"),
+        }
+    }
+    fn step(self) -> When {
+        let at = When::EVERY.iter().position(|w| *w == self).unwrap_or(0);
+        When::EVERY[(at + 1) % When::EVERY.len()]
+    }
+}
+
 /// Who a request asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -194,11 +231,14 @@ pub enum Answer {
 pub struct View {
     pub query: String,
     pub kind: Kind,
+    pub when: When,
+    /// One machine's id (the web's Machine picker); None: all.
+    pub machine: Option<String>,
     pub gen: u64,
     /// When the typed query is searched.
     pub due: Option<Instant>,
-    /// The query and kind the answers are for.
-    pub sent: Option<(String, Kind)>,
+    /// The query, kind and time the answers are for.
+    pub sent: Option<(String, Kind, When)>,
     /// The server's hits by kind (None: not asked for this kind).
     pub server: Option<Answer>,
     /// The server had more than it sent.
@@ -214,6 +254,8 @@ impl View {
         View {
             query: String::new(),
             kind: Kind::All,
+            when: When::Any,
+            machine: None,
             gen: 0,
             due: None,
             sent: None,
@@ -306,19 +348,28 @@ fn dec(s: &str) -> Option<String> {
 }
 
 /// `GET /api/search?…` for the server's part.
-pub fn server_path(q: &str, kind: Kind) -> String {
+pub fn server_path(q: &str, kind: Kind, when: When, machine: Option<&str>) -> String {
     let mut p = format!("/api/search?q={}", enc(q));
     if let Some(k) = kind.server() {
         p.push_str(&format!("&kind={k}"));
+    }
+    if let Some(m) = machine {
+        p.push_str(&format!("&machine={}", enc(m)));
+    }
+    if let Some(t) = when.param() {
+        p.push_str(&format!("&time={t}"));
     }
     p
 }
 
 /// `GET /api/search/machines/{id}?…` for one machine.
-pub fn machine_path(mid: &str, q: &str, kind: Kind) -> String {
+pub fn machine_path(mid: &str, q: &str, kind: Kind, when: When) -> String {
     let mut p = format!("/api/search/machines/{}?q={}", enc(mid), enc(q));
     if let Some(k) = kind.history() {
         p.push_str(&format!("&kind={k}"));
+    }
+    if let Some(t) = when.param() {
+        p.push_str(&format!("&time={t}"));
     }
     p
 }
@@ -683,24 +734,29 @@ impl App {
             v.machines.clear();
             return;
         };
-        v.sent = Some((q.clone(), v.kind));
+        v.sent = Some((q.clone(), v.kind, v.when));
         v.server = None;
         if v.kind.searches_server() {
             v.server = Some(Answer::Searching);
             self.search_out.push(Request {
                 gen: v.gen,
                 target: Target::Server,
-                path: server_path(&q, v.kind),
+                path: server_path(&q, v.kind, v.when, v.machine.as_deref()),
             });
         }
         v.machines.clear();
         if v.kind.searches_machines() {
-            for (id, name, online) in machines {
+            // The Machine picker limits which machines are asked, as on the web.
+            let chosen = v.machine.clone();
+            for (id, name, online) in machines
+                .into_iter()
+                .filter(|(id, _, _)| chosen.as_ref().is_none_or(|c| c == id))
+            {
                 if online {
                     self.search_out.push(Request {
                         gen: v.gen,
                         target: Target::Machine(id.clone()),
-                        path: machine_path(&id, &q, v.kind),
+                        path: machine_path(&id, &q, v.kind, v.when),
                     });
                 }
                 let a = if online { Answer::Searching } else { Answer::Offline };
@@ -721,14 +777,14 @@ impl App {
             .map(|m| m.id.clone())
             .collect();
         if let Some(v) = self.search.as_mut() {
-            if let Some((q, kind)) = v.sent.clone() {
+            if let Some((q, kind, when)) = v.sent.clone() {
                 for (id, _, a) in v.machines.iter_mut() {
                     if *a == Answer::Offline && online.contains(id) {
                         *a = Answer::Searching;
                         self.search_out.push(Request {
                             gen: v.gen,
                             target: Target::Machine(id.clone()),
-                            path: machine_path(id, &q, kind),
+                            path: machine_path(id, &q, kind, when),
                         });
                     }
                 }
@@ -817,6 +873,7 @@ impl App {
             return;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let ids: Vec<String> = self.machines.iter().map(|m| m.id.clone()).collect();
         let Some(v) = self.search.as_mut() else {
             self.mode = Mode::Normal;
             return;
@@ -838,6 +895,20 @@ impl App {
             KeyCode::Down => v.cursor = if n == 0 { 0 } else { (v.cursor + 1) % n },
             KeyCode::Tab | KeyCode::BackTab => {
                 v.kind = v.kind.step(if k.code == KeyCode::Tab { 1 } else { -1 });
+                v.due = Some(Instant::now());
+            }
+            KeyCode::Char('t') if ctrl => {
+                v.when = v.when.step();
+                v.due = Some(Instant::now());
+            }
+            KeyCode::Char('o') if ctrl => {
+                // All, then each machine in the sidebar's order, then all again.
+                let at = v.machine.as_ref().and_then(|m| ids.iter().position(|i| i == m));
+                v.machine = match at {
+                    None if v.machine.is_none() => ids.first().cloned(),
+                    None => None,
+                    Some(i) => ids.get(i + 1).cloned(),
+                };
                 v.due = Some(Instant::now());
             }
             KeyCode::Enter => {
@@ -942,7 +1013,7 @@ impl App {
 
     /// The status line while search is open.
     pub fn search_line(&self) -> String {
-        "search: type · tab what · ↑↓ choose · enter open · esc close".into()
+        "search: type · tab what · ^t when · ^o machine · ↑↓ choose · enter open · esc close".into()
     }
 }
 
@@ -967,8 +1038,19 @@ fn spans(buf: &mut Buffer, x: u16, y: u16, right: u16, parts: &[(&str, Style)]) 
     }
 }
 
+/// The filters as words: "All · Any time · All machines" (a machine by its name).
+pub fn filters_text(v: &View, machine_name: Option<&str>) -> String {
+    let m = match (&v.machine, machine_name) {
+        (None, _) => "All machines".to_string(),
+        (Some(_), Some(n)) => safe(n),
+        (Some(_), None) => "One machine".to_string(),
+    };
+    format!("{} · {} · {m}", v.kind.title(), v.when.title())
+}
+
 /// Draw search over the panes: a box when there is room, else a plain list.
-pub fn draw(v: &View, main: Rect, buf: &mut Buffer) {
+/// `machine_name`: the name of the machine the filter keeps, if any.
+pub fn draw(v: &View, machine_name: Option<&str>, main: Rect, buf: &mut Buffer) {
     if main.width < 8 || main.height < 2 {
         return;
     }
@@ -993,12 +1075,19 @@ pub fn draw(v: &View, main: Rect, buf: &mut Buffer) {
     let mut y = r.y + 1;
     let footer = boxed;
     let bottom = if footer { r.bottom() - 1 } else { r.bottom() };
+    let filtered = v.kind != Kind::All || v.when != When::Any || v.machine.is_some();
     if boxed {
-        let kind = format!("{} · Tab changes what is searched", v.kind.title());
-        spans(buf, x, y, right, &[(&kind, dim)]);
+        let what = format!("{}   ", filters_text(v, machine_name));
+        spans(
+            buf,
+            x,
+            y,
+            right,
+            &[(&what, dim), ("Tab what · ^T when · ^O machine", dim)],
+        );
         y += 1;
-    } else if v.kind != Kind::All {
-        spans(buf, x, y, right, &[(v.kind.title(), dim)]);
+    } else if filtered {
+        spans(buf, x, y, right, &[(&filters_text(v, machine_name), dim)]);
         y += 1;
     }
     let all = lines(v);
@@ -1064,7 +1153,7 @@ pub fn draw(v: &View, main: Rect, buf: &mut Buffer) {
             x,
             r.bottom() - 1,
             right,
-            &[("↑↓ choose · Enter open · Tab what · Esc close", dim)],
+            &[("↑↓ choose · Enter open · Esc close", dim)],
         );
     }
 }

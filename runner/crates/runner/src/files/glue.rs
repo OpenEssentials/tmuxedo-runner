@@ -58,6 +58,13 @@ impl Files {
     }
 }
 
+impl Files {
+    /// Where a folder's outbox is. Only says so: nothing is made here.
+    pub fn outbox_of(&self, cwd: &Path) -> PathBuf {
+        self.root.join(project_key(cwd)).join("outbox")
+    }
+}
+
 /// The work folder a pane's agent may share files from: its repository, else its folder.
 pub fn work_folder(cwd: &Path) -> PathBuf {
     repo_of(cwd).map(|(r, _)| r).unwrap_or_else(|| cwd.to_path_buf())

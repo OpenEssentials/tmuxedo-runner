@@ -1,0 +1,20 @@
+# The window-share live source (docs/design/live-view.md §4). Built in:
+# embedded in the runner binary, offered when TMUXEDO_LIVE_WINDOWS=1. On
+# Linux X11 it shares one top-level window, the whole screen, or a virtual
+# display (Xvfb) for machines without a monitor; never tmuxedo's own
+# windows. On Wayland (runner feature `wayland`) a window or screen is
+# picked in the desktop's own screen-cast portal dialog. On macOS the Mac
+# app captures (live provider); on Windows it is Graphics.Capture and
+# SendInput, a window or the primary screen.
+schema = 1
+id = "window-share"
+name = "Window share"
+version = "1.0.0"
+contract = ">=1.0, <2"
+publisher = "tmuxedo"
+kind = "live-source"
+description = "Watch and drive a window, the whole screen, or a virtual display on this machine."
+capabilities = ["live.capture", "live.input"]
+
+[live]
+kinds = ["window"]

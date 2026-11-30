@@ -1,0 +1,252 @@
+{
+  "note": "Live view rules and golden LIVE frames, held by packages/protocol (test/live.test.ts) and the runner (runner/crates/protocol/src/live.rs). Edit both sides together.",
+  "feature": "live",
+  "kind": 6,
+  "keyFlag": 4,
+  "video": {
+    "note": "D-LV8 (design §3.2): the codec tag sits in the frame's req field (0 = a still in the stream's `still` MIME type). A viewer lists the video codecs it decodes in live.open {codecs}; the runner picks the best it can encode in this order (h264, vp9, vp8), else stills. Absent or empty codecs = stills, as before.",
+    "tags": { "still": 0, "vp8": 1, "vp9": 2, "h264": 3 },
+    "codecStrings": { "h264": "avc1.42E01F", "vp9": "vp09.00.10.08", "vp8": "vp8" },
+    "keyframeMinMs": 500,
+    "pick": [
+      { "viewer": [], "runner": ["vp8"], "codec": null },
+      { "viewer": ["vp8"], "runner": [], "codec": null },
+      { "viewer": ["vp8"], "runner": ["vp8"], "codec": "vp8" },
+      { "viewer": ["vp8", "vp9"], "runner": ["vp8", "vp9"], "codec": "vp9" },
+      { "viewer": ["vp8", "h264"], "runner": ["vp8", "vp9", "h264"], "codec": "h264" },
+      { "viewer": ["h264"], "runner": ["vp8"], "codec": null },
+      { "viewer": ["av1", "vp8"], "runner": ["vp8", "av1"], "codec": "vp8" }
+    ]
+  },
+  "idle": {
+    "noViewerMs": 120000,
+    "noInputMs": 1800000
+  },
+  "adapt": {
+    "note": "Adaptive picture: live.open {fit} and live.adapt {stream, fit, lag}. The runner scales to fit_size (the largest same-shape size inside the box, never above the source, even sides when it shrinks) and keeps the frame rate between fpsMin and fpsMax (never above the source's rate). Lag over lagHighMs slows it, under lagLowMs it may speed up.",
+    "fpsMin": 5, "fpsMax": 30, "fitMin": 16, "fitMax": 16384, "lagMaxMs": 60000, "lagHighMs": 400, "lagLowMs": 150,
+    "debounceMs": 250, "reportMs": 2000,
+    "fit": [
+      { "src": [1920, 1080], "box": [640, 480], "out": [640, 360] },
+      { "src": [1920, 1080], "box": [4000, 4000], "out": [1920, 1080] },
+      { "src": [1920, 1080], "box": [1920, 1080], "out": [1920, 1080] },
+      { "src": [320, 180], "box": [100, 100], "out": [100, 56] },
+      { "src": [321, 181], "box": [1000, 1000], "out": [321, 181] },
+      { "src": [1281, 721], "box": [640, 640], "out": [640, 360] },
+      { "src": [1000, 10], "box": [16, 16], "out": [16, 2] },
+      { "src": [1080, 1920], "box": [800, 600], "out": [336, 600] },
+      { "src": [2560, 1600], "box": [1001, 2000], "out": [1000, 624] }
+    ],
+    "fits": [
+      { "fit": { "width": 640, "height": 360 }, "ok": true },
+      { "fit": { "width": 16, "height": 16384 }, "ok": true },
+      { "fit": { "width": 15, "height": 360 }, "ok": false },
+      { "fit": { "width": 640, "height": 16385 }, "ok": false },
+      { "fit": { "width": 640.5, "height": 360 }, "ok": false },
+      { "fit": { "width": 640 }, "ok": false },
+      { "fit": "640x360", "ok": false }
+    ],
+    "lags": [
+      { "lag": 0, "ok": true }, { "lag": 60000, "ok": true }, { "lag": 60001, "ok": false },
+      { "lag": -1, "ok": false }, { "lag": 1.5, "ok": false }, { "lag": "10", "ok": false }
+    ]
+  },
+  "limits": {
+    "maxEvents": 64,
+    "maxText": 256,
+    "maxStreams": 4
+  },
+  "agents": {
+    "note": "The Live tools add-on (design §6): per-agent limits, the screenshot cap, and when an agent's input may land (Let agents control this on, and no person holding control since).",
+    "inputsPerSecond": 10,
+    "shotsPerSecond": 2,
+    "screenshotMaxPx": 1280,
+    "input": [
+      { "agents": false, "paused": false, "ok": false },
+      { "agents": true, "paused": false, "ok": true },
+      { "agents": true, "paused": true, "ok": false },
+      { "agents": false, "paused": true, "ok": false }
+    ]
+  },
+  "endReasons": [
+    "closed",
+    "idle_viewer",
+    "idle_input",
+    "source_gone"
+  ],
+  "frames": [
+    {
+      "name": "key-picture",
+      "stream": "ls_0123456789abcdef",
+      "key": true,
+      "codec": 0,
+      "timestampUs": "0",
+      "payloadHex": "424d00",
+      "hex": "060400000000136c735f303132333435363738396162636465660000000000000000424d00"
+    },
+    {
+      "name": "later-picture",
+      "stream": "Abc-def_GHI",
+      "key": false,
+      "codec": 0,
+      "timestampUs": "200000",
+      "payloadHex": "00ff",
+      "hex": "0600000000000b4162632d6465665f4748490000000000030d4000ff"
+    },
+    {
+      "name": "vp8-key",
+      "stream": "ls_0123456789abcdef",
+      "key": true,
+      "codec": 1,
+      "timestampUs": "400000",
+      "payloadHex": "9d012a",
+      "hex": "060400000001136c735f303132333435363738396162636465660000000000061a809d012a"
+    },
+    {
+      "name": "vp8-delta",
+      "stream": "ls_0123456789abcdef",
+      "key": false,
+      "codec": 1,
+      "timestampUs": "600000",
+      "payloadHex": "31",
+      "hex": "060000000001136c735f3031323334353637383961626364656600000000000927c031"
+    }
+  ],
+  "badFrames": [
+    {
+      "name": "wrong-kind",
+      "hex": "050400000000136c735f303132333435363738396162636465660000000000000000424d00"
+    },
+    {
+      "name": "unknown-flag",
+      "hex": "060500000000136c735f303132333435363738396162636465660000000000000000424d00"
+    },
+    {
+      "name": "unknown-codec",
+      "hex": "060400000004136c735f303132333435363738396162636465660000000000000000424d00"
+    },
+    {
+      "name": "short-id",
+      "hex": "060400000000036162630000000000000000ff"
+    },
+    {
+      "name": "truncated",
+      "hex": "060400000000136c735f"
+    }
+  ],
+  "events": {
+    "valid": [
+      {
+        "type": "pointer",
+        "action": "down",
+        "x": 0.25,
+        "y": 0.5,
+        "button": 0
+      },
+      {
+        "type": "pointer",
+        "action": "move",
+        "x": 0,
+        "y": 1
+      },
+      {
+        "type": "scroll",
+        "x": 0.5,
+        "y": 0.5,
+        "dx": 0,
+        "dy": -120
+      },
+      {
+        "type": "key",
+        "action": "down",
+        "key": "Enter"
+      },
+      {
+        "type": "text",
+        "text": "hello"
+      }
+    ],
+    "invalid": [
+      {
+        "type": "pointer",
+        "action": "down",
+        "x": 1.5,
+        "y": 0.5
+      },
+      {
+        "type": "pointer",
+        "action": "down",
+        "x": -0.1,
+        "y": 0.5
+      },
+      {
+        "type": "pointer",
+        "action": "press",
+        "x": 0.5,
+        "y": 0.5
+      },
+      {
+        "type": "pointer",
+        "action": "down",
+        "x": "0.5",
+        "y": 0.5
+      },
+      {
+        "type": "pointer",
+        "action": "down",
+        "x": 0.5,
+        "y": 0.5,
+        "button": 9
+      },
+      {
+        "type": "key",
+        "action": "down",
+        "key": ""
+      },
+      {
+        "type": "text",
+        "text": ""
+      },
+      {
+        "type": "mouse",
+        "x": 0.5,
+        "y": 0.5
+      },
+      "down"
+    ]
+  },
+  "pixels": [
+    {
+      "x": 0,
+      "y": 0,
+      "w": 320,
+      "h": 180,
+      "px": 0,
+      "py": 0
+    },
+    {
+      "x": 1,
+      "y": 1,
+      "w": 320,
+      "h": 180,
+      "px": 319,
+      "py": 179
+    },
+    {
+      "x": 0.25,
+      "y": 0.5,
+      "w": 320,
+      "h": 180,
+      "px": 80,
+      "py": 90
+    },
+    {
+      "x": 0.5,
+      "y": 0.5,
+      "w": 2,
+      "h": 2,
+      "px": 1,
+      "py": 1
+    }
+  ]
+}

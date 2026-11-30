@@ -57,7 +57,7 @@ fn link_back(old: &Path, new: &Path) -> Result<(), String> {
         (Some(a), Some(b), Some(n)) if a == b => PathBuf::from(n),
         _ => new.to_path_buf(),
     };
-    match std::os::unix::fs::symlink(&target, old) {
+    match crate::platform::fs::symlink(&target, old) {
         Ok(()) => Ok(()),
         // Another process (holder and runner start together) got there first.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && old.is_symlink() => Ok(()),
@@ -148,7 +148,7 @@ pub fn ensure_aliases(dir: &Path) -> Result<(), String> {
         if p.exists() || p.is_symlink() {
             continue;
         }
-        match std::os::unix::fs::symlink(BIN, &p) {
+        match crate::platform::fs::symlink(BIN, &p) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("symlink {}: {e}", p.display())),
@@ -220,7 +220,7 @@ pub fn link_legacy_runner_socket(ours: &Path, legacy: &Path) {
         return; // the legacy dir is (a symlink to) ours: same socket already
     }
     let _ = std::fs::remove_file(legacy);
-    if let Err(e) = std::os::unix::fs::symlink(ours, legacy) {
+    if let Err(e) = crate::platform::fs::symlink(ours, legacy) {
         crate::log!("linking {} -> {}: {e}", legacy.display(), ours.display());
     }
 }
@@ -371,7 +371,7 @@ mod tests {
         let ours2 = d2.path().join("tmuxedo/runner.sock");
         fs::create_dir_all(ours2.parent().unwrap()).unwrap();
         fs::write(&ours2, "real").unwrap();
-        std::os::unix::fs::symlink("tmuxedo", d2.path().join("aimux")).unwrap();
+        crate::platform::fs::symlink("tmuxedo", d2.path().join("aimux")).unwrap();
         link_legacy_runner_socket(&ours2, &d2.path().join("aimux/runner.sock"));
         assert!(!ours2.is_symlink());
         assert_eq!(fs::read_to_string(&ours2).unwrap(), "real");

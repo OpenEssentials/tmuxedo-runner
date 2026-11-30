@@ -38,10 +38,11 @@ pub fn where_label(k: &Value) -> String {
     if k["kind"] == "vault" {
         return "vault".into();
     }
-    let hw = if k["hardware"] == "secure_enclave" {
-        "Secure Enclave"
-    } else {
-        "on disk"
+    let hw = match k["hardware"].as_str() {
+        Some("secure_enclave") => "Secure Enclave",
+        Some("mac_keychain") => "Mac Keychain",
+        Some("tpm") => "TPM",
+        _ => "on disk",
     };
     format!("{} ({hw})", k["machine"]["name"].as_str().unwrap_or("machine"))
 }
@@ -180,6 +181,8 @@ mod tests {
         let d =
             json!({"kind":"vault","destinations":[],"confirm":"never","scope":"project","scopeRef":"github.com/o/r"});
         assert_eq!(where_label(&d), "vault");
+        let t = json!({"kind":"machine","machine":{"name":"box"},"hardware":"tpm"});
+        assert_eq!(where_label(&t), "box (TPM)");
         assert_eq!(limits_label(&d), "any host");
         assert_eq!(github_url(&d), "https://github.com/o/r/settings/keys/new");
     }

@@ -20,6 +20,16 @@
 //! pane's shell has no agent above it at all; both are logged and ignored.
 //! A process that renames itself after an agent (`exec -a claude`) does not
 //! help either: the agent that counts is the topmost one in the pane.
+//!
+//! On Windows (docs/design/windows.md §4.3) the caller's pid comes from
+//! `GetNamedPipeClientProcessId`, and two things differ:
+//!
+//! - membership is asked first of the holder, which holds each pane's job
+//!   object (`pane_of`, exact): a caller in no pane's job, or in another
+//!   pane's, is refused before any parent is looked at ([`job_verdict`]);
+//! - parents come from a Toolhelp snapshot, where a dead parent's pid stays
+//!   in its children's records and pids are reused, so a parent link counts
+//!   only when the parent was created before the child ([`Table`]).
 
 use tmuxedo_detect::platform::Process;
 
@@ -38,15 +48,146 @@ pub trait Procs {
     }
 }
 
-/// The live system (`/proc`, `libproc`).
+/// The live system (`/proc`, `libproc`; a Toolhelp [`Table`] on Windows).
 pub struct System;
 
+#[cfg(not(windows))]
 impl Procs for System {
     fn parent(&self, pid: u32) -> Option<u32> {
         tmuxedo_detect::platform::parent(pid)
     }
     fn process(&self, pid: u32) -> Option<Process> {
         tmuxedo_detect::platform::process(pid)
+    }
+}
+
+#[cfg(windows)]
+impl Procs for System {
+    fn parent(&self, pid: u32) -> Option<u32> {
+        Table::now().parent(pid)
+    }
+    fn process(&self, pid: u32) -> Option<Process> {
+        Table::now().process(pid)
+    }
+}
+
+/// One row of a process table: what a Toolhelp snapshot says (pid, parent
+/// pid, executable name) and the creation time (`GetProcessTimes`, any
+/// monotonic unit), None when it could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcRow {
+    pub pid: u32,
+    pub ppid: u32,
+    pub created: Option<u64>,
+    pub name: String,
+    /// The command line (§9.4) and the executable's full path, when already
+    /// read; empty and None are read from the live process when asked.
+    pub argv: Vec<String>,
+    pub image: Option<String>,
+}
+
+/// Whether an executable is a tmuxedo shim (`tmuxedo-shim.exe` copied into
+/// a shim folder as `claude.exe`, beside its `claude.shim.json`). The shim
+/// waits for the agent it starts, so it sits above it in the tree under the
+/// agent's name; it is not the agent, and counting from it would put the
+/// hook a hop too deep.
+pub fn is_shim(image: &str) -> bool {
+    let Some(name) = tmuxedo_shim::own_name(std::path::Path::new(image)) else {
+        return false;
+    };
+    let dir = image.rsplit_once(['\\', '/']).map_or("", |(d, _)| d);
+    !dir.is_empty() && std::path::Path::new(dir).join(tmuxedo_shim::spec_name(&name)).is_file()
+}
+
+/// A process table read at one moment. A parent link counts only when both
+/// creation times are known and the parent's is earlier: a recorded parent
+/// pid that was reused by a later process is not a parent (§4.3). The name
+/// is the executable's file name (`claude.exe`); the detect catalogue
+/// strips the extension. The command line (§9.4) is read when a process is
+/// asked for, so an agent run by `node.exe` is recognised by its script.
+#[derive(Debug, Clone, Default)]
+pub struct Table(pub Vec<ProcRow>);
+
+impl Table {
+    fn row(&self, pid: u32) -> Option<&ProcRow> {
+        self.0.iter().find(|r| r.pid == pid)
+    }
+
+    /// The live table, read at most every 200 ms (a hook's chain is walked
+    /// a parent at a time; one snapshot serves the whole walk).
+    #[cfg(windows)]
+    pub fn now() -> std::sync::Arc<Table> {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        static CACHE: Mutex<Option<(Instant, Arc<Table>)>> = Mutex::new(None);
+        let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, t)) = c.as_ref() {
+            if at.elapsed() < Duration::from_millis(200) {
+                return t.clone();
+            }
+        }
+        let t = Arc::new(Table(crate::platform::process_rows()));
+        *c = Some((Instant::now(), t.clone()));
+        t
+    }
+}
+
+impl Procs for Table {
+    fn parent(&self, pid: u32) -> Option<u32> {
+        let child = self.row(pid)?;
+        if child.ppid == 0 || child.ppid == pid {
+            return None;
+        }
+        let parent = self.row(child.ppid)?;
+        match (parent.created, child.created) {
+            (Some(p), Some(c)) if p < c => Some(parent.pid),
+            _ => None,
+        }
+    }
+    fn process(&self, pid: u32) -> Option<Process> {
+        let r = self.row(pid)?;
+        let (argv, image) = if r.argv.is_empty() && r.image.is_none() {
+            live_detail(r)
+        } else {
+            (r.argv.clone(), r.image.clone())
+        };
+        if image.as_deref().is_some_and(is_shim) {
+            let shim = crate::plugin::winshim::SHIM_EXE.to_string();
+            return Some(Process {
+                pid,
+                name: shim.clone(),
+                argv: vec![shim],
+            });
+        }
+        Some(Process {
+            pid,
+            name: r.name.clone(),
+            argv: if argv.is_empty() { vec![r.name.clone()] } else { argv },
+        })
+    }
+}
+
+/// A live process's command line and executable path (Windows), read only
+/// while it is still the process of the row (same creation time).
+#[cfg(windows)]
+fn live_detail(r: &ProcRow) -> (Vec<String>, Option<String>) {
+    crate::platform::process_detail(r.pid, r.created).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn live_detail(_: &ProcRow) -> (Vec<String>, Option<String>) {
+    (vec![], None)
+}
+
+/// The holder's answer about the caller's pane (`pane_of`, Windows: by the
+/// panes' job objects) against the pane the hook names: None to go on to
+/// the parent chain, or why not. No answer (Unix, where the session and
+/// the chain decide; a holder too old or too slow) decides nothing.
+pub fn job_verdict(answer: Option<Option<&str>>, pane_hid: &str) -> Option<Refusal> {
+    match answer {
+        None => None,
+        Some(Some(hid)) if hid == pane_hid => None,
+        Some(_) => Some(Refusal::NotInPane),
     }
 }
 
@@ -57,7 +198,7 @@ impl Procs for System {
 /// chain is also the one that sent the request, not a later process reusing
 /// the pid.
 #[derive(Debug, Clone, Default)]
-pub struct Snapshot(Vec<(u32, Option<u32>, Option<Process>)>);
+pub struct Snapshot(Vec<(u32, Option<u32>, Option<Process>)>, Option<Option<String>>);
 
 impl Snapshot {
     /// The caller and its parents up to the root (at most [`MAX_DEPTH`] + 1).
@@ -72,7 +213,18 @@ impl Snapshot {
                 _ => break,
             }
         }
-        Snapshot(rows)
+        Snapshot(rows, None)
+    }
+
+    /// The holder's answer about which pane the caller is in, asked when the
+    /// request was read (Windows; see [`job_verdict`]).
+    pub fn with_pane(mut self, answer: Option<Option<String>>) -> Snapshot {
+        self.1 = answer;
+        self
+    }
+
+    pub fn pane_answer(&self) -> Option<Option<&str>> {
+        self.1.as_ref().map(|a| a.as_deref())
     }
 }
 
@@ -179,10 +331,156 @@ pub fn below(procs: &dyn Procs, caller: Option<u32>, root: u32) -> Result<usize,
     Err(Refusal::NotInPane)
 }
 
+/// Whether `caller` runs below any of `roots`, at any depth. A chain that can't
+/// be followed to its end (no caller, too long) counts as yes: the callers of
+/// this are refusing something, and "couldn't tell" must not get through.
+pub fn descends_from(procs: &dyn Procs, caller: Option<u32>, roots: &[u32]) -> bool {
+    let Some(mut at) = caller.filter(|&p| p > 0) else {
+        return true;
+    };
+    for _ in 0..=MAX_DEPTH {
+        if roots.contains(&at) {
+            return true;
+        }
+        match procs.parent(at) {
+            Some(p) if p != at && p > 1 => at = p,
+            Some(_) => return false,
+            None => return at != 1 && procs.process(at).is_none(),
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn below_any_pane_at_any_depth_and_unknown_counts_as_below() {
+        let chain = Fake(HashMap::from([
+            (50, (40, "tool", vec![])),
+            (40, (30, "agent", vec![])),
+            (30, (1, "sh", vec![])),
+            (60, (1, "term", vec![])),
+        ]));
+        assert!(descends_from(&chain, Some(50), &[30]));
+        assert!(descends_from(&chain, Some(30), &[30]), "the pane's own process");
+        assert!(
+            !descends_from(&chain, Some(60), &[30]),
+            "another terminal on the machine"
+        );
+        assert!(descends_from(&chain, None, &[30]), "no peer");
+        assert!(descends_from(&chain, Some(99), &[30]), "a process that can't be read");
+    }
+
+    fn row(pid: u32, ppid: u32, created: Option<u64>, name: &str) -> ProcRow {
+        ProcRow {
+            pid,
+            ppid,
+            created,
+            name: name.to_string(),
+            argv: vec![],
+            image: None,
+        }
+    }
+
+    fn row_argv(pid: u32, ppid: u32, created: u64, image: &str, argv: &[&str]) -> ProcRow {
+        let name = image.rsplit(['\\', '/']).next().unwrap();
+        ProcRow {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            image: Some(image.to_string()),
+            ..row(pid, ppid, Some(created), name)
+        }
+    }
+
+    #[test]
+    fn node_runs_the_agent_and_the_shim_above_it_does_not_count() {
+        // pwsh (the pane) → claude.exe (the shim) → cmd.exe /c claude.cmd →
+        // node.exe …\cli.js → cmd.exe /c → the hook.
+        let d = tempfile::tempdir().unwrap();
+        let shim_dir = d.path().join("shim");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::write(shim_dir.join("claude.shim.json"), "{}").unwrap();
+        let shim = shim_dir.join("claude.exe").to_string_lossy().into_owned();
+        let cli = r"C:\npm\node_modules\@anthropic-ai\claude-code\cli.js";
+        let t = Table(vec![
+            row(600, 1, Some(20), "pwsh.exe"),
+            row_argv(700, 600, 30, &shim, &["claude"]),
+            row_argv(
+                710,
+                700,
+                31,
+                r"C:\Windows\System32\cmd.exe",
+                &["cmd.exe", "/c", "claude.cmd"],
+            ),
+            row_argv(720, 710, 32, r"C:\node\node.exe", &["node.exe", cli]),
+            row_argv(730, 720, 33, r"C:\Windows\System32\cmd.exe", &["cmd.exe", "/c", "hook"]),
+            row_argv(
+                740,
+                730,
+                34,
+                r"C:\t\tmuxedo-runner.exe",
+                &["tmuxedo-runner.exe", "hook"],
+            ),
+        ]);
+        let labels = ["claude".to_string()];
+        assert_eq!(t.process(700).unwrap().name, "tmuxedo-shim.exe");
+        assert_eq!(check(&t, Some(740), 600, &labels), Ok((720, "claude".to_string())));
+        let snap = Snapshot::take(&t, 740);
+        assert_eq!(check(&snap, Some(740), 600, &labels), Ok((720, "claude".to_string())));
+        // Without its spec beside it, a claude.exe is the agent itself.
+        std::fs::remove_file(shim_dir.join("claude.shim.json")).unwrap();
+        assert!(!is_shim(&shim));
+        assert_eq!(check(&t, Some(740), 600, &labels), Err(Refusal::TooDeep));
+    }
+
+    /// The Windows shape: pwsh (the pane) → claude.exe → cmd.exe → the hook.
+    fn windows_table() -> Table {
+        Table(vec![
+            row(4, 0, Some(1), "System"),
+            row(500, 4, Some(10), "tmuxedo-runner.exe"),
+            row(600, 500, Some(20), "pwsh.exe"),
+            row(700, 600, Some(30), "claude.exe"),
+            row(710, 700, Some(31), "cmd.exe"),
+            row(720, 710, Some(32), "tmuxedo-runner.exe"),
+            // A process whose recorded parent pid (650) is a later process that reused it.
+            row(800, 650, Some(40), "tmuxedo-runner.exe"),
+            row(650, 600, Some(50), "claude.exe"),
+            // A parent whose creation time cannot be read links nothing.
+            row(900, 700, None, "tmuxedo-runner.exe"),
+        ])
+    }
+
+    #[test]
+    fn windows_parents_count_only_when_created_first() {
+        let t = windows_table();
+        let labels = ["claude".to_string()];
+        assert_eq!(t.parent(720), Some(710));
+        assert_eq!(check(&t, Some(720), 600, &labels), Ok((700, "claude".to_string())));
+        assert_eq!(t.parent(800), None, "a reused pid is not a parent");
+        assert_eq!(check(&t, Some(800), 600, &labels), Err(Refusal::NotInPane));
+        assert_eq!(t.parent(900), None);
+        assert_eq!(check(&t, Some(900), 600, &labels), Err(Refusal::NotInPane));
+        assert_eq!(t.parent(4), None);
+        // The snapshot keeps the same verdicts.
+        let snap = Snapshot::take(&t, 720);
+        assert_eq!(check(&snap, Some(720), 600, &labels), Ok((700, "claude".to_string())));
+        // Below a chat's agent, by the same rule.
+        assert_eq!(below(&t, Some(720), 700), Ok(2));
+        assert_eq!(below(&t, Some(800), 650), Err(Refusal::NotInPane));
+    }
+
+    #[test]
+    fn the_job_answer_decides_first() {
+        assert_eq!(job_verdict(None, "h1"), None);
+        assert_eq!(job_verdict(Some(Some("h1")), "h1"), None);
+        assert_eq!(job_verdict(Some(Some("h2")), "h1"), Some(Refusal::NotInPane));
+        assert_eq!(job_verdict(Some(None), "h1"), Some(Refusal::NotInPane));
+        let s = Snapshot::default().with_pane(Some(Some("h1".into())));
+        assert_eq!(s.pane_answer(), Some(Some("h1")));
+        assert_eq!(Snapshot::default().pane_answer(), None);
+    }
 
     /// pid → (ppid, name, argv).
     struct Fake(HashMap<u32, (u32, &'static str, Vec<&'static str>)>);

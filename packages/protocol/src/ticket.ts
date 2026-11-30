@@ -57,6 +57,13 @@ export interface TicketClaims {
    */
   demo?: string[];
   /**
+   * The profile (packages/protocol demo.ts DEMO_PROFILES key) of each machine
+   * in `demo`, as web stored it. A machine without an entry (and every ticket
+   * from before the claim existed) plays the `review` profile. Only with
+   * `demo`; keys must be ids from `demo`.
+   */
+  demoProfiles?: Record<string, string>;
+  /**
    * The holder may use the file browser's reading methods (`fs.roots`,
    * `fs.list`, `fs.stat`, `fs.read`, `fs.search`) on this machine, whatever
    * `scope` says (docs/design/file-browser.md §3.3). Web sets it only for the
@@ -76,6 +83,12 @@ export interface TicketClaims {
    * `scope` `observe` never types. Never with `browse` or `demo`.
    */
   share?: ShareClaim;
+  /**
+   * The holder's name as other people on the machine see it (live view's
+   * "Watched by …", docs/design/live-view.md §8): a display name or an email,
+   * at most TICKET_NAME_MAX characters. Absent on older tickets.
+   */
+  name?: string;
   /** `tmuxedo-gw` when minted here; a verified legacy ticket may say `aimux-gw`. */
   aud: typeof TICKET_AUDIENCE | typeof LEGACY_TICKET_AUDIENCE;
   /** Issued-at and expiry, in whole seconds since the epoch. */
@@ -83,7 +96,27 @@ export interface TicketClaims {
   exp: number;
 }
 
-export interface ShareClaim { id: string; pane: string; owner: string; until: number }
+export interface ShareClaim {
+  id: string; pane: string; owner: string; until: number;
+  /** The share's level (Phase 27): `watch` never types or takes control of a live view. Absent on older tickets. */
+  role?: 'watch' | 'type';
+  /**
+   * The live view sources the owner shared with this guest (docs/design/live-view.md §8): source ids, at most
+   * SHARE_LIVE_MAX. Absent or empty: none, so the guest sees and opens no live source of the machine.
+   */
+  live?: string[];
+}
+
+/** Most live sources one share may name. */
+export const SHARE_LIVE_MAX = 32;
+/** A live source id in a share claim (the same shape as live.ts LIVE_SOURCE_ID). */
+const SHARE_LIVE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+/** A share's live source list, cleaned: valid ids only, no repeats, at most SHARE_LIVE_MAX. */
+export function shareLiveSources(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return [...new Set(v.filter((x): x is string => typeof x === 'string' && SHARE_LIVE_ID.test(x)))].slice(0, SHARE_LIVE_MAX);
+}
 
 /** The machine owner a ticket acts for: the share's owner for a guest, else the holder. */
 export function ticketOwner(claims: Pick<TicketClaims, 'sub' | 'share'>): string {
@@ -95,7 +128,9 @@ function validShare(v: unknown): v is ShareClaim {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
   const o = v as Record<string, unknown>;
   return typeof o.id === 'string' && SHARE_ID.test(o.id) && typeof o.pane === 'string' && SHARE_ID.test(o.pane) &&
-    typeof o.owner === 'string' && SHARE_ID.test(o.owner) && typeof o.until === 'number' && Number.isInteger(o.until) && o.until > 0;
+    typeof o.owner === 'string' && SHARE_ID.test(o.owner) && typeof o.until === 'number' && Number.isInteger(o.until) && o.until > 0 &&
+    (o.role === undefined || o.role === 'watch' || o.role === 'type') &&
+    (o.live === undefined || (Array.isArray(o.live) && o.live.length <= SHARE_LIVE_MAX && o.live.every((x) => typeof x === 'string' && SHARE_LIVE_ID.test(x))));
 }
 
 export type TicketRefusal =
@@ -117,8 +152,37 @@ function assertSecret(secret: string): void {
   }
 }
 
+/** The longest `name` claim. */
+export const TICKET_NAME_MAX = 80;
+
+/** A name fit for the `name` claim: control characters gone, trimmed, cut to TICKET_NAME_MAX; '' when nothing is left. */
+export function ticketName(v: unknown): string {
+  if (typeof v !== 'string') return '';
+  // eslint-disable-next-line no-control-regex
+  return [...v.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim()].slice(0, TICKET_NAME_MAX).join('').trim();
+}
+
 /** Most demo machine ids one ticket may name. */
 export const DEMO_CLAIM_MAX = 4;
+/** Longest profile key in `demoProfiles`. */
+const DEMO_PROFILE_MAX = 32;
+
+function demoProfilesClaim(demo: string[] | undefined, profiles: MintInput['demoProfiles']): { demoProfiles?: Record<string, string> } {
+  if (!demo?.length || !profiles) return {};
+  const out: Record<string, string> = {};
+  for (const id of demo.slice(0, DEMO_CLAIM_MAX)) {
+    const v = Object.prototype.hasOwnProperty.call(profiles, id) ? profiles[id] : undefined;
+    if (typeof v === 'string' && v.length > 0 && v.length <= DEMO_PROFILE_MAX) out[id] = v;
+  }
+  return Object.keys(out).length ? { demoProfiles: out } : {};
+}
+
+function validDemoProfiles(v: unknown, demo: unknown): boolean {
+  if (!v || typeof v !== 'object' || Array.isArray(v) || !Array.isArray(demo)) return false;
+  const entries = Object.entries(v as Record<string, unknown>);
+  return entries.length <= DEMO_CLAIM_MAX &&
+    entries.every(([k, p]) => demo.includes(k) && typeof p === 'string' && p.length > 0 && p.length <= DEMO_PROFILE_MAX);
+}
 
 export interface MintInput {
   sub: string;
@@ -126,10 +190,14 @@ export interface MintInput {
   mid?: string;
   scope: TicketScope;
   demo?: string[];
+  /** Sets the `demoProfiles` claim (entries for ids outside `demo` are dropped). */
+  demoProfiles?: Record<string, string | null | undefined>;
   /** Sets the `browse` claim (only with `mid`). */
   browse?: boolean;
   /** Sets the `share` claim (only with `mid`; never with `browse` or `demo`). */
   share?: ShareClaim;
+  /** Sets the `name` claim (cleaned with ticketName; left out when empty). */
+  name?: string;
   ttlSeconds?: number;
   /** Injected for tests; defaults to the wall clock. */
   now?: Date;
@@ -141,14 +209,17 @@ export function mintTicket(input: MintInput, secret: string): string {
     throw new Error('a share ticket needs mid, a valid share claim, and no browse or demo');
   }
   const iat = Math.floor((input.now ?? new Date()).getTime() / 1000);
+  const name = ticketName(input.name);
   const claims: TicketClaims = {
     sub: input.sub,
     sid: input.sid,
     ...(input.mid ? { mid: input.mid } : {}),
     scope: input.scope,
     ...(input.demo?.length ? { demo: input.demo.slice(0, DEMO_CLAIM_MAX) } : {}),
+    ...demoProfilesClaim(input.demo, input.demoProfiles),
     ...(input.browse && input.mid ? { browse: true as const } : {}),
-    ...(input.share ? { share: { id: input.share.id, pane: input.share.pane, owner: input.share.owner, until: input.share.until } } : {}),
+    ...(input.share ? { share: { id: input.share.id, pane: input.share.pane, owner: input.share.owner, until: input.share.until, ...(input.share.role ? { role: input.share.role } : {}), ...(input.share.live?.length ? { live: shareLiveSources(input.share.live) } : {}) } } : {}),
+    ...(name ? { name } : {}),
     aud: TICKET_AUDIENCE,
     iat,
     exp: iat + (input.ttlSeconds ?? TICKET_TTL_SECONDS),
@@ -192,8 +263,10 @@ export function verifyTicket(raw: string | null | undefined, secret: string, now
     (claims.mid !== undefined && (typeof claims.mid !== 'string' || !claims.mid)) ||
     (claims.demo !== undefined && (!Array.isArray(claims.demo) || claims.demo.length > DEMO_CLAIM_MAX ||
       !claims.demo.every((d) => typeof d === 'string' && d.length > 0 && d.length <= 128))) ||
+    (claims.demoProfiles !== undefined && !validDemoProfiles(claims.demoProfiles, claims.demo)) ||
     (claims.browse !== undefined && (claims.browse !== true || !claims.mid)) ||
-    (claims.share !== undefined && (!validShare(claims.share) || !claims.mid || claims.browse !== undefined || claims.demo !== undefined))
+    (claims.share !== undefined && (!validShare(claims.share) || !claims.mid || claims.browse !== undefined || claims.demo !== undefined)) ||
+    (claims.name !== undefined && (typeof claims.name !== 'string' || !claims.name || ticketName(claims.name) !== claims.name))
   ) {
     return { ok: false, reason: 'malformed' };
   }

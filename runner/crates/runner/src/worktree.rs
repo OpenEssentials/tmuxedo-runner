@@ -198,7 +198,7 @@ pub fn list(repo_root: &Path, trust: bool) -> Result<Vec<Entry>, String> {
     Ok(parse_porcelain(&run(c)?))
 }
 
-fn branch_exists(repo_root: &Path, branch: &str, trust: bool) -> Result<bool, String> {
+pub fn branch_exists(repo_root: &Path, branch: &str, trust: bool) -> Result<bool, String> {
     let mut c = git(repo_root, trust);
     c.args(["show-ref", "--verify", "--quiet"])
         .arg(format!("refs/heads/{branch}"));
@@ -224,6 +224,44 @@ pub fn add(repo_root: &Path, path: &Path, branch: &str, base: &str, trust: bool)
         c.arg("-b").arg(branch).arg(path).arg(base);
     }
     run(c).map(|_| ())
+}
+
+/// The commit `rev` names in `dir` (`git rev-parse --verify <rev>^{commit}`).
+pub fn commit_of(dir: &Path, rev: &str, trust: bool) -> Result<String, String> {
+    let mut c = git(dir, trust);
+    c.args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{rev}^{{commit}}"));
+    let out = run(c)?;
+    let sha = out.trim();
+    if sha.is_empty() {
+        return Err(format!("{rev} is not a commit"));
+    }
+    Ok(sha.to_string())
+}
+
+/// A branch or tag name a client may give (headless tasks): 1 to 100 of ASCII
+/// letters, digits, `.`, `_`, `-` and `/`; no empty part, no part starting
+/// with `.` or `-` or ending with `.lock` or `.`; no `..`; not `HEAD`. Stricter than
+/// git's own rules, so nothing in it can read as an option or a revision expression.
+pub fn valid_ref_name(name: &str) -> bool {
+    (1..=100).contains(&name.len())
+        && name != "HEAD"
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.starts_with('-')
+                && !part.ends_with('.')
+                && !part.ends_with(".lock")
+        })
+}
+
+/// A commit given by its hex digits (7 to 40).
+pub fn valid_commit_hex(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Uncommitted or untracked files in the checkout.
@@ -266,6 +304,22 @@ mod tests {
             PathBuf::from("/h/.tmuxedo/worktrees")
         );
         assert_eq!(expand_tilde("/abs", "/h"), PathBuf::from("/abs"));
+    }
+
+    #[test]
+    fn client_ref_names_are_plain() {
+        for ok in ["task/tk_AbC-123", "feature/x.y", "a", "release-1.2"] {
+            assert!(valid_ref_name(ok), "{ok}");
+        }
+        for bad in [
+            "", "HEAD", "-x", "a/-x", "a//b", "/a", "a/", ".hidden", "a/.b", "a..b", "a.", "x.lock", "a b", "a~1",
+            "a^", "a:b", "a@{1}", "a\\b", "é",
+        ] {
+            assert!(!valid_ref_name(bad), "{bad}");
+        }
+        assert!(!valid_ref_name(&"a".repeat(101)));
+        assert!(valid_commit_hex("abc1234") && valid_commit_hex(&"f".repeat(40)));
+        assert!(!valid_commit_hex("abc123") && !valid_commit_hex("abcdefg") && !valid_commit_hex(&"a".repeat(41)));
     }
 
     #[test]

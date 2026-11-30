@@ -326,7 +326,7 @@ fn cancel_failures_and_refusals_end_the_turn() {
 fn untrusted_lines_are_refused_or_counted_never_followed() {
     let mut a = prompting();
     // A question it cannot carry: refused on its own id, the person told where to answer.
-    let o = a.line(&json!({ "id": "q", "method": "cursor/ask_question", "params": {} }));
+    let o = a.line(&json!({ "id": "q", "method": "elicitation/create", "params": {} }));
     assert_eq!(parse(&o.writes)[0]["error"]["code"], -32601);
     assert!(matches!(&o.emits[0].body, ChatBody::Notice { code, .. } if code == "answer_in_terminal"));
     // Files and terminals were not offered.
@@ -363,4 +363,196 @@ fn untrusted_lines_are_refused_or_counted_never_followed() {
     a.line(&json!({ "id": 1, "result": {} }));
     let o = a.line(&json!({ "id": 2, "result": { "sessionId": "" } }));
     assert!(o.fatal.is_some());
+}
+
+fn emits_json(o: &Out) -> Vec<Value> {
+    o.emits.iter().map(|e| serde_json::to_value(&e.body).unwrap()).collect()
+}
+
+fn ext_ask(o: &Out) -> Ask {
+    let a = &o.asks[0];
+    Ask {
+        rpc: a.rpc.clone(),
+        method: a.method.clone(),
+        params: a.params.clone(),
+    }
+}
+
+fn response(v: Value) -> Response {
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn cursor_questions_are_needs_you_items_answered_with_the_options_picked() {
+    let mut a = prompting();
+    let line = json!({ "id": 7, "method": "cursor/ask_question", "params": {
+        "toolCallId": "call_1", "title": "Need input", "questions": [
+            { "id": "q1", "prompt": "Which database?",
+              "options": [{ "id": "pg", "label": "Postgres" }, { "id": "sq", "label": "SQLite" }] },
+            { "id": "q2", "prompt": "Which platforms?", "allowMultiple": true,
+              "options": [{ "id": "mac", "label": "macOS" }, { "id": "lin", "label": "Linux" }] },
+            { "id": "", "prompt": "no id", "options": [{ "id": "x", "label": "x" }] },
+            { "id": "q4", "prompt": "no options", "options": [] }
+        ] } });
+    let o = a.line(&line);
+    assert!(o.writes.is_empty(), "a blocking request waits for the person");
+    assert_eq!(o.asks.len(), 1);
+    let ask = ext_ask(&o);
+    let item = a.needs_item(&ask, "n1", "2026-01-01T00:00:00Z", "/work");
+    a.opened(&ask);
+    assert_eq!((item.kind.as_str(), item.risk.as_str()), ("question", "normal"));
+    assert_eq!(item.options, ["answers", "deny"]);
+    assert_eq!(item.title, "Answer 2 questions");
+    assert_eq!(item.questions.len(), 2, "unusable questions are dropped");
+    assert_eq!(item.questions[0].header, "Need input");
+    assert!(!item.questions[0].multi && item.questions[1].multi);
+    assert_eq!(item.questions[1].options[1].label, "Linux");
+
+    // Answers must be the agent's own options: free text is refused before it is sent.
+    let free = response(json!({ "kind": "answers", "answers": { "0": "MySQL", "1": ["Linux"] } }));
+    assert_eq!(decision(&item, &free).unwrap_err().0, "invalid_response");
+    let missing = response(json!({ "kind": "answers", "answers": { "0": "SQLite" } }));
+    assert!(decision(&item, &missing).is_err());
+    let good = response(json!({ "kind": "answers",
+        "answers": { "Which database?": "SQLite", "1": ["macOS", "Linux"] } }));
+    let word = decision(&item, &good).unwrap();
+    assert_eq!(word, "accept");
+    let w = parse(&a.answer_with(&json!(7), word, Some(&by_index(&item, &good))));
+    assert_eq!(w[0]["id"], 7);
+    assert_eq!(
+        w[0]["result"]["outcome"],
+        json!({ "outcome": "answered", "answers": [
+            { "questionId": "q1", "selectedOptionIds": ["sq"] },
+            { "questionId": "q2", "selectedOptionIds": ["mac", "lin"] } ] })
+    );
+    assert!(a.asked.is_empty());
+
+    // Skipped with the person's words; cancelled on an interrupt.
+    let o = a.line(&line);
+    let ask = ext_ask(&o);
+    a.opened(&ask);
+    let skip = response(json!({ "kind": "deny", "message": "not now" }));
+    assert_eq!(decision(&item, &skip).unwrap(), "decline");
+    let w = parse(&a.answer_with(&json!(7), "decline", Some(&skip)));
+    assert_eq!(
+        w[0]["result"]["outcome"],
+        json!({ "outcome": "skipped", "reason": "not now" })
+    );
+    a.opened(&ask);
+    let w = parse(&a.answer_asked("cancel"));
+    assert_eq!(w[0]["result"]["outcome"], json!({ "outcome": "cancelled" }));
+    // Too many open: refused as skipped.
+    assert_eq!(parse(&[refuse(&ask)])[0]["result"]["outcome"]["outcome"], "skipped");
+
+    // Nothing usable to ask: refused on its id and counted, never an empty item.
+    let o = a.line(&json!({ "id": 8, "method": "cursor/ask_question", "params": { "questions": [] } }));
+    assert!(o.asks.is_empty());
+    assert_eq!(parse(&o.writes)[0]["error"]["code"], -32602);
+}
+
+#[test]
+fn a_cursor_plan_is_approved_or_sent_back_and_its_todos_are_the_plan() {
+    let mut a = prompting();
+    let o = a.line(&json!({ "id": "p1", "method": "cursor/create_plan", "params": {
+        "toolCallId": "call_2", "name": "Refactor tabs", "overview": "Split the tab bar.",
+        "plan": "1. Move\n2. Test",
+        "todos": [{ "id": "t1", "content": "Move", "status": "in_progress" },
+                  { "id": "t2", "content": "Test", "status": "pending" }] } }));
+    assert_eq!(
+        emits_json(&o),
+        [json!({ "type": "plan.updated", "entries": [
+            { "text": "Move", "status": "in_progress" }, { "text": "Test", "status": "pending" } ] })]
+    );
+    let ask = ext_ask(&o);
+    let item = a.needs_item(&ask, "n2", "x", "/work");
+    a.opened(&ask);
+    assert_eq!(item.kind, "plan");
+    assert_eq!(item.options, ["approve_plan", "keep_planning"]);
+    assert_eq!(item.title, "Approve the plan: Refactor tabs");
+    assert_eq!(
+        item.markdown.as_deref(),
+        Some("# Refactor tabs\n\nSplit the tab bar.\n\n1. Move\n2. Test")
+    );
+    let approve = response(json!({ "kind": "approve_plan" }));
+    let word = decision(&item, &approve).unwrap();
+    let w = parse(&a.answer_with(&json!("p1"), word, Some(&approve)));
+    assert_eq!(w[0]["result"]["outcome"], json!({ "outcome": "accepted" }));
+
+    a.opened(&ask);
+    let back = response(json!({ "kind": "keep_planning", "message": "add tests first" }));
+    let word = decision(&item, &back).unwrap();
+    let w = parse(&a.answer_with(&json!("p1"), word, Some(&back)));
+    assert_eq!(
+        w[0]["result"]["outcome"],
+        json!({ "outcome": "rejected", "reason": "add tests first" })
+    );
+    assert!(decision(&item, &response(json!({ "kind": "allow_once" }))).is_err());
+    // A plan without text is not a plan.
+    let o = a.line(&json!({ "id": "p2", "method": "cursor/create_plan", "params": { "plan": " " } }));
+    assert!(o.asks.is_empty());
+}
+
+#[test]
+fn cursor_todos_merge_by_id_and_tasks_are_helpers() {
+    let mut a = prompting();
+    let todos = |merge: bool, list: Value| json!({ "method": "cursor/update_todos", "params": { "toolCallId": "c", "merge": merge, "todos": list } });
+    a.line(&todos(
+        false,
+        json!([{ "id": "t1", "content": "Read", "status": "pending" },
+               { "id": "t2", "content": "Change", "status": "pending" }]),
+    ));
+    let o = a.line(&todos(
+        true,
+        json!([{ "id": "t1", "content": "Read", "status": "completed" },
+               { "id": "t2", "content": "Change", "status": "cancelled" },
+               { "id": "t3", "content": "Test", "status": "in_progress" }]),
+    ));
+    assert_eq!(
+        emits_json(&o),
+        [json!({ "type": "plan.updated", "entries": [
+            { "text": "Read", "status": "done" }, { "text": "Test", "status": "in_progress" } ] })]
+    );
+    // Without merge the list is replaced; as a request it is also answered.
+    let o = a.line(&json!({ "id": 12, "method": "cursor/update_todos", "params": {
+        "todos": [{ "id": "x", "content": "Only", "status": "pending" }] } }));
+    assert_eq!(
+        emits_json(&o)[0]["entries"],
+        json!([{ "text": "Only", "status": "pending" }])
+    );
+    assert_eq!(parse(&o.writes)[0]["result"]["outcome"]["outcome"], "accepted");
+
+    // A task: a helper call, ended when it says how long it took.
+    a.now_ms = 1000;
+    let task = json!({ "toolCallId": "call_t", "description": "Find the tab code",
+        "prompt": "Look", "subagentType": "explore" });
+    let o = a.line(&json!({ "method": "cursor/task", "params": task }));
+    let e = emits_json(&o);
+    assert_eq!(e[0]["type"], "tool.started");
+    assert_eq!(e[0]["toolId"], "call_t");
+    assert_eq!(e[0]["variant"], "agent");
+    assert_eq!(e[0]["input"]["subagentType"], "explore");
+    assert!(e[0]["title"].as_str().unwrap().contains("Find the tab code"), "{e:?}");
+    let mut end = task.clone();
+    end["durationMs"] = json!(1200);
+    end["subagentType"] = json!({ "custom": "mine" });
+    let o = a.line(&json!({ "method": "cursor/task", "params": end }));
+    let e = emits_json(&o);
+    assert_eq!(e.len(), 1, "announced once");
+    assert_eq!(
+        (&e[0]["type"], &e[0]["status"], &e[0]["durationMs"]),
+        (&json!("tool.done"), &json!("completed"), &json!(1200))
+    );
+    assert!(a.tools.is_empty());
+    // One without an id is counted, not shown; during a session/load replay nothing is shown.
+    let before = a.unknown;
+    assert!(a.line(&json!({ "method": "cursor/task", "params": {} })).emits.len() <= 1);
+    assert_eq!(a.unknown, before + 1);
+    a.loading = true;
+    assert!(a
+        .line(&todos(
+            false,
+            json!([{ "id": "z", "content": "Z", "status": "pending" }])
+        ))
+        .emits
+        .is_empty());
 }

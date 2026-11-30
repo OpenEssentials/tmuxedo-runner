@@ -205,7 +205,6 @@ mod tests {
 
     /// A fake CLI built in a temp dir: slow on the first call, quick after.
     fn slow_once(dir: &std::path::Path) -> Vec<String> {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("fake-cli");
         let marker = dir.join("seen");
         std::fs::write(
@@ -216,7 +215,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::platform::set_mode(&script, 0o755).unwrap();
         vec![script.display().to_string(), "--version".into()]
     }
 

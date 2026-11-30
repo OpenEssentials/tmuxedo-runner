@@ -128,6 +128,11 @@ pub fn patch_settings(path: &Path, on: bool) -> std::io::Result<bool> {
 pub const AGENT_ENV_MARK: &str = "# tmuxedo: agent env (secrets bound to this agent)";
 
 pub fn patch_shim(path: &Path, exe: &Path, plugin: &str, on: bool) -> std::io::Result<bool> {
+    // Windows: the shim's data says it (`<name>.shim.json`, §9.3).
+    #[cfg(windows)]
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        return crate::plugin::winshim::patch_agent_env(&crate::plugin::winshim::spec_path(dir, name), exe, plugin, on);
+    }
     let Ok(text) = std::fs::read_to_string(path) else {
         return Ok(false);
     };
@@ -162,8 +167,7 @@ pub fn patch_shim(path: &Path, exe: &Path, plugin: &str, on: bool) -> std::io::R
     };
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, next)?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    crate::platform::set_mode(&tmp, 0o755)?;
     std::fs::rename(&tmp, path)?;
     Ok(true)
 }

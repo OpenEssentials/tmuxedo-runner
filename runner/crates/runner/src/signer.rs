@@ -16,10 +16,10 @@
 //! a general signing oracle. The fd is marked close-on-exec at once so no child
 //! of the runner inherits it.
 
+use crate::platform::LocalStream;
 use base64::Engine;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -78,12 +78,12 @@ fn answer(line: &str) -> Result<String, String> {
     }
 }
 
-fn exchange(stream: &mut UnixStream, input: &[u8]) -> Result<String, String> {
+fn exchange(stream: &mut LocalStream, input: &[u8]) -> Result<String, String> {
     answer(&round_trip(stream, &request(input))?)
 }
 
 /// One line out, one line back, within [`SIGN_TIMEOUT`].
-fn round_trip(stream: &mut UnixStream, line_out: &str) -> Result<String, String> {
+fn round_trip(stream: &mut LocalStream, line_out: &str) -> Result<String, String> {
     stream.set_read_timeout(Some(SIGN_TIMEOUT)).map_err(|e| e.to_string())?;
     stream
         .set_write_timeout(Some(SIGN_TIMEOUT))
@@ -100,7 +100,7 @@ fn round_trip(stream: &mut UnixStream, line_out: &str) -> Result<String, String>
     Ok(line)
 }
 
-fn call_on(stream: &mut UnixStream, req: &Value) -> Result<Value, String> {
+fn call_on(stream: &mut LocalStream, req: &Value) -> Result<Value, String> {
     let mut out = req.to_string();
     out.push('\n');
     let line = round_trip(stream, &out)?;
@@ -113,7 +113,7 @@ fn call_on(stream: &mut UnixStream, req: &Value) -> Result<Value, String> {
 
 /// An inherited, already-connected socket (one request at a time).
 pub struct FdSigner {
-    stream: Mutex<UnixStream>,
+    stream: Mutex<LocalStream>,
 }
 
 impl FdSigner {
@@ -122,16 +122,11 @@ impl FdSigner {
     /// # Safety
     /// `fd` must be an open unix stream socket this process owns and nothing else uses.
     pub unsafe fn from_raw_fd(fd: i32) -> Result<Self, String> {
-        use std::os::fd::FromRawFd;
-        if fd < 0 || libc::fcntl(fd, libc::F_GETFD) < 0 {
-            return Err(format!("TMUXEDO_SIGNER_FD {fd} is not an open descriptor"));
-        }
-        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         Ok(Self {
-            stream: Mutex::new(UnixStream::from_raw_fd(fd)),
+            stream: Mutex::new(crate::platform::inherited_stream(fd, INHERITED_VAR)?),
         })
     }
-    pub fn from_stream(s: UnixStream) -> Self {
+    pub fn from_stream(s: LocalStream) -> Self {
         Self { stream: Mutex::new(s) }
     }
 }
@@ -150,17 +145,28 @@ impl Signer for FdSigner {
 /// A socket the app listens on; one connection per signature.
 pub struct SocketSigner {
     path: PathBuf,
+    /// Windows, separate-user mode: the signer's server runs as the owner,
+    /// not as this account (`TMUXEDO_SIGNER_OWNER_SID`, set by the helper).
+    server_owner: Option<String>,
 }
 
 impl SocketSigner {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            server_owner: None,
+        }
     }
 }
 
 impl SocketSigner {
-    fn connect(&self) -> Result<UnixStream, String> {
-        UnixStream::connect(&self.path).map_err(|e| format!("signer {}: {e}", self.path.display()))
+    fn connect(&self) -> Result<LocalStream, String> {
+        let r = match &self.server_owner {
+            #[cfg(windows)]
+            Some(sid) => crate::platform::connect_served_by(&self.path, sid),
+            _ => crate::platform::connect_local(&self.path),
+        };
+        r.map_err(|e| format!("signer {}: {e}", self.path.display()))
     }
 }
 
@@ -215,28 +221,81 @@ pub fn confirm(s: &SignerHandle, pane: &str, what: &str, timeout: Duration, poll
     }
 }
 
-/// The signer this process was given, if any: `TMUXEDO_SIGNER_FD`, else `TMUXEDO_SIGNER_SOCKET`.
+/// The variable that hands the runner an inherited connection: a descriptor
+/// on Unix, an inheritable pipe handle on Windows (docs/design/windows.md §4).
+pub const INHERITED_VAR: &str = if cfg!(windows) {
+    "TMUXEDO_SIGNER_HANDLE"
+} else {
+    "TMUXEDO_SIGNER_FD"
+};
+
+/// A descriptor or handle value: decimal, or `0x` hex (as a handle is often
+/// printed). Negative and out-of-range values are refused.
+pub fn parse_inherited(s: &str) -> Option<i32> {
+    let s = s.trim();
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(hex) => i32::from_str_radix(hex, 16).ok(),
+        None => s.parse().ok(),
+    }
+    .filter(|n| *n >= 0)
+}
+
+/// The signer this process was given, if any: [`INHERITED_VAR`], else
+/// `TMUXEDO_SIGNER_SOCKET` (a unix socket, or a pipe name on Windows).
 /// The variables are removed from the environment so no child sees them.
 pub fn from_env() -> Result<Option<SignerHandle>, String> {
-    let fd = std::env::var("TMUXEDO_SIGNER_FD").ok().filter(|s| !s.is_empty());
+    let fd = std::env::var(INHERITED_VAR).ok().filter(|s| !s.is_empty());
     let sock = std::env::var_os("TMUXEDO_SIGNER_SOCKET").filter(|s| !s.is_empty());
+    // Only meaningful on Windows (separate-user mode); a pipe name there.
+    let owner = std::env::var("TMUXEDO_SIGNER_OWNER_SID")
+        .ok()
+        .filter(|s| cfg!(windows) && !s.is_empty());
     std::env::remove_var("TMUXEDO_SIGNER_FD");
+    std::env::remove_var("TMUXEDO_SIGNER_HANDLE");
     std::env::remove_var("TMUXEDO_SIGNER_SOCKET");
+    std::env::remove_var("TMUXEDO_SIGNER_OWNER_SID");
     if let Some(fd) = fd {
-        let n: i32 = fd
-            .parse()
-            .map_err(|_| format!("TMUXEDO_SIGNER_FD is not a number: {fd}"))?;
+        let n = parse_inherited(&fd).ok_or_else(|| format!("{INHERITED_VAR} is not a number: {fd}"))?;
         // SAFETY: the parent handed us this descriptor for exactly this purpose.
         let s = unsafe { FdSigner::from_raw_fd(n)? };
         return Ok(Some(SignerHandle(Arc::new(s))));
     }
-    Ok(sock.map(|p| SignerHandle(Arc::new(SocketSigner::new(PathBuf::from(p))))))
+    Ok(sock.map(|p| {
+        let mut s = SocketSigner::new(PathBuf::from(p));
+        s.server_owner = owner;
+        SignerHandle(Arc::new(s))
+    }))
 }
 
 #[cfg(test)]
+mod tests_pure {
+    use super::*;
+
+    #[test]
+    fn inherited_values_are_numbers() {
+        assert_eq!(parse_inherited("3"), Some(3));
+        assert_eq!(parse_inherited(" 0x1A4 "), Some(0x1a4));
+        assert_eq!(parse_inherited("0X10"), Some(16));
+        for bad in ["", "-1", "x", "0x", "0x-1", "99999999999", "3 4"] {
+            assert_eq!(parse_inherited(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            INHERITED_VAR,
+            if cfg!(windows) {
+                "TMUXEDO_SIGNER_HANDLE"
+            } else {
+                "TMUXEDO_SIGNER_FD"
+            }
+        );
+    }
+}
+
+// Unix: a socketpair stands in for the app.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
 
     /// A fake app: answers each request line with `reply(input bytes)`.
     fn fake_app(reply: impl Fn(&[u8]) -> String + Send + 'static) -> UnixStream {

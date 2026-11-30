@@ -6,6 +6,9 @@
 //! same pane checks that both stay in sync, and the end checks that
 //! `ctrl-b d` only disconnects: the runner's pane keeps running.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
 #![allow(clippy::result_large_err)]
 
 mod common;
@@ -323,7 +326,7 @@ fn kick(sh: &Shared, cid: u32, code: u16) {
 }
 
 async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + S;
+    let end = Instant::now() + common::patience(S);
     loop {
         if let Some(v) = f() {
             return v;
@@ -396,7 +399,7 @@ impl Tui {
         self.writer.flush().unwrap();
     }
     async fn exits(&mut self) -> portable_pty::ExitStatus {
-        let end = Instant::now() + S;
+        let end = Instant::now() + common::patience(S);
         loop {
             if let Some(st) = self.child.try_wait().unwrap() {
                 return st;

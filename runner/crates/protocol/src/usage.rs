@@ -14,12 +14,30 @@ pub const USAGE_WINDOWS_MAX: usize = 8;
 /// The runner sends at most one record per account in this many milliseconds.
 pub const USAGE_MIN_INTERVAL_MS: u64 = 2000;
 /// Where a record was read from.
-pub const USAGE_SOURCES: &[&str] = &["statusline", "jsonl"];
+pub const USAGE_SOURCES: &[&str] = &["statusline", "jsonl", "otlp"];
 pub const USAGE_MODES: &[&str] = &["plan", "metered"];
 /// The usage alerts (percent of a window): near it, nearly there, and the
 /// limit itself (which offers to resume at the reset). Each can be turned off
 /// (`config.plugins[].settings.usage.alerts`); absent = all on.
 pub const USAGE_ALERT_LEVELS: &[u8] = &[80, 95, 100];
+/// What a `metered` total covers: the runner's local calendar day.
+pub const USAGE_PERIODS: &[&str] = &["today"];
+/// The most tokens or dollars a `metered` total carries (anything above is not believed).
+pub const METERED_TOKENS_MAX: u64 = 1_000_000_000_000;
+pub const METERED_COST_MAX: f64 = 1_000_000.0;
+/// The restart-time lazy resume: the session window at this much or more
+/// waits to be opened (`settings.usage.lazyPct`, absent = this).
+pub const USAGE_LAZY_PCT_DEFAULT: u8 = 80;
+/// The lowest `settings.usage.lazyPct` taken (100 = only at the limit).
+pub const USAGE_LAZY_PCT_MIN: u8 = 50;
+
+/// `settings.usage.lazyPct`: a whole number from [`USAGE_LAZY_PCT_MIN`] to
+/// 100, else `None` (the default).
+pub fn parse_lazy_pct(v: &serde_json::Value) -> Option<u8> {
+    v.as_u64()
+        .filter(|p| (u64::from(USAGE_LAZY_PCT_MIN)..=100).contains(p))
+        .and_then(|p| u8::try_from(p).ok())
+}
 
 /// `settings.usage.alerts`: the known levels in it, in order, once each.
 /// Not a list = `None` (all on); an empty list = none.
@@ -60,6 +78,29 @@ pub struct UsageContext {
     pub size: Option<u64>,
 }
 
+/// An API-key login's tokens and cost, as the agent's own telemetry (OTLP)
+/// reported them: a total over `period`, an estimate at list price, never a bill.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageMetered {
+    pub tokens: u64,
+    #[serde(rename = "costUsd")]
+    pub cost_usd: f64,
+    /// Always `true`: the agent's own estimate.
+    pub estimate: bool,
+    /// `today`: since the runner's local midnight.
+    pub period: String,
+}
+
+impl UsageMetered {
+    pub fn ok(&self) -> bool {
+        self.tokens <= METERED_TOKENS_MAX
+            && self.cost_usd.is_finite()
+            && (0.0..=METERED_COST_MAX).contains(&self.cost_usd)
+            && self.estimate
+            && USAGE_PERIODS.contains(&self.period.as_str())
+    }
+}
+
 /// The newest record for one account of one plugin on this machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRecord {
@@ -79,6 +120,9 @@ pub struct UsageRecord {
     /// The id of a window that is used up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reached: Option<String>,
+    /// An API-key login's tokens and cost (from the OTLP receiver).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metered: Option<UsageMetered>,
     pub source: String,
     /// Unix milliseconds.
     #[serde(rename = "observedAt")]
@@ -142,6 +186,7 @@ impl UsageRecord {
                     && c.size.is_none_or(|s| s <= 1_000_000_000)
             })
             && self.reached.as_deref().is_none_or(usage_id_ok)
+            && self.metered.as_ref().is_none_or(UsageMetered::ok)
             && USAGE_SOURCES.contains(&self.source.as_str())
     }
 }

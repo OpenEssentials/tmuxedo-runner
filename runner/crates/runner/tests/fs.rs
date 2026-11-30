@@ -4,6 +4,10 @@
 //! workspace's folder here is `/`, which is too broad and is reported as
 //! refused; a workspace opened in a project folder becomes a root.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, FakeGateway};

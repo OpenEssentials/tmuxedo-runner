@@ -337,6 +337,8 @@ final class HelperCore {
         env["TMUXEDO_SIGNER_SOCKET"] = Iso.signerSocket
         env["TMUXEDO_RUNNER_SOCKET"] = Iso.apiSocket
         env["TMUXEDO_RUNNER_SOCKET_GROUP"] = String(gid)
+        env["TMUXEDO_LIVE_WINDOWS"] = "1"
+        env["TMUXEDO_LIVE_DEVICES"] = "1"
         return [
             "Label": Iso.runnerLabel,
             "ProgramArguments": [runner] + cfg.arguments,

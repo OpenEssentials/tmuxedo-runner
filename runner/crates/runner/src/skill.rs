@@ -45,6 +45,8 @@ pub struct Facts {
     /// serves SSH keys through its agent.
     pub secret_names: Vec<String>,
     pub ssh_keys: bool,
+    /// Live previews are on here (`preview`): the agent may ask the person to look at a port.
+    pub previews: bool,
     /// Files and uploads are on here (`files`, Phase 15), and the largest upload.
     pub files: bool,
     pub files_max: u64,
@@ -80,6 +82,7 @@ pub fn facts(
         secret_names: vec![],
         ssh_keys: false,
         files: has(tmuxedo_protocol::files::FEATURE_FILES),
+        previews: has(tmuxedo_protocol::preview::FEATURE),
         files_max: crate::files::Limits::from_env().max_file,
     }
 }
@@ -134,6 +137,10 @@ pub const CAPABILITIES: &[Capability] = &[
         skill: Teach::NotForAgents("re-offering a terminal session as a chat is for the person, not the agent"),
     },
     Capability {
+        id: "feature:profiles",
+        skill: Teach::NotForAgents("setup profiles are applied by the runner from web; nothing for the agent to do"),
+    },
+    Capability {
         id: "feature:glance",
         skill: Teach::NotForAgents("dashboard thumbnails are drawn from the screen; nothing for the agent to do"),
     },
@@ -156,6 +163,10 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability {
         id: "feature:replay",
         skill: Teach::NotForAgents("session recordings are for the person to replay; they do not answer on the local socket"),
+    },
+    Capability {
+        id: "feature:runs",
+        skill: Teach::NotForAgents("the live picture of a team's run is drawn for the person; agents use `tmuxedo workflow`"),
     },
     Capability {
         id: "feature:stats",
@@ -185,6 +196,18 @@ pub const CAPABILITIES: &[Capability] = &[
         id: "feature:session_summary",
         skill: Teach::NotForAgents(
             "a session's facts for the person's away digest; it does not answer on the local socket",
+        ),
+    },
+    Capability {
+        id: "feature:session_limit",
+        skill: Teach::NotForAgents(
+            "the machine's session limit is the person's; a start past it fails with machine_session_limit and its reason",
+        ),
+    },
+    Capability {
+        id: "feature:tab_merge",
+        skill: Teach::NotForAgents(
+            "merging tabs is the person's layout choice in the UI; an agent arranges its own tab with `layout.arrange`",
         ),
     },
     // plugin capabilities (manifest `capabilities`)
@@ -229,8 +252,24 @@ pub const CAPABILITIES: &[Capability] = &[
         skill: Teach::Section("needs-you"),
     },
     Capability {
+        id: "plugin:live.capture",
+        skill: Teach::NotForAgents("a live source's own capability; an agent sees live views through the Live tools add-on"),
+    },
+    Capability {
+        id: "plugin:live.input",
+        skill: Teach::NotForAgents("a live source's own capability; an agent drives live views through the Live tools add-on, once the person lets it"),
+    },
+    Capability {
+        id: "plugin:live.devices",
+        skill: Teach::NotForAgents("built-in device sources only; an agent uses the Live tools add-on"),
+    },
+    Capability {
         id: "plugin:secrets.inject",
         skill: Teach::Section("secrets"),
+    },
+    Capability {
+        id: "plugin:events.receive",
+        skill: Teach::NotForAgents("status events go to the plugin's own sink; the agent emits them, it never reads them"),
     },
     Capability {
         id: "cli:secret",
@@ -268,7 +307,11 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         id: "cli:agent",
-        skill: Teach::NotForAgents("driving other agents is for the person and scripts, not taught to agents"),
+        skill: Teach::Section("other-agents"),
+    },
+    Capability {
+        id: "cli:chat",
+        skill: Teach::Section("other-agents"),
     },
     Capability {
         id: "cli:events",
@@ -295,6 +338,18 @@ pub const CAPABILITIES: &[Capability] = &[
         skill: Teach::NotForAgents("shows the person a session's changes; the agent has git itself"),
     },
     Capability {
+        id: "cli:automation",
+        skill: Teach::NotForAgents("the person's own service accounts and their kill switch"),
+    },
+    Capability {
+        id: "cli:share",
+        skill: Teach::NotForAgents("sharing a session is the person's act, confirmed with their passkey on the web"),
+    },
+    Capability {
+        id: "cli:away",
+        skill: Teach::NotForAgents("the while-you-were-away digest is for the person"),
+    },
+    Capability {
         id: "cli:tui",
         skill: Teach::NotForAgents("an interactive terminal client"),
     },
@@ -318,11 +373,17 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         id: "cli:config",
-        skill: Teach::NotForAgents("read-only launch settings; changed by the person in Settings"),
+        skill: Teach::NotForAgents(
+            "launch settings (read-only) and the machine's session limit; both are the person's to change",
+        ),
     },
     Capability {
         id: "cli:reload-shell",
         skill: Teach::NotForAgents("re-reads shell settings in the person's own shells"),
+    },
+    Capability {
+        id: "cli:live-mcp",
+        skill: Teach::NotForAgents("internal: the Live tools add-on's MCP server; the agent sees its live_* tools, not the command"),
     },
     Capability {
         id: "cli:plugin-gen",
@@ -331,6 +392,22 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability {
         id: "cli:version",
         skill: Teach::NotForAgents("prints the version"),
+    },
+    Capability {
+        id: "cli:workflow",
+        skill: Teach::NotForAgents("the person starts teams and reads their runs; an agent in a run gets its work as its prompt"),
+    },
+    Capability {
+        id: "cli:team",
+        skill: Teach::NotForAgents("the person lists, reads, plans and starts teams; an agent in a run gets its work as its prompt"),
+    },
+    Capability {
+        id: "cli:live",
+        skill: Teach::NotForAgents("the person's list of live sources and a web link to one; agents watch through the Live tools add-on"),
+    },
+    Capability {
+        id: "cli:preview",
+        skill: Teach::Section("previews"),
     },
     Capability {
         id: "cli:widget",
@@ -446,6 +523,25 @@ pub const SECTIONS: &[Section] = &[
         },
     },
     Section {
+        id: "previews",
+        capability: "cli:preview",
+        title: "Showing the person a dev server",
+        body: |f| {
+            f.previews.then(|| {
+                "When a process in this pane listens on a port (a dev server, Storybook), tmuxedo offers the person \
+                 an **Open preview** button; nothing is reachable until they press it, and then only they can open it. \
+                 To point them at one, ask:\n\n\
+                 ```sh\ntmuxedo preview ask 5173 --name \"web\"\n```\n\n\
+                 - It only offers: the person decides to open it. Never open a preview, share its address or start \
+                 a tunnel yourself.\n\
+                 - Only ports your own processes in this pane listen on can be offered; bind to `localhost` and keep \
+                 the server running.\n\
+                 - Ask once, when it is worth a look, and say in this terminal what they should check."
+                    .to_string()
+            })
+        },
+    },
+    Section {
         id: "chat",
         capability: "feature:chat",
         title: "Chat mode",
@@ -457,6 +553,35 @@ pub const SECTIONS: &[Section] = &[
                     name = f.agent_name
                 )
             })
+        },
+    },
+    Section {
+        id: "other-agents",
+        capability: "cli:chat",
+        title: "Other agents on this machine",
+        body: |f| {
+            let mut s = String::from(
+                "You can read and drive the other agent sessions on this machine, as the person can, without a \
+                 token. Do it when your task calls for it (a helper you started, a session the person pointed you \
+                 to); what you type there shows as yours.\n\n",
+            );
+            if f.chat {
+                s.push_str(
+                    "- Chats (typed events, the whole conversation): `tmuxedo chat list`, \
+                     `tmuxedo chat read <session> --text` (JSON without `--text`; `--from-seq N` for what is new), \
+                     `tmuxedo chat wait <session> --until turn-done`, `tmuxedo chat send <session> <text>`.\n",
+                );
+            }
+            s.push_str(
+                "- Agents in terminals: `tmuxedo agent list`, `tmuxedo agent read <pane> --source recent-unwrapped` \
+                 (the screen, long lines whole), `tmuxedo agent wait <pane>`, `tmuxedo agent prompt <pane> <text> --wait`. \
+                 A full-screen agent's screen holds only what it shows now: `tmuxedo agent read <pane> --source \
+                 transcript` gives its whole conversation from its own transcript, when its agent keeps one.\n\
+                 - You cannot answer another session's approval or question, and you cannot turn on Auto-approve: \
+                 those stay with the person. When a session waits on them (`chat wait` says `needs`), tell the \
+                 person; do not type an answer into its terminal.",
+            );
+            Some(s)
         },
     },
     Section {
@@ -503,6 +628,11 @@ pub const SECTIONS: &[Section] = &[
                 "- New panes open in `{work}`; keep your work in a project folder there.\n\
                  - Everything printed here is shown on the person's devices and kept in the pane's history: never \
                  print passwords, tokens or keys.\n\
+                 - A tmuxedo API token can be locked to the addresses its owner listed. A call made with one from \
+                 anywhere else answers `403 ip_not_allowed`, naming the address the server saw: retrying will not \
+                 help, so tell the person which address it was and let them add it or run the call from a listed place.\n\
+                 - Approvals and questions are the person's to answer: typing into a pane whose agent is waiting \
+                 on them is refused (`awaiting_person`). Wait for the answer, then carry on.\n\
                  - `{state}` holds tmuxedo's own files (including this skill); they are regenerated, so do not edit them.",
                 work = f.work_dir,
                 state = f.state_dir
@@ -591,9 +721,8 @@ pub fn write(dir: &Path, form: &str, f: &Facts, version: &str) -> std::io::Resul
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         if tmp.exists() {
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700))?;
+            crate::platform::set_mode(&tmp, 0o700)?;
         }
     }
     let _ = std::fs::remove_dir_all(dir);

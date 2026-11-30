@@ -265,19 +265,7 @@ struct MacFacts: View {
             }
             if let m = model.lastMessage { Text(m).font(.caption).foregroundStyle(.secondary) }
             Divider()
-            VStack(alignment: .leading, spacing: 4) {
-                Text("REMOTE ACCESS LOG").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                if supervisor.remoteLog.isEmpty {
-                    Text("No remote attach or decision since the app started.").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    ForEach(supervisor.remoteLog.suffix(50).reversed()) { l in
-                        HStack(spacing: 8) {
-                            Text(Terminal.time.string(from: l.at)).font(.caption.monospaced()).foregroundStyle(.secondary)
-                            Text(l.text).font(.caption.monospaced()).textSelection(.enabled)
-                        }
-                    }
-                }
-            }
+            RemoteAccessLog()
         }
         .confirmationDialog("Stop everything and forget this Mac's credential?", isPresented: $confirmKill) {
             Button("Kill switch: end all terminals", role: .destructive) { model.killSwitch() }
@@ -290,6 +278,28 @@ struct MacFacts: View {
         GridRow {
             Text(k).foregroundStyle(.secondary)
             Text(v).textSelection(.enabled)
+        }
+    }
+}
+
+/// Every remote attach and decision, newest first: its own view observing the RunnerLog,
+/// so the rest of This Mac does not re-render when the runner logs.
+private struct RemoteAccessLog: View {
+    @EnvironmentObject var runnerLog: RunnerLog
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("REMOTE ACCESS LOG").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            if runnerLog.remote.isEmpty {
+                Text("No remote attach or decision since the app started.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(runnerLog.remote.suffix(50).reversed()) { l in
+                    HStack(spacing: 8) {
+                        Text(Terminal.time.string(from: l.at)).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text(l.text).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+            }
         }
     }
 }

@@ -1,0 +1,40 @@
+{
+  "about": "roleToToml of each valid case of roles.json, and that case hash: reading the text back must give the same role (packages/protocol/test/roles.test.ts, runner/crates/schema/src/repo_trust.rs).",
+  "files": [
+    {
+      "name": "the-smallest-role",
+      "toml": "schema = 1\nid = \"ab\"\nname = \"A\"\ncli = \"any\"\naccess = \"read-only\"\n",
+      "hash": "efd4d195bb7edcf016c74ad2c96392d27930c3a85bbda583885256e3cad8880a"
+    },
+    {
+      "name": "every-field",
+      "toml": "schema = 1\nid = \"reviewer\"\nname = \"Reviewer\"\navatar = { glyph = \"R\", color = \"teal\" }\npurpose = \"Reviews diffs for correctness and risk; never edits.\"\ncli = \"codex\"\nmodel = { claude = \"opus\", codex = \"gpt-5-codex\", cursor = \"auto\" }\naccess = \"read-only\"\ntools = { allow = [\"Read\", \"Grep\"], deny = [\"Bash(git push*)\"] }\nmcp = [\"github\"]\nskills = [\"review-checklist\"]\nsecrets = [\"GH_TOKEN\"]\ndelegates = [\"explorer\"]\nlimits = { max_subagents = 3, max_depth = 1 }\ninstructions = \"\"\"\nRead the diff paths you are given.\nReport blocking issues first.\n\"\"\"\n",
+      "hash": "30b57e5af487c35021083fd15a29ac1addfb973e0e5dbbb9bb4961aa111be5e9"
+    },
+    {
+      "name": "every-field-in-another-order",
+      "toml": "schema = 1\nid = \"reviewer\"\nname = \"Reviewer\"\navatar = { glyph = \"R\", color = \"teal\" }\npurpose = \"Reviews diffs for correctness and risk; never edits.\"\ncli = \"codex\"\nmodel = { claude = \"opus\", codex = \"gpt-5-codex\", cursor = \"auto\" }\naccess = \"read-only\"\ntools = { allow = [\"Read\", \"Grep\"], deny = [\"Bash(git push*)\"] }\nmcp = [\"github\"]\nskills = [\"review-checklist\"]\nsecrets = [\"GH_TOKEN\"]\ndelegates = [\"explorer\"]\nlimits = { max_subagents = 3, max_depth = 1 }\ninstructions = \"\"\"\nRead the diff paths you are given.\nReport blocking issues first.\n\"\"\"\n",
+      "hash": "30b57e5af487c35021083fd15a29ac1addfb973e0e5dbbb9bb4961aa111be5e9"
+    },
+    {
+      "name": "defaults-written-out-and-empty-parts",
+      "toml": "schema = 1\nid = \"ab\"\nname = \"A\"\ncli = \"any\"\naccess = \"read-only\"\n",
+      "hash": "efd4d195bb7edcf016c74ad2c96392d27930c3a85bbda583885256e3cad8880a"
+    },
+    {
+      "name": "text-that-needs-escaping",
+      "toml": "schema = 1\nid = \"quoter\"\nname = \"Zoë \\\"the\\\" <b>Builder</b>\"\navatar = { glyph = \"🛠\", color = \"amber\" }\npurpose = \"Back\\\\slash, quote \\\" and é\"\ncli = \"any\"\naccess = \"edit+shell\"\ninstructions = \"\"\"\nTab\there\nnew line separator — done\"\"\"\n",
+      "hash": "048d41dff81949979583298cf66eb1763ee5f73fad823e666d0f8711664e5810"
+    },
+    {
+      "name": "only-a-deny-list-and-one-limit",
+      "toml": "schema = 1\nid = \"tester\"\nname = \"Tester\"\ncli = \"claude\"\naccess = \"edit+shell\"\ntools = { deny = [\"Bash(rm -rf*)\"] }\nlimits = { max_depth = 0 }\n",
+      "hash": "d56ccc6a47e4d915a5eef4fa34ab2ee6c4747fb048d365a80af9c4c501845764"
+    },
+    {
+      "name": "a-cli-this-build-has-never-heard-of",
+      "toml": "schema = 1\nid = \"pilot\"\nname = \"Pilot\"\ncli = \"some-new-cli\"\nmodel = { some-new-cli = \"big-1\" }\naccess = \"full\"\n",
+      "hash": "2ec9cf4b968a8dfb752fdeb74bc806f5caf2a598a2c17119049a984cacb44483"
+    }
+  ]
+}

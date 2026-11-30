@@ -1,0 +1,17 @@
+# The test-pattern live source (docs/design/live-view.md §7, §9). Built in:
+# embedded in the runner binary, offered only behind the test flag
+# (TMUXEDO_LIVE_TEST_SOURCE=1). A moving pattern that draws every
+# pointer-down as a red dot, so a test sees its input arrive. It drives the
+# `live` section of the plugin conformance suite.
+schema = 1
+id = "test-pattern"
+name = "Test pattern"
+version = "1.0.0"
+contract = ">=1.0, <2"
+publisher = "tmuxedo"
+kind = "live-source"
+description = "A moving test picture that echoes input as dots, for tests on any machine without a display or device."
+capabilities = ["live.capture", "live.input"]
+
+[live]
+kinds = ["test"]

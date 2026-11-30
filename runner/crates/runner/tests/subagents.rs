@@ -11,6 +11,10 @@
 //!   arguments (or refuses an unknown role), and a helper whose name is a
 //!   role's carries `roleId`.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, Conn, FakeGateway, H};

@@ -272,13 +272,15 @@ frame (web, app, TUI) and, for `blocked` and `done`, a push.
 | | Linux | macOS |
 |---|---|---|
 | foreground pgid of a shell | `/proc/<pid>/stat` field 8 (`tpgid`) | `proc_pidinfo(PROC_PIDTBSDINFO).e_tpgid` |
-| processes of a group | scan `/proc/*/stat` field 5 (`pgrp`) | `proc_listpids(PROC_PGRP_ONLY, pgid)` |
+| processes of a group | scan `/proc/*/stat` field 5 (`pgrp`) when the foreground group changes and every 30 s; in between, follow it from the last answer: the leader, the shell's children and each member's `/proc/<pid>/task/*/children`, kept while their `pgrp` matches (`foreground_job_cached`) | `proc_listpids(PROC_PGRP_ONLY, pgid)` |
 | short name | `/proc/<pid>/stat` `(comm)` | `pbi_name` (or `pbi_comm`) |
 | argv | `/proc/<pid>/cmdline` | `sysctl(KERN_PROCARGS2)` |
 | cwd | `/proc/<pid>/cwd` | `proc_pidinfo(PROC_PIDVNODEPATHINFO)` |
 | tty | `/proc/<pid>/fd/0` | `devname(e_tdev)` → `/dev/ttysNNN` |
 
 Other platforms compile and return `None` everywhere (identification then relies on hooks and `agent.start`).
+
+The Linux scan reads one `stat` per process on the machine. The runner used to scan for every pane on every detection round (400 ms), so 11 panes on a workstation with ~1,000 processes made ~130,000 reads a second, most of a core (measured 2026-11-26, docs/design/runner-perf-gate.md). Following the group costs a handful of reads a pane. What it can miss until the next full scan: a process that joins the foreground group without descending from its leader, the shell or a member it already knows (not something a shell's job does).
 
 ## 13. Supported agents and their signals
 

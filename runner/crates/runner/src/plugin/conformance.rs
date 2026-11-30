@@ -14,6 +14,9 @@
 //!    generated shim** with the real `tmuxedo-runner hook` against a fake
 //!    runner socket that holds and then allows; the argv the fake received,
 //!    the hook sequence and its output are asserted.
+//!
+//! A live source (`kind = "live-source"`) gets the **live** section
+//! instead of steps 2–4 (super::conformance_live).
 
 use super::manifest::Manifest;
 use super::sign::Files;
@@ -40,7 +43,7 @@ impl Report {
     pub fn ok(&self) -> bool {
         self.checks.iter().all(|c| c.ok)
     }
-    fn push(&mut self, name: impl Into<String>, result: Result<String, String>) {
+    pub(super) fn push(&mut self, name: impl Into<String>, result: Result<String, String>) {
         let (ok, detail) = match result {
             Ok(d) => (true, d),
             Err(d) => (false, d),
@@ -103,6 +106,10 @@ pub fn run(files: &Files, hook_exe: Option<&Path>) -> Report {
             Err(problems.join("; "))
         },
     );
+    if manifest.is_live_source() {
+        super::conformance_live::run(&manifest, &mut r);
+        return r;
+    }
     let plugin = ManifestPlugin::new(manifest);
     let m = plugin.manifest();
     // env.scrub must be what the holder enforces (plugins.md §4 row 17).
@@ -490,7 +497,7 @@ pub fn smoke(
     };
     // Late hooks (a SessionEnd after the exit) get a moment.
     std::thread::sleep(Duration::from_millis(500));
-    if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&sock) {
+    if let Ok(mut s) = crate::platform::connect_local(&sock) {
         let _ = s.write_all(b"{\"id\":\"x\",\"method\":\"__stop\"}\n");
     }
     let hooks = seen.lock().map(|v| v.clone()).unwrap_or_default();
@@ -522,7 +529,7 @@ fn default_timeout() -> u64 {
 /// hold events for a moment and then allowing. Records the native names.
 fn fake_runner(sock: PathBuf, plugin: std::sync::Arc<Manifest>) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind fake runner socket");
+    let listener = crate::platform::bind_local(&sock).expect("bind fake runner socket");
     let out = seen.clone();
     std::thread::spawn(move || {
         let p = ManifestPlugin::new((*plugin).clone());
@@ -619,7 +626,7 @@ fn scripted_cli(plugin: &ManifestPlugin, files: &Files, cfg: &str, hook_exe: &Pa
     };
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     // Unblock the fake runner's accept loop.
-    if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&sock) {
+    if let Ok(mut s) = crate::platform::connect_local(&sock) {
         let _ = s.write_all(b"{\"id\":\"x\",\"method\":\"__stop\"}\n");
     }
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();

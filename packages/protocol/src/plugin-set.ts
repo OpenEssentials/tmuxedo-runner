@@ -269,7 +269,12 @@ export function effectivePlugin(rows: PluginRows, plugin: string, target: Plugin
 // ── the wire: config.pluginSet ───────────────────────────────────────────
 
 export interface PluginSetItem { id: string; kind: PluginSetKind; name: string; version: number; definition: unknown }
-export interface PluginSetEntry { items: string[]; values?: Record<string, unknown> }
+export interface PluginSetEntry {
+  items: string[];
+  values?: Record<string, unknown>;
+  /** Items that are off here but a role names: only a pane started as that role gets them. */
+  roleItems?: string[];
+}
 /** Plugin id → what it gets. */
 export type PluginSetScope = Record<string, PluginSetEntry>;
 /**
@@ -283,8 +288,16 @@ export interface PluginSet { v: 1; items: PluginSetItem[]; machine: PluginSetSco
 const entry = (e: EffectivePlugin): PluginSetEntry => ({ items: e.items, ...(Object.keys(e.values).length ? { values: e.values } : {}) });
 
 /** The set for one machine: `plugins` are the plugin ids web configures, `projectKeys` the user's projects. */
-export function buildPluginSet(rows: PluginRows, opts: { machineId: string; plugins: readonly string[]; projectKeys: readonly string[] }): PluginSet {
-  const scope = (target: PluginTarget): PluginSetScope => Object.fromEntries(opts.plugins.map((p) => [p, entry(effectivePlugin(rows, p, target))]));
+/** An item a role names (its `mcp` and `skills`), by kind and name. */
+export type RoleItemName = { kind: 'mcp' | 'skill'; name: string };
+
+export function buildPluginSet(rows: PluginRows, opts: { machineId: string; plugins: readonly string[]; projectKeys: readonly string[]; roleItems?: readonly RoleItemName[] }): PluginSet {
+  const named = new Set((opts.roleItems ?? []).map((n) => `${n.kind}\n${n.name}`));
+  const withRoleItems = (e: EffectivePlugin): PluginSetEntry => {
+    const off = e.decisions.filter((d) => !d.enabled && !d.shadowedBy && named.has(`${d.kind}\n${d.name}`)).map((d) => d.id);
+    return { ...entry(e), ...(off.length ? { roleItems: off } : {}) };
+  };
+  const scope = (target: PluginTarget): PluginSetScope => Object.fromEntries(opts.plugins.map((p) => [p, withRoleItems(effectivePlugin(rows, p, target))]));
   const machine = scope({ machineId: opts.machineId });
   const same = JSON.stringify(machine);
   const projects: Record<string, PluginSetScope> = {};
@@ -293,7 +306,20 @@ export function buildPluginSet(rows: PluginRows, opts: { machineId: string; plug
     if (JSON.stringify(s) !== same) projects[k] = s;
   }
   const used = new Set<string>();
-  for (const s of [machine, ...Object.values(projects)]) for (const e of Object.values(s)) for (const id of e.items) used.add(id);
+  const scopes = [machine, ...Object.values(projects)];
+  for (const s of scopes) for (const e of Object.values(s)) for (const id of e.items) used.add(id);
+  // What a role only might use goes last, within the limit on items: it never pushes out what is on.
+  for (const s of scopes) {
+    for (const e of Object.values(s)) {
+      if (!e.roleItems) continue;
+      e.roleItems = e.roleItems.filter((id) => {
+        if (!used.has(id) && used.size >= MAX_PLUGIN_SET_ITEMS) return false;
+        used.add(id);
+        return true;
+      });
+      if (!e.roleItems.length) delete e.roleItems;
+    }
+  }
   const items = rows.items.filter((i) => used.has(i.id)).map((i) => ({ id: i.id, kind: i.kind, name: i.name, version: i.version, definition: i.definition }))
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return { v: 1, items, machine, projects };
@@ -305,7 +331,9 @@ function parseScope(v: unknown, known: Set<string>): PluginSetScope {
   for (const [plugin, e] of Object.entries(v)) {
     if (!PLUGIN.test(plugin) || !isObj(e) || !Array.isArray(e.items)) continue;
     const items = [...new Set(e.items.filter((i): i is string => typeof i === 'string' && known.has(i)))];
-    out[plugin] = { items, ...(isObj(e.values) && Object.keys(e.values).length ? { values: e.values } : {}) };
+    const on = new Set(items);
+    const roleItems = Array.isArray(e.roleItems) ? [...new Set(e.roleItems.filter((i): i is string => typeof i === 'string' && known.has(i) && !on.has(i)))] : [];
+    out[plugin] = { items, ...(isObj(e.values) && Object.keys(e.values).length ? { values: e.values } : {}), ...(roleItems.length ? { roleItems } : {}) };
   }
   return out;
 }

@@ -12,7 +12,6 @@
 use crate::plugin::{AgentPlugin, Host, DEFAULT_PLUGIN};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -99,7 +98,7 @@ pub fn run_chat_guard(stdin: &mut impl Read, socket: Option<PathBuf>, chat_id: O
         return deny("tmuxedo's Auto-approve guard runs only in a chat; this call was blocked.");
     };
     let socket = socket.unwrap_or_else(crate::paths::runner_socket);
-    let mut s = match UnixStream::connect(&socket) {
+    let mut s = match crate::platform::connect_local(&socket) {
         Ok(s) => s,
         Err(_) => {
             return deny("tmuxedo could not check this action (the runner did not answer), so Auto-approve blocked it.")
@@ -139,7 +138,7 @@ fn forward(
     event: Value,
     wait: Duration,
 ) -> Option<Value> {
-    let mut s = UnixStream::connect(socket).ok()?;
+    let mut s = crate::platform::connect_local(socket).ok()?;
     s.set_read_timeout(Some(wait)).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
     let req = json!({
@@ -161,7 +160,8 @@ pub fn decision_output(result: &Value) -> String {
     crate::plugin::claude().reply(result)
 }
 
-#[cfg(test)]
+// Unix: the tests talk to the runner over Unix sockets.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

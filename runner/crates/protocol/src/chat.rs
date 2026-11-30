@@ -28,6 +28,24 @@ pub use crate::codec::FLAG_EPHEMERAL;
 pub const FEATURE_CHAT: &str = "chat";
 /// An event is at most this large after masking (bigger fields are cut).
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
+
+/// A chat's own MCP choice (`chat.start {mcp}`): which of the CLI's MCP
+/// servers it keeps, by the names the CLI gives them (`memory`,
+/// `plugin:cortex:cortex`), and whether it gets only those. Kept with the
+/// session, so a resume or wake starts the same way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMcp {
+    #[serde(default)]
+    pub servers: Vec<String>,
+    /// Only `servers`: the CLI's own MCP configuration and the account's
+    /// connectors (claude.ai) are left out.
+    #[serde(default)]
+    pub strict: bool,
+}
+/// At most this many servers in a chat's `mcp.servers`.
+pub const MAX_MCP_SERVERS: usize = 32;
+/// The longest MCP server name.
+pub const MAX_MCP_NAME: usize = 128;
 /// Tool output kept in an event: its head for reads, searches and fetches,
 /// its tail for everything else (`tool.done` `outputKept` says which).
 pub const MAX_TOOL_OUTPUT: usize = 16 * 1024;
@@ -203,6 +221,10 @@ pub struct NeedsItem {
     pub input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The high-risk class (`git_push`, `credentials`, … as needs
+    /// RISK_CLASSES), when `risk` is `high`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_class: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<Question>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +244,48 @@ pub struct FileChange {
     pub tool_id: Option<String>,
 }
 
+/// `agent.ready`: what the agent CLI reported when it started.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentReady {
+    /// The CLI's own version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The CLI's own name for its permission mode (Claude: `default`, `plan`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Where the CLI's credentials came from, in its own words (Claude: `none`, `ANTHROPIC_API_KEY`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<String>,
+    /// Each MCP server and its state at start, at most [`MAX_READY_LIST`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<McpServerState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_count: Option<u64>,
+    /// Helper agents it can start, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
+    /// Its plugins, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<String>>,
+}
+
+/// One MCP server in `agent.ready`. `status`: `connected` | `failed` |
+/// `needs_auth` | `pending` | `disabled`, or another word a later CLI uses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerState {
+    pub name: String,
+    pub status: String,
+}
+
+/// The most entries `agent.ready` carries in each of its lists.
+pub const MAX_READY_LIST: usize = 100;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ChatBody {
@@ -235,6 +299,9 @@ pub enum ChatBody {
         login: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// The chat's MCP choice (`chat.start {mcp}`); absent: the CLI's own servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp: Option<ChatMcp>,
         #[serde(default)]
         features: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,6 +443,11 @@ pub enum ChatBody {
     },
     #[serde(rename = "session.closed", rename_all = "camelCase")]
     SessionClosed { reason: String },
+    /// The agent CLI started and said what it runs with (Claude: `system/init`).
+    /// Every field is optional: another agent CLI may fill fewer. Sent at each
+    /// start of the CLI whose report differs from the last one.
+    #[serde(rename = "agent.ready")]
+    AgentReady(AgentReady),
     /// Something this version cannot show (CLI drift), or the runner's own
     /// note ("output was lost while the runner restarted"): a neutral row.
     #[serde(rename = "notice", rename_all = "camelCase")]
@@ -409,6 +481,7 @@ impl ChatBody {
             ChatBody::SessionMode { .. } => "session.mode",
             ChatBody::SessionHandoff { .. } => "session.handoff",
             ChatBody::SessionClosed { .. } => "session.closed",
+            ChatBody::AgentReady(_) => "agent.ready",
             ChatBody::Notice { .. } => "notice",
         }
     }
@@ -440,6 +513,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "session.handoff",
     "session.closed",
     "notice",
+    "agent.ready",
 ];
 
 /// Parse one event (a CHAT payload line). Junk is `None`, never a panic.

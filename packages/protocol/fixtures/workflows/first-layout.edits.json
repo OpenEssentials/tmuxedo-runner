@@ -1,0 +1,5 @@
+[
+  { "op": "add_step", "fields": { "id": "gate", "kind": "gate", "after": ["only"], "needs_you": "approve", "title": "Done?" } },
+  { "op": "set_layout", "step": "only", "x": 80, "y": 140 },
+  { "op": "set_layout", "step": "gate", "x": 380.5, "y": 140 }
+]

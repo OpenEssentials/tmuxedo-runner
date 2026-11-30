@@ -154,14 +154,16 @@ contexts = ["global", "workspace"]
 [skill]
 form = "cursor-rule"
 
-# Roles and helpers (PLAN Phase 18). Cursor documents `.cursor/agents/<id>.md`,
-# but where tmuxedo may write such a file for one session is not settled (the
-# spike in docs/design/agent-team-builder.md §2.4), and its helper hooks have
-# not been seen firing. Until then a role runs on Cursor as a pane of its own,
-# never as a helper. When the spike lands: `subagents = "native"`,
-# `role_fields = ["purpose", "instructions"]`, `hosts = ["cursor"]`.
+# Roles and helpers (PLAN Phase 18). A `--plugin-dir` plugin carries `agents/`
+# (decision 0003, spike 3, read from the 2026.10.01 bundle): `name`,
+# `description` and the body are Cursor's documented format. Not seen working
+# end to end, which needs a signed-in session, and its helper hooks have not
+# been seen firing, so helpers show no child row. A read-only role also gets
+# `readonly: true`; access stays unlisted until that has been seen to hold.
 [multi_agent]
-subagents = "none"
+subagents = "native"
+role_fields = ["purpose", "instructions"]
+hosts = ["cursor"]
 
 [[ui]]
 key = "sign-in"

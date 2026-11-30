@@ -1,0 +1,113 @@
+{
+  "_": "Setup profiles on the wire (docs/protocol.md \"Setup profiles\", docs/design/setup-profiles.md §7.1). frames: `profile` frames as the gateway sends them; runner: what the runner keeps of each (null = refused whole). Junk entries are dropped, not the frame. statuses: `profile_status` frames as a runner sends them; parsed: what parseProfileStatus keeps (null = dropped). logs: one script run (log, exit, times) and the `profile_log` frames the runner sends for it; parseProfileLog keeps each frame as is. Checked by packages/protocol/test/profiles.test.ts and runner/crates/protocol/tests/profiles.rs.",
+  "frames": [
+    {
+      "name": "full",
+      "frame": {
+        "t": "profile", "v": 1, "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "version": 1764000000000,
+        "doc": {
+          "v": 1,
+          "plugins": { "claude": { "enabled": true }, "cursor": { "enabled": false } },
+          "env": {
+            "NODE_OPTIONS": { "value": "--max-old-space-size=4096" },
+            "NPM_TOKEN": { "secret": "NPM_TOKEN", "to": ["pane", "agent:claude"] },
+            "TEAM": { "value": "core" }
+          },
+          "scripts": [
+            { "id": "install-tools", "name": "Install team tools", "run": "on_change", "shell": "bash", "body": "echo install", "check": "command -v mytool", "secrets": ["INSTALLER_KEY"], "timeoutSec": 600, "platforms": ["linux", "macos"] },
+            { "id": "hello", "name": "Say hello", "run": "every_start", "shell": "sh", "body": "echo hello", "timeoutSec": 30 }
+          ]
+        },
+        "locked": ["env.TEAM", "plugins.claude"],
+        "secrets": { "INSTALLER_KEY": 2, "NPM_TOKEN": 1 }
+      },
+      "runner": {
+        "plugins": { "claude": true, "cursor": false },
+        "env": {
+          "NODE_OPTIONS": { "value": "--max-old-space-size=4096" },
+          "NPM_TOKEN": { "secret": "NPM_TOKEN", "to": ["pane", "agent:claude"] },
+          "TEAM": { "value": "core" }
+        },
+        "scripts": ["install-tools", "hello"],
+        "locked": ["env.TEAM", "plugins.claude"],
+        "secrets": { "INSTALLER_KEY": 2, "NPM_TOKEN": 1 }
+      }
+    },
+    {
+      "name": "junk_entries",
+      "frame": {
+        "t": "profile", "v": 1, "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "version": 2,
+        "doc": {
+          "v": 1,
+          "plugins": { "X": { "enabled": true }, "codex": { "enabled": "yes" }, "letta": { "enabled": false } },
+          "env": { "PATH": { "value": "/evil" }, "TMUXEDO_X": { "value": "1" }, "lower": { "value": "1" }, "MULTI": { "value": "a\nb" }, "OK": { "value": "fine" } },
+          "scripts": [
+            { "id": "a", "name": "A", "run": "sometimes", "shell": "bash", "body": "true", "timeoutSec": 5 },
+            { "id": "b", "name": "B", "run": "once", "shell": "fish", "body": "true", "timeoutSec": 5 },
+            { "id": "c", "name": "C", "run": "once", "shell": "sh", "body": "true", "timeoutSec": 99999 },
+            { "id": "d", "name": "D", "run": "once", "shell": "sh", "body": "true" },
+            { "id": "d", "name": "D again", "run": "once", "shell": "sh", "body": "false" }
+          ]
+        }
+      },
+      "runner": {
+        "plugins": { "letta": false },
+        "env": { "OK": { "value": "fine" } },
+        "scripts": ["d"],
+        "locked": [],
+        "secrets": {}
+      }
+    },
+    { "name": "future_version", "frame": { "t": "profile", "v": 2, "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "version": 3, "doc": { "v": 1 } }, "runner": null },
+    { "name": "bad_hash", "frame": { "t": "profile", "v": 1, "hash": "abc", "version": 3, "doc": { "v": 1 } }, "runner": null },
+    { "name": "no_version", "frame": { "t": "profile", "v": 1, "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "doc": { "v": 1 } }, "runner": null },
+    { "name": "future_doc", "frame": { "t": "profile", "v": 1, "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "version": 3, "doc": { "v": 2 } }, "runner": null }
+  ],
+  "statuses": [
+    {
+      "name": "partial",
+      "raw": {
+        "t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "partial",
+        "steps": [
+          { "entry": "plugins.claude", "result": "ok", "ms": 0 },
+          { "entry": "env.NODE_OPTIONS", "result": "changed", "ms": 0 },
+          { "entry": "env.NPM_TOKEN", "result": "skipped", "ms": 0, "error": "secret references are not delivered to setup profiles by this runner yet" },
+          { "entry": "scripts.hello", "result": "failed", "ms": 12, "error": "exited with 1" }
+        ],
+        "at": 1764000000123
+      },
+      "parsed": {
+        "t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "partial",
+        "steps": [
+          { "entry": "plugins.claude", "result": "ok", "ms": 0 },
+          { "entry": "env.NODE_OPTIONS", "result": "changed", "ms": 0 },
+          { "entry": "env.NPM_TOKEN", "result": "skipped", "ms": 0, "error": "secret references are not delivered to setup profiles by this runner yet" },
+          { "entry": "scripts.hello", "result": "failed", "ms": 12, "error": "exited with 1" }
+        ],
+        "at": 1764000000123
+      }
+    },
+    {
+      "name": "junk_steps",
+      "raw": { "t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "applied", "steps": [{ "entry": "rm -rf", "result": "ok", "ms": 1 }, { "entry": "env.A", "result": "great", "ms": 1 }, { "entry": "env.B", "result": "ok", "ms": -4 }], "at": 5 },
+      "parsed": { "t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "applied", "steps": [{ "entry": "env.B", "result": "ok", "ms": 0 }], "at": 5 }
+    },
+    { "name": "bad_state", "raw": { "t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "done", "steps": [], "at": 5 }, "parsed": null },
+    { "name": "bad_hash", "raw": { "t": "profile_status", "hash": "nope", "state": "applied", "steps": [], "at": 5 }, "parsed": null },
+    {
+      "name": "drift",
+      "raw": {"t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "drift", "steps": [{"entry": "plugins.claude", "result": "ok", "ms": 0}, {"entry": "scripts.hello", "result": "changed", "ms": 1200}], "drift": [{"entry": "plugins.claude", "detail": "turned off on this machine"}, {"entry": "scripts.hello", "detail": "check exited with 1"}], "at": 1764000000000},
+      "parsed": {"t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "drift", "steps": [{"entry": "plugins.claude", "result": "ok", "ms": 0}, {"entry": "scripts.hello", "result": "changed", "ms": 1200}], "drift": [{"entry": "plugins.claude", "detail": "turned off on this machine"}, {"entry": "scripts.hello", "detail": "check exited with 1"}], "at": 1764000000000}
+    }
+  ],
+  "logs": [
+    {
+      "name": "one chunk", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "scriptId": "hello", "runId": "1764000000000-0123abcd", "log": "hello\ntoken ****\ndone\n", "exitCode": 0, "startedAt": 1764000000000, "endedAt": 1764000001200,
+      "frames": [{"t": "profile_log", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "scriptId": "hello", "runId": "1764000000000-0123abcd", "seq": 0, "chunk": "hello\ntoken ****\ndone\n", "end": {"exitCode": 0, "startedAt": 1764000000000, "endedAt": 1764000001200}}]
+    },
+    {
+      "name": "killed, no output", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "scriptId": "hello", "runId": "1764000000000-ffff0000", "log": "", "exitCode": null, "startedAt": 1764000000000, "endedAt": 1764000600000,
+      "frames": [{"t": "profile_log", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "scriptId": "hello", "runId": "1764000000000-ffff0000", "seq": 0, "chunk": "", "end": {"exitCode": null, "startedAt": 1764000000000, "endedAt": 1764000600000}}]
+    }
+  ]
+}

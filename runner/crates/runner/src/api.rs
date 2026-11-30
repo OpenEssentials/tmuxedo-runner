@@ -51,6 +51,11 @@ pub struct LocalReply {
 pub enum ReplyTo {
     Local(oneshot::Sender<LocalReply>),
     Gateway(String),
+    /// A headless task's artifact being collected (crate::task): the answer goes back to the task.
+    Task {
+        task_id: String,
+        path: String,
+    },
 }
 
 pub enum WaitKind {
@@ -126,6 +131,7 @@ pub fn respond(reply: ReplyTo, result: ApiResult, d: &mut Daemon) {
             }
             d.try_send_text(text);
         }
+        ReplyTo::Task { task_id, path } => d.task_artifact_done(&task_id, &path, result),
     }
 }
 
@@ -138,6 +144,20 @@ pub const READ_MAX_BYTES: usize = 512 * 1024;
 pub const HISTORY_PAGE_LINES: usize = 2_000;
 /// The largest text frame sent to the gateway (its `maxPayload` is 1 MiB).
 pub const GW_FRAME_MAX: usize = 1024 * 1024 - 1024;
+
+/// The fields `layout.arrange` reads. Any other is refused `unknown_field`
+/// with its name (docs/api.md), so a caller built for a newer runner is told.
+pub const LAYOUT_ARRANGE_FIELDS: &[&str] = &[
+    "tab_id",
+    "root",
+    "pattern",
+    "extras",
+    "area",
+    "focus",
+    "dry_run",
+    "expect_rev",
+    "gather",
+];
 
 /// Bytes `c` takes inside a JSON string.
 fn json_len(c: char) -> usize {
@@ -204,6 +224,36 @@ fn env_param(p: &Value) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+/// `workspace.create`'s `program`: the root pane's own process instead of the
+/// login shell, as an argument vector (the local socket only, see `request`).
+/// `null` or absent: the default shell.
+pub(crate) fn program_param(p: &Value) -> Result<Option<Vec<String>>, ApiErr> {
+    let v = &p["program"];
+    if v.is_null() {
+        return Ok(None);
+    }
+    let bad = || {
+        err(
+            "invalid_params",
+            "program must be a list of 1 to 64 strings, the first naming a program",
+        )
+    };
+    let list = v.as_array().filter(|l| (1..=64).contains(&l.len())).ok_or_else(bad)?;
+    let argv: Vec<String> = list
+        .iter()
+        .map(|a| {
+            a.as_str()
+                .filter(|a| a.len() <= 4096 && !a.contains('\0'))
+                .map(str::to_owned)
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(bad)?;
+    if argv[0].trim().is_empty() {
+        return Err(bad());
+    }
+    Ok(Some(argv))
+}
+
 fn aggregate(statuses: impl Iterator<Item = AgentStatus>) -> AgentStatus {
     let rank = |s: &AgentStatus| match s {
         AgentStatus::Blocked => 4,
@@ -254,6 +304,9 @@ impl Daemon {
             "state_labels": meta.state_labels,
             "tokens": meta.tokens,
         });
+        if let Some(w) = rec.and_then(|r| r.pane.workflow.as_ref()) {
+            v["workflow"] = json!(w);
+        }
         if let (Some(sid), Some(k)) = (meta.session_id.as_deref(), kind.as_deref().or(meta.kind.as_deref())) {
             v["agent_session"] = json!({ "source": "tmuxedo", "agent": k, "kind": "id", "value": sid });
         }
@@ -338,11 +391,18 @@ impl Daemon {
     fn read_result(&mut self, id: &str, source: &str, format: &str, lines: Option<usize>) -> ApiResult {
         let lines = lines.map(|n| n.min(READ_MAX_LINES));
         let (ws, tab) = self.state.workspace_of(id).unwrap_or_default();
+        let from_transcript = if source == "transcript" {
+            Some(self.transcript_text(id, lines)?)
+        } else {
+            None
+        };
         let rt = self
             .panes
             .get_mut(id)
             .ok_or_else(|| err("pane_not_found", format!("pane {id} is not running")))?;
-        let (text, truncated) = if source == "visible" && format == "ansi" {
+        let (text, truncated) = if let Some(t) = from_transcript {
+            t
+        } else if source == "visible" && format == "ansi" {
             (
                 String::from_utf8_lossy(&rt.emu.screen().contents_formatted()).into_owned(),
                 false,
@@ -356,9 +416,50 @@ impl Daemon {
         let source = source.replace('-', "_");
         Ok(json!({
             "pane_id": id, "workspace_id": ws, "tab_id": tab,
-            "source": source, "format": if format == "ansi" { "ansi" } else { "text" },
+            "source": source, "format": if format == "ansi" && source != "transcript" { "ansi" } else { "text" },
             "text": text, "revision": rt.end(), "truncated": truncated,
         }))
+    }
+
+    /// `pane.read` / `agent.read` source `transcript`: the conversation from the transcript
+    /// file the pane's agent reported (a hook, or `pane.report_agent_session`), as plain lines
+    /// ([`crate::chat::transcript::text`]); the newest `lines` of it. Only a plugin whose chat
+    /// reads `claude-jsonl`, and only that session's own file (`transcript::valid_path`, never
+    /// through a symlink, its newest 4 MiB). Controls stripped and secrets masked like a chat's
+    /// events, since the file never passed the terminal's masker.
+    fn transcript_text(&self, id: &str, lines: Option<usize>) -> Result<(String, bool), ApiErr> {
+        use crate::chat::{mask, transcript};
+        let none = || {
+            err(
+                "not_supported",
+                format!("pane {id}: its agent has reported no transcript this runner can read"),
+            )
+        };
+        let meta = self.state.pane(id).map(|r| r.meta.clone()).ok_or_else(none)?;
+        let reads = meta
+            .kind
+            .as_deref()
+            .and_then(|k| self.plugins.by_label(k))
+            .and_then(|p| {
+                p.manifest()
+                    .chat
+                    .as_ref()
+                    .map(|c| c.transcript == transcript::CLAUDE_JSONL)
+            })
+            .unwrap_or(false);
+        let (Some(sid), Some(path)) = (meta.session_id.as_deref(), meta.session_path.as_deref()) else {
+            return Err(none());
+        };
+        if !reads || !transcript::valid_path(path, sid) {
+            return Err(none());
+        }
+        let (bytes, _, skipped) = transcript::read_from(path, 0).ok_or_else(none)?;
+        let mut masker = mask::Masker::default();
+        masker.machine = self.secrets.shared();
+        let text = masker.text(&mask::strip_controls(&transcript::text(&bytes)));
+        let all: Vec<&str> = text.lines().collect();
+        let skip = all.len().saturating_sub(lines.unwrap_or(1000));
+        Ok((all[skip..].join("\n"), skipped || skip > 0))
     }
 
     /// `pane.read` source `history` (decision 0009): the lines before index
@@ -412,7 +513,7 @@ impl Daemon {
 
     // ── targets ───────────────────────────────────────────────────────────
 
-    fn pane_target(&self, p: &Value, key: &str) -> Result<String, ApiErr> {
+    pub(crate) fn pane_target(&self, p: &Value, key: &str) -> Result<String, ApiErr> {
         let id = s(p, key)
             .map(str::to_owned)
             .or_else(|| self.state.focused_pane().map(|p| p.pane.id.clone()))
@@ -424,7 +525,7 @@ impl Daemon {
     }
 
     /// Agent targets: a unique agent name, or a pane id hosting an agent.
-    fn agent_target(&self, p: &Value) -> Result<String, ApiErr> {
+    pub(crate) fn agent_target(&self, p: &Value) -> Result<String, ApiErr> {
         let t = req_str(p, "target")?;
         if self.state.pane(t).is_some() {
             return Ok(t.to_string());
@@ -496,8 +597,36 @@ impl Daemon {
 
     pub(crate) async fn request(&mut self, method: &str, params: Value, reply: ReplyTo) {
         let params = if params.is_null() { json!({}) } else { params };
+        if method == "workspace.create" && !params["program"].is_null() && !matches!(reply, ReplyTo::Local(_)) {
+            // A program is the local caller's own choice of shell (the Windows
+            // app's "new session" sheet); over the gateway it would be a command
+            // run without the terminal class's checks.
+            return respond(
+                reply,
+                Err(err("forbidden", "program is accepted on the local socket only")),
+                self,
+            );
+        }
         if method == tmuxedo_protocol::wake::WOL_SEND_METHOD {
             return self.wol_send(&params, reply);
+        }
+        if method == crate::session_limit::METHOD_SESSIONS {
+            let v = self.session_report().json();
+            return respond(reply, Ok(v), self);
+        }
+        if method == crate::session_limit::METHOD_SET {
+            // The local socket answers it before it gets here (daemon::on_local).
+            return respond(
+                reply,
+                Err(err(
+                    "forbidden",
+                    "the machine's own session limit is set at the machine (tmuxedo config set max-sessions); change the website's in the machine's settings",
+                )),
+                self,
+            );
+        }
+        if crate::device_lease::METHODS.contains(&method) {
+            return self.devices_request(method, &params, reply);
         }
         if crate::chat::METHODS.contains(&method) {
             return self.chat_request(method, &params, reply).await;
@@ -532,12 +661,18 @@ impl Daemon {
         if tmuxedo_protocol::replay::is_replay_method(method) {
             return self.replay_request(method, &params, reply);
         }
+        if crate::background::METHODS.contains(&method) {
+            return self.background_request(method, &params, reply).await;
+        }
         if crate::usage::METHODS.contains(&method) {
             let v = self.usage_list();
             return respond(reply, Ok(v), self);
         }
         if crate::needs::METHODS.contains(&method) {
             return self.needs_request(method, &params, reply).await;
+        }
+        if crate::profile_status::METHODS.contains(&method) {
+            return self.profile_request(&params, reply).await;
         }
         if crate::queued::METHODS.contains(&method) {
             return self.queued_request(method, &params, reply).await;
@@ -566,7 +701,7 @@ impl Daemon {
                         stream: Some(srx),
                     });
                 }
-                r @ ReplyTo::Gateway(_) => respond(
+                r => respond(
                     r,
                     Err(err(
                         "not_supported",
@@ -583,6 +718,41 @@ impl Daemon {
             Ok(o) => o,
             Err(e) => Outcome::Now(Err(e)),
         }
+    }
+
+    /// A method that answers at once, called from inside the runner.
+    pub(crate) async fn call_now(&mut self, method: &str, p: &Value) -> ApiResult {
+        match Box::pin(self.dispatch_inner(method, p)).await? {
+            Outcome::Now(r) => r,
+            _ => Err(err("internal", format!("{method} doesn't answer at once"))),
+        }
+    }
+
+    /// Type an agent's start line into a pane's shell, and note who the pane now is.
+    pub(crate) async fn type_agent_line(
+        &mut self,
+        id: &str,
+        agent: tmuxedo_detect::Agent,
+        argv: &[String],
+        name: String,
+    ) -> Result<(), ApiErr> {
+        let hid = self.hid(id)?;
+        // Every agent typed into a pane (agent.start, a team's step) meets the machine's
+        // session limit; the slot is reserved until the agent shows (crate::session_limit).
+        self.session_gate(&crate::session_limit::pane_key(id))?;
+        let line = argv.iter().map(|a| shell_word(a)).collect::<Vec<_>>().join(" ");
+        self.holder.input(&hid, format!("{line}\r").as_bytes());
+        if let Some(rec) = self.state.pane_mut(id) {
+            rec.meta.name = Some(name);
+            rec.meta.kind = Some(agent.id().to_string());
+        }
+        if let Some(rt) = self.panes.get_mut(id) {
+            rt.track.reported_kind = Some(agent.id().to_string());
+        }
+        self.agent_update(id, true).await;
+        self.dirty_persist();
+        self.sessions_sync().await;
+        Ok(())
     }
 
     async fn dispatch_inner(&mut self, method: &str, p: &Value) -> Result<Outcome, ApiErr> {
@@ -611,7 +781,10 @@ impl Daemon {
                 if !std::path::Path::new(&cwd).is_dir() {
                     return Err(err("invalid_cwd", format!("{cwd} is not a directory")));
                 }
-                let argv = self.default_argv();
+                let argv = match program_param(p)? {
+                    Some(argv) => argv,
+                    None => self.default_argv(),
+                };
                 let (ws, tab, pane) =
                     self.state
                         .create_workspace(&cwd, s(p, "label").map(str::to_owned), argv, env_param(p));
@@ -1193,17 +1366,7 @@ impl Daemon {
                         .iter()
                         .filter_map(|a| a.as_str().map(str::to_owned)),
                 );
-                let hid = self.hid(&id)?;
-                let line = argv.iter().map(|a| shell_word(a)).collect::<Vec<_>>().join(" ");
-                self.holder.input(&hid, format!("{line}\r").as_bytes());
-                let rec = self.state.pane_mut(&id).expect("checked");
-                rec.meta.name = Some(name);
-                rec.meta.kind = Some(agent.id().to_string());
-                if let Some(rt) = self.panes.get_mut(&id) {
-                    rt.track.reported_kind = Some(agent.id().to_string());
-                }
-                self.agent_update(&id, true).await;
-                self.dirty_persist();
+                self.type_agent_line(&id, agent, &argv, name).await?;
                 let mut out = json!({ "type": "agent_started", "agent": self.agent_info(&id), "argv": argv });
                 if let Some(info) = role {
                     out["role"] = info;
@@ -1284,6 +1447,9 @@ impl Daemon {
             "worktree.list" | "worktree.create" | "worktree.open" | "worktree.remove" => {
                 Ok(Outcome::Now(self.worktree_method(method, p).await))
             }
+            "workflow.plan" => Ok(Outcome::Now(self.workflow_plan(p))),
+            "workflow.start" | "workflow.list" | "workflow.get" | "workflow.cancel" | "workflow.repo_list"
+            | "workflow.approve" => Ok(Outcome::Now(self.workflow_request(method, p).await)),
 
             // Plugins (crate::plugin_api): the local socket answers them in
             // daemon::on_local; over the gateway web classifies them
@@ -1294,6 +1460,34 @@ impl Daemon {
             }
             "plugin.action.list" | "plugin.action.invoke" | "plugin.log.list" => {
                 Ok(Outcome::Now(self.plugin_request(method, p).await))
+            }
+            // Live view (crate::live). Over the gateway, which holds the
+            // grant rule (owner; control needs a step-up ticket).
+            "live.sources" => now(self.live.sources()),
+            "live.open" | "live.input" | "live.control" | "live.agents" | "live.keyframe" | "live.adapt"
+            | "live.action" | "live.close" => {
+                let at = std::time::Instant::now();
+                let r = match method {
+                    "live.open" => self.live.open(p, at),
+                    // A viewer could not decode: the next picture is a key frame.
+                    "live.keyframe" => self.live.keyframe(p, at),
+                    // The viewer's picture size and lag (crate::live_adapt).
+                    "live.adapt" => self.live.adapt(p, at),
+                    "live.input" => self.live.input(p, at),
+                    // A device action (Home, Open URL, …; crate::live_devices).
+                    "live.action" => self.live.action(p),
+                    "live.control" => self.live.control(p),
+                    // Let agents control this (the Live tools, crate::live_tools).
+                    "live.agents" => self.live.set_agents(p),
+                    _ => self.live.close(p),
+                };
+                let v = r.map_err(|(code, msg)| err(code, msg))?;
+                if method == "live.close" {
+                    if let Some(id) = v["stream"].as_str() {
+                        self.live_end(id, "closed");
+                    }
+                }
+                now(v)
             }
             m => Err(err("unknown_method", format!("unknown method: {m}"))),
         }
@@ -1446,7 +1640,23 @@ impl Daemon {
         use crate::arrange;
         let bad = |m: &str| err("invalid_params", m);
         let present = |k: &str| p.get(k).filter(|v| !v.is_null());
+        // A field this runner does not know is refused by name, so a client
+        // built for a newer runner fails loudly instead of getting the old
+        // behaviour (`gather` arrived with the `tab_merge` feature).
+        if let Some(o) = p.as_object() {
+            if let Some(k) = o.keys().find(|k| !LAYOUT_ARRANGE_FIELDS.contains(&k.as_str())) {
+                return Err(err(
+                    "unknown_field",
+                    format!("layout.arrange does not know the field {k}"),
+                ));
+            }
+        }
         let tab = self.tab_target(p)?;
+        let machine = match present("gather").map(|v| v.as_str()) {
+            None | Some(Some("workspace")) => false,
+            Some(Some("machine")) => true,
+            Some(_) => return Err(bad("gather must be workspace or machine")),
+        };
         let new_tab = match present("extras").map(|v| v.as_str()) {
             None | Some(Some("refuse")) => false,
             Some(Some("new_tab")) => true,
@@ -1527,7 +1737,7 @@ impl Daemon {
         let extras_layout = arrange::extras_layout(&extras, area);
         // On a copy: a refusal part-way cannot leave half an arrangement.
         let mut next = self.state.clone();
-        let done = next.arrange_tab(&tab, layout, &extras, extras_layout, focus, used)?;
+        let done = next.arrange_tab_gathering(&tab, layout, &extras, extras_layout, focus, used, machine)?;
         let before = std::mem::replace(&mut self.state, next);
         let mut result = json!({
             "type": "layout_arrange",
@@ -1555,6 +1765,12 @@ impl Daemon {
         }
         for (t, w) in &done.closed.tabs {
             self.emit(Event::new("tab_closed", json!({ "tab_id": t, "workspace_id": w })));
+        }
+        for w in &done.closed.workspaces {
+            self.emit(Event::new(
+                "workspace_closed",
+                json!({ "workspace_id": w, "workspace": null }),
+            ));
         }
         self.commit_topology().await;
         result["undo"] = json!({ "root": undo_root, "rev": self.state.rev });
@@ -1758,6 +1974,7 @@ impl Daemon {
                         exited: None,
                         agent: None,
                         label: crate::topology::clean_label(s(node, "label").map(str::to_owned)),
+                        workflow: None,
                     },
                     argv: cmd.unwrap_or_else(|| argv.to_vec()),
                     gen: 1,
@@ -1999,13 +2216,44 @@ impl Daemon {
             .projects
             .project_for(std::path::Path::new(&cwd), &self.delivery.machine, &keys);
         let e = set.find(project.as_deref(), want).ok_or_else(unknown)?;
-        if !crate::role_launch::runs_on(&e.role, plugin) {
+        let (args, mut info) = self.role_launch_in(&set, project.as_deref(), plugin, &e.role)?;
+        info["ref"] = json!(e.r#ref);
+        info["version"] = json!(e.version);
+        Ok((args, info))
+    }
+
+    /// The arguments of `role` on a pane, with `set` as the roles around it: the
+    /// machine's own, or what a run kept (crate::workflow).
+    pub(crate) fn role_launch_in(
+        &self,
+        set: &tmuxedo_protocol::role_set::RoleSet,
+        project: Option<&str>,
+        plugin: &str,
+        role: &tmuxedo_protocol::roles::Role,
+    ) -> Result<(Vec<String>, Value), ApiErr> {
+        if !crate::role_launch::runs_on(role, plugin) {
             return Err(err(
                 "role_cli_mismatch",
-                format!("Role {:?} is written for {}, not {plugin}.", e.role.id, e.role.cli),
+                format!("Role {:?} is written for {}, not {plugin}.", role.id, role.cli),
             ));
         }
-        let l = crate::role_launch::pane_launch(plugin, &e.role, &self.opts.state_dir.join("roles"));
+        let dir = self.opts.state_dir.join("roles");
+        let mut l = crate::role_launch::pane_launch(plugin, role, &dir);
+        let items = crate::plugin_set::load(&self.opts.state_dir);
+        let multi_agent = self.plugins.get(plugin).and_then(|p| p.manifest().multi_agent.clone());
+        let at = crate::role_launch::PaneScope {
+            roles: set,
+            project,
+            items: items.as_ref(),
+            multi_agent: multi_agent.as_ref(),
+            exe: &self.opts.hook_exe,
+        };
+        crate::role_launch::add_scope(&mut l, plugin, role, &at, &dir).map_err(|m| {
+            err(
+                "role_unavailable",
+                format!("What the role needs could not be written: {m}"),
+            )
+        })?;
         if let Some((path, text)) = &l.file {
             crate::config::write_private(path, text.as_bytes()).map_err(|m| {
                 err(
@@ -2015,7 +2263,7 @@ impl Daemon {
             })?;
         }
         let info = json!({
-            "id": e.role.id, "ref": e.r#ref, "version": e.version,
+            "id": role.id,
             "applied": l.applied, "notApplied": l.not_applied,
         });
         Ok((l.args, info))

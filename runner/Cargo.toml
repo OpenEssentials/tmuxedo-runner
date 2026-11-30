@@ -8,6 +8,9 @@ members = [
     "crates/schema",
     "crates/schema-wasm",
     "crates/runner",
+    "crates/shim",
+    "crates/helper",
+    "crates/perf",
 ]
 
 [workspace.package]
@@ -22,6 +25,7 @@ tmuxedo-emu = { path = "crates/emu" }
 tmuxedo-holder = { path = "crates/holder" }
 tmuxedo-detect = { path = "crates/detect" }
 tmuxedo-schema = { path = "crates/schema" }
+tmuxedo-shim = { path = "crates/shim" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 vt100 = "0.16"
@@ -42,6 +46,15 @@ base64 = "0.22"
 getrandom = "0.2"
 tempfile = "3"
 qrcode = { version = "0.14", default-features = false }
+
+# The perf gate (crates/perf): release code generation without the slow
+# whole-program steps, so CI builds it in a few minutes.
+[profile.perf]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
+debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3

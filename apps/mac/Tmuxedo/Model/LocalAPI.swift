@@ -107,9 +107,19 @@ struct LocalAPI {
         }
     }
 
+    /// The owner's "since you were away" counts across their machines (`away.summary`,
+    /// docs/protocol.md "Away summary"); nil when the runner cannot get it (offline, older runner).
+    struct AwaySummary: Equatable {
+        let hasNews: Bool
+        let finished: Int
+        let needsYou: Int
+        let failed: Int
+    }
+
     struct Snapshot: Equatable {
         var workspaces: [Workspace] = []
         var agents: [Agent] = []
+        var away: AwaySummary? = nil
         var needsYou: [Agent] { agents.filter { $0.status == .blocked } }
         static let empty = Snapshot()
     }
@@ -132,8 +142,19 @@ struct LocalAPI {
         }
     }
 
+    static func parseAway(_ r: [String: Any]) -> AwaySummary? {
+        guard r["type"] as? String == "away_summary", r["window"] is [String: Any] else { return nil }
+        let counts = r["counts"] as? [String: Any] ?? [:]
+        return AwaySummary(hasNews: r["hasNews"] as? Bool ?? false,
+                           finished: counts["finished"] as? Int ?? 0,
+                           needsYou: counts["needs_you"] as? Int ?? 0,
+                           failed: counts["failed"] as? Int ?? 0)
+    }
+
     func snapshot() throws -> Snapshot {
         Snapshot(workspaces: Self.parseWorkspaces(try call("workspace.list")),
-                 agents: Self.parseAgents(try call("agent.list")))
+                 agents: Self.parseAgents(try call("agent.list")),
+                 // Optional: any refusal (offline, an older runner) leaves the local counts.
+                 away: (try? call("away.summary", timeout: 9)).flatMap(Self.parseAway))
     }
 }

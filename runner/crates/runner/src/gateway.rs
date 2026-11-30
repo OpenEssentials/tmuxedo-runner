@@ -65,6 +65,8 @@ pub struct GatewayOptions {
     /// The files worker: upload chunks (`file_put`, FILE frames) go straight there,
     /// waiting when it is full so the gateway feels the disk's pace (crate::files::worker).
     pub files: Option<mpsc::Sender<crate::files::worker::Msg>>,
+    /// The live preview worker (crate::preview): its frames go there directly; None = previews off.
+    pub preview: Option<mpsc::Sender<crate::preview::Msg>>,
 }
 
 /// The token's public lookup half (`tmr.<lookup>.<secret>`), which the proof names.
@@ -250,8 +252,11 @@ async fn connect_once(opts: &GatewayOptions, tx: &mpsc::Sender<GwEvent>) -> Resu
         out: out_tx,
         reset: reset.clone(),
     };
-    if tx.send(GwEvent::Connected(link)).await.is_err() {
+    if tx.send(GwEvent::Connected(link.clone())).await.is_err() {
         return Ok(End::DaemonGone);
+    }
+    if let Some(p) = &opts.preview {
+        let _ = p.send(crate::preview::Msg::Link(Some(link.out.clone()))).await;
     }
 
     // Writer: control lane first, then daemon frames, plus the heartbeat.
@@ -310,6 +315,17 @@ async fn connect_once(opts: &GatewayOptions, tx: &mpsc::Sender<GwEvent>) -> Resu
                         continue;
                     }
                     // Upload control frames go to the files worker, in socket order with their bytes.
+                    if let Some(p) = opts.preview.as_ref().filter(|_| t.contains("\"preview_")) {
+                        if let Some(c) = tmuxedo_protocol::preview::PreviewCtl::parse(&t) {
+                            if p.send(crate::preview::Msg::Ctl(c)).await.is_err() {
+                                return End::DaemonGone;
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(p) = opts.preview.as_ref().filter(|_| t.starts_with("{\"t\":\"welcome\"")) {
+                        let _ = p.send(crate::preview::Msg::Welcomed).await;
+                    }
                     if let Some(files) = opts.files.as_ref().filter(|_| t.contains("\"file_put")) {
                         if let Some(c) = tmuxedo_protocol::files::FileCtl::parse(&t) {
                             if files.send(crate::files::worker::Msg::Ctl(c)).await.is_err() {
@@ -336,6 +352,15 @@ async fn connect_once(opts: &GatewayOptions, tx: &mpsc::Sender<GwEvent>) -> Resu
                     }
                 }
                 Some(Ok(Message::Binary(b))) => {
+                    if tmuxedo_protocol::preview::is_preview_frame(&b) {
+                        if let (Some(p), Some(f)) = (&opts.preview, tmuxedo_protocol::preview::PreviewFrame::decode(&b))
+                        {
+                            if p.send(crate::preview::Msg::Data(f)).await.is_err() {
+                                return End::DaemonGone;
+                            }
+                        }
+                        continue;
+                    }
                     if tmuxedo_protocol::files::is_file_frame(&b) {
                         if let (Some(files), Some(f)) = (&opts.files, tmuxedo_protocol::files::FileFrame::decode(&b)) {
                             if files.send(crate::files::worker::Msg::Data(f)).await.is_err() {
@@ -364,11 +389,15 @@ async fn connect_once(opts: &GatewayOptions, tx: &mpsc::Sender<GwEvent>) -> Resu
 
     // Whichever ends first ends the connection (the other is dropped, which
     // closes the socket).
-    Ok(tokio::select! {
+    let end = tokio::select! {
         e = writer => e,
         e = reader => e,
         _ = reset.notified() => End::Closed(None, "outbound queue stalled".into()),
-    })
+    };
+    if let Some(p) = &opts.preview {
+        let _ = p.send(crate::preview::Msg::Link(None)).await;
+    }
+    Ok(end)
 }
 
 /// A close frame with the given code (used for orderly shutdown).

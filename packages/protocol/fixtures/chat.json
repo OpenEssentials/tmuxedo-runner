@@ -482,6 +482,42 @@
       "toolId": "toolu_18",
       "status": "failed",
       "exitCode": -1
+    },
+    {
+      "seq": 36,
+      "at": "2026-10-07T08:00:00.000Z",
+      "sessionId": "c-fixture0001",
+      "turnId": "t1",
+      "type": "agent.ready",
+      "version": "2.1.3",
+      "model": "claude-opus-4-5",
+      "permissionMode": "default",
+      "cwd": "/home/u/work",
+      "keySource": "none",
+      "mcp": [
+        {
+          "name": "tracker",
+          "status": "connected"
+        },
+        {
+          "name": "docs",
+          "status": "needs_auth"
+        }
+      ],
+      "toolsCount": 18,
+      "agents": [
+        "general-purpose"
+      ],
+      "plugins": [
+        "notes"
+      ]
+    },
+    {
+      "seq": 37,
+      "at": "2026-10-07T08:00:00.000Z",
+      "sessionId": "c-fixture0001",
+      "turnId": "t1",
+      "type": "agent.ready"
     }
   ],
   "invalidEvents": [
@@ -523,6 +559,22 @@
     }
   ],
   "invalidOptional": [
+    {
+      "name": "ready-mcp-a-string",
+      "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.ready\",\"mcp\":\"tracker\"}"
+    },
+    {
+      "name": "ready-mcp-without-status",
+      "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.ready\",\"mcp\":[{\"name\":\"tracker\"}]}"
+    },
+    {
+      "name": "ready-tools-count-negative",
+      "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.ready\",\"toolsCount\":-1}"
+    },
+    {
+      "name": "ready-agents-not-strings",
+      "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.ready\",\"agents\":[1]}"
+    },
     {
       "name": "thought-duration-a-string",
       "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"thought.done\",\"text\":\"x\",\"durationMs\":\"6200\"}"

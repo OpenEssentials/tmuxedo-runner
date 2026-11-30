@@ -79,6 +79,7 @@ pub enum Pick {
     AllKeys,
     AgentSettings,
     Files,
+    Runs,
     Wake,
     Search,
 }
@@ -236,6 +237,7 @@ pub fn groups(km: &Keymap, c: &Ctx, sheet: bool) -> Vec<Group> {
     view.extend(own("S", "agent settings", Pick::AgentSettings, None));
     view.extend(own("/", "search everything", Pick::Search, None));
     view.extend(own("F", "files", Pick::Files, None));
+    view.extend(own("T", "team runs", Pick::Runs, None));
     view.push(act(A::OpenPalette));
     view.extend(own(
         "W",

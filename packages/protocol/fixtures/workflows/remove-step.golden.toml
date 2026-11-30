@@ -1,0 +1,45 @@
+name = "Remove a step" # the middle one goes
+
+# First.
+[[step]]
+id = "plan"
+agent = { plugin = "claude" }
+prompt = "Plan it."
+
+# Third: a list that loses its first name.
+[[step]]
+id = "review"
+agent = { plugin = "claude" }
+after = ["plan"] # order kept
+prompt = "Review it."
+
+# Fourth: written as one name.
+[[step]]
+id = "tidy"
+agent = { plugin = "claude" }
+after = "plan"
+prompt = "Tidy up."
+
+# Fifth: a long list, with a comment inside.
+[[step]]
+id = "report"
+agent = { plugin = "claude" }
+after = [
+  "review", # read this first
+  "tidy", "plan",
+]
+prompt = "Report."
+keep_me = true
+
+# Sixth: the name that goes is the last in the list.
+[[step]]
+id = "archive"
+agent = { plugin = "claude" }
+after = [
+  "tidy", "plan", # stays, with this comment
+]
+prompt = "Archive."
+
+[layout]
+plan = [0, 0]
+review = [200, 0]

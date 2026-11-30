@@ -11,9 +11,9 @@
 //! killed with its process group; a remote one gets a name lookup and a TCP
 //! connect (no request, nothing sent).
 
+use crate::platform::CommandExt;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -202,10 +202,8 @@ pub fn test_stdio(
         let tools = answer(&rx, 2, deadline)?;
         Ok((info, tools))
     })();
-    // SAFETY: kill(2) on the process group this child leads.
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-    }
+    // The process group this child leads.
+    crate::platform::signal(-pid, crate::platform::sig::SIGKILL);
     let _ = child.kill();
     let _ = child.wait();
     let _ = err_reader.join();

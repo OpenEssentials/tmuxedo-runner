@@ -273,7 +273,11 @@ final class SystemMonitor: ObservableObject {
         } else if !working, let last = workSpans.last, last.end == nil {
             workSpans[workSpans.count - 1] = WorkSpan(id: last.id, start: last.start, end: now)
         }
-        if let oldest = samples.first?.at { workSpans.removeAll { ($0.end ?? now) < oldest } }
+        // Mutating a @Published array publishes even when nothing is removed: check first,
+        // so an idle tick publishes the sample and nothing else.
+        if let oldest = samples.first?.at, workSpans.contains(where: { ($0.end ?? now) < oldest }) {
+            workSpans.removeAll { ($0.end ?? now) < oldest }
+        }
     }
 
     func append(_ s: SystemSample) {

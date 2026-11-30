@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use tmuxedo_protocol::chat::{
-    Attachment, ChatBody, Diff, FileChange, Location, NeedsItem, PlanEntry, Question, QuestionOption,
-    MAX_TOOL_ATTACHMENTS, MAX_TOOL_NAME, MAX_TOOL_OUTPUT, MAX_TOOL_SUBJECT,
+    AgentReady, Attachment, ChatBody, Diff, FileChange, Location, McpServerState, NeedsItem, PlanEntry, Question,
+    QuestionOption, MAX_READY_LIST, MAX_TOOL_ATTACHMENTS, MAX_TOOL_NAME, MAX_TOOL_OUTPUT, MAX_TOOL_SUBJECT,
 };
 
 /// One translated event and the sub-agent it belongs to.
@@ -63,9 +63,14 @@ pub struct TState {
     #[serde(default)]
     pub edits: BTreeMap<String, (String, bool)>,
     /// API retries in this turn: only the first is shown (the real CLI retries
-    /// an authentication failure ten times over three minutes).
+    /// an authentication failure ten times over three minutes). All are
+    /// counted, and `turn.done` carries the count as `usage.retryCount`.
     #[serde(default)]
     pub retries: u32,
+    /// The newest [`MAX_TURN_RETRIES`] retries of this turn, as `turn.done`
+    /// carries them in `usage.retries`: `{attempt, delayMs?, status?, error}`.
+    #[serde(default)]
+    pub retry_log: Vec<Value>,
     /// More about the calls in `tools`: what was asked (a fingerprint) and
     /// which helper asked. A separate map, so a state written before it
     /// existed still loads.
@@ -80,6 +85,14 @@ pub struct TState {
     /// How long each finished thinking block of the streamed message took, in order.
     #[serde(default)]
     pub thought_ms: Vec<u64>,
+    /// [`fingerprint`] of the last `agent.ready` sent: a CLI start that
+    /// reports the same is not sent again.
+    #[serde(default)]
+    pub ready: Option<String>,
+    /// MCP servers already reported unusable (name → status), so a restart
+    /// that finds them the same says nothing new.
+    #[serde(default)]
+    pub mcp_told: BTreeMap<String, String>,
     /// The host's clock for the line being translated (milliseconds): the
     /// translator stays pure, so the host sets it before [`TState::line`].
     #[serde(skip)]
@@ -146,6 +159,9 @@ pub fn fingerprint(v: &Value) -> String {
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
+
+/// How many of a turn's API retries `turn.done` lists (the newest; `retryCount` counts them all).
+pub const MAX_TURN_RETRIES: usize = 20;
 
 /// Cut a string to `max` bytes on a char boundary (keeping the head).
 pub fn cut(t: &str, max: usize) -> String {
@@ -428,6 +444,26 @@ impl TState {
             "result" => self.result(v),
             // Other documented lines this view does not show.
             "rate_limit_event" | "keep_alive" | "control_response" | "control_request" => vec![],
+            // Newer CLIs (2.1.x): a long tool's heartbeat, a recap of tool calls the
+            // chat already shows, a suggested next prompt, and control-protocol
+            // bookkeeping. Nothing to show; never "can't show".
+            "tool_progress"
+            | "tool_use_summary"
+            | "prompt_suggestion"
+            | "control_cancel_request"
+            | "control_request_progress" => vec![],
+            // Sign-in progress: only a failure is worth a line.
+            "auth_status" => match v.get("error").and_then(Value::as_str).filter(|e| !e.trim().is_empty()) {
+                Some(e) => vec![top(ChatBody::Notice {
+                    code: "auth_error".into(),
+                    text: format!(
+                        "Claude could not sign in: {}. Open in terminal to sign in again.",
+                        cut(e.trim(), 200)
+                    ),
+                    native: Some("auth_status".into()),
+                })],
+                None => vec![],
+            },
             other => {
                 self.unknown += 1;
                 vec![top(ChatBody::Notice {
@@ -450,22 +486,43 @@ impl TState {
                 if model.is_some() && model != self.model {
                     self.model = model;
                 }
-                vec![]
+                self.ready(v)
             }
             "api_retry" => {
-                self.retries += 1;
-                if self.retries > 1 {
-                    return vec![];
-                }
+                self.retries = self.retries.saturating_add(1);
+                // `error` is a string in CLI 2.1.332 ("overloaded"), an object with a `type` in
+                // older ones; `error_category` when neither is there.
                 let why = v
                     .get("error")
                     .and_then(|e| e.get("type").or(Some(e)))
                     .and_then(Value::as_str)
                     .or_else(|| v.get("error_category").and_then(Value::as_str))
-                    .unwrap_or("a temporary error");
+                    .map(|w| one_line(&strip_controls(w), 80))
+                    .filter(|w| !w.is_empty())
+                    .unwrap_or_else(|| "a temporary error".into());
+                let mut r = Map::new();
+                let attempt = v
+                    .get("attempt")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::from(self.retries));
+                r.insert("attempt".into(), json!(attempt));
+                if let Some(d) = v.get("retry_delay_ms").and_then(Value::as_u64) {
+                    r.insert("delayMs".into(), json!(d));
+                }
+                if let Some(st) = v.get("error_status").and_then(Value::as_u64) {
+                    r.insert("status".into(), json!(st));
+                }
+                r.insert("error".into(), json!(why));
+                if self.retry_log.len() >= MAX_TURN_RETRIES {
+                    self.retry_log.remove(0);
+                }
+                self.retry_log.push(Value::Object(r));
+                if self.retries > 1 {
+                    return vec![];
+                }
                 vec![top(ChatBody::Notice {
                     code: "api_retry".into(),
-                    text: format!("Retrying after {}.", cut(why, 80)),
+                    text: format!("Retrying after {why}."),
                     native: None,
                 })]
             }
@@ -476,6 +533,51 @@ impl TState {
             })],
             _ => vec![],
         }
+    }
+
+    /// `system/init` → `agent.ready` (when it differs from the last one) and
+    /// a notice for each MCP server that newly failed or needs signing in.
+    fn ready(&mut self, v: &Value) -> Vec<Emit> {
+        let ready = ready_of(v);
+        let mut out = vec![];
+        let fp = fingerprint(&serde_json::to_value(&ready).unwrap_or(Value::Null));
+        if self.ready.as_deref() != Some(fp.as_str()) {
+            self.ready = Some(fp);
+            out.push(top(ChatBody::AgentReady(ready.clone())));
+        }
+        // A server that works again is forgotten, so failing later is told again.
+        self.mcp_told.retain(|name, _| {
+            ready
+                .mcp
+                .iter()
+                .any(|m| &m.name == name && matches!(m.status.as_str(), "failed" | "needs_auth"))
+        });
+        for m in &ready.mcp {
+            let (code, text) = match m.status.as_str() {
+                "failed" => (
+                    "mcp_failed",
+                    format!("MCP server {} failed to start: its tools are not available in this chat.", m.name),
+                ),
+                "needs_auth" => (
+                    "mcp_needs_auth",
+                    format!(
+                        "MCP server {} needs signing in: its tools are not available until it is. Open in terminal and use /mcp.",
+                        m.name
+                    ),
+                ),
+                _ => continue,
+            };
+            if self.mcp_told.get(&m.name) == Some(&m.status) {
+                continue;
+            }
+            self.mcp_told.insert(m.name.clone(), m.status.clone());
+            out.push(top(ChatBody::Notice {
+                code: code.into(),
+                text,
+                native: Some("system/init".into()),
+            }));
+        }
+        out
     }
 
     fn stream(&mut self, e: &Value) -> Vec<Emit> {
@@ -858,7 +960,8 @@ impl TState {
         self.open.clear();
         self.denials.clear();
         self.edits.clear();
-        self.retries = 0;
+        let retries = std::mem::take(&mut self.retries);
+        let retry_log = std::mem::take(&mut self.retry_log);
         self.msg = None;
         self.think_start = None;
         self.thought_ms.clear();
@@ -879,6 +982,10 @@ impl TState {
         }
         if let Some(d) = v.get("duration_ms").and_then(Value::as_u64) {
             usage.insert("durationMs".into(), json!(d));
+        }
+        if retries > 0 {
+            usage.insert("retryCount".into(), json!(retries));
+            usage.insert("retries".into(), Value::Array(retry_log));
         }
         // Words for people, never the CLI's own codes: its message (`result`, else the first
         // of `errors`), or a sentence for the kind of failure.
@@ -902,6 +1009,60 @@ impl TState {
             usage: (!usage.is_empty()).then_some(Value::Object(usage)),
         }));
         out
+    }
+}
+
+/// The `agent.ready` a Claude `system/init` line describes. Only what the
+/// line holds is filled; lists are cut to [`MAX_READY_LIST`] and names to
+/// [`MAX_TOOL_NAME`]. An MCP status is lower case with `_` (`needs-auth` →
+/// `needs_auth`).
+pub fn ready_of(v: &Value) -> AgentReady {
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| cut_chars(t, 4096))
+    };
+    let name = |t: &str| cut_chars(&strip_controls(t.trim()), MAX_TOOL_NAME);
+    // A list's entries are strings or objects with a `name`.
+    let names = |k: &str| {
+        v.get(k).and_then(Value::as_array).map(|a| {
+            a.iter()
+                .filter_map(|e| e.as_str().or_else(|| e.get("name").and_then(Value::as_str)))
+                .filter(|n| !n.trim().is_empty())
+                .take(MAX_READY_LIST)
+                .map(name)
+                .collect::<Vec<_>>()
+        })
+    };
+    let mcp = v
+        .get("mcp_servers")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| {
+                    let n = m.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty())?;
+                    let st = m.get("status").and_then(Value::as_str).unwrap_or("unknown");
+                    Some(McpServerState {
+                        name: name(n),
+                        status: cut_chars(&st.trim().to_ascii_lowercase().replace(['-', ' '], "_"), 32),
+                    })
+                })
+                .take(MAX_READY_LIST)
+                .collect()
+        })
+        .unwrap_or_default();
+    AgentReady {
+        version: text("claude_code_version").map(|t| cut_chars(&t, 64)),
+        model: text("model"),
+        permission_mode: text("permissionMode").map(|t| cut_chars(&t, 64)),
+        cwd: text("cwd"),
+        key_source: text("apiKeySource").map(|t| cut_chars(&t, 64)),
+        mcp,
+        tools_count: v.get("tools").and_then(Value::as_array).map(|a| a.len() as u64),
+        agents: names("agents"),
+        plugins: names("plugins"),
     }
 }
 
@@ -940,6 +1101,11 @@ pub fn risk(tool: &str, input: &Value, cwd: &str) -> Option<&'static str> {
     crate::risk::classify(tool, input, cwd).map(|r| r.why)
 }
 
+/// The class of a high-risk action (needs RISK_CLASSES), or None for normal risk.
+pub fn risk_class(tool: &str, input: &Value, cwd: &str) -> Option<String> {
+    crate::risk::classify(tool, input, cwd).map(|r| r.class.to_string())
+}
+
 // ── needs-you items from held hooks ──────────────────────────────────────
 
 /// The needs-you item for a held hook payload, or None when this hook is
@@ -957,6 +1123,7 @@ pub fn needs_item(native: &Value, id: &str, expires_at: &str, cwd: &str) -> Opti
         tool: Some(tool.to_string()).filter(|t| !t.is_empty()),
         input: None,
         why: None,
+        risk_class: None,
         questions: vec![],
         markdown: None,
         expires_at: expires_at.to_string(),
@@ -1041,6 +1208,7 @@ pub fn needs_item(native: &Value, id: &str, expires_at: &str, cwd: &str) -> Opti
             );
             it.input = Some(cut_input(&input, 0));
             it.why = why.map(str::to_owned);
+            it.risk_class = risk_class(tool, &input, cwd);
             Some(it)
         }
         _ => None,
@@ -1160,12 +1328,12 @@ mod tests {
     #[test]
     fn text_deltas_and_done_share_ids() {
         let mut t = TState::default();
-        assert!(t
-            .line(
-                &json!({"type":"system","subtype":"init","session_id":"S","model":"opus"}),
-                &no
-            )
-            .is_empty());
+        let init = t.line(
+            &json!({"type":"system","subtype":"init","session_id":"S","model":"opus"}),
+            &no,
+        );
+        assert_eq!(init.len(), 1);
+        assert_eq!(init[0].body.kind(), "agent.ready");
         assert_eq!(t.vendor_session.as_deref(), Some("S"));
         t.line(
             &json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg1"}}}),
@@ -1191,6 +1359,123 @@ mod tests {
                 text: "Hello".into()
             }
         );
+    }
+
+    /// A Claude Code 2.1 `system/init`, as the CLI writes it.
+    fn init_line(mcp: Value) -> Value {
+        json!({"type":"system","subtype":"init","cwd":"/home/u/shop","session_id":"S",
+            "tools":["Task","Bash","Read","mcp__tracker__create_issue"],"mcp_servers":mcp,
+            "model":"claude-opus-4-5","permissionMode":"default","slash_commands":["compact"],
+            "apiKeySource":"none","claude_code_version":"2.1.3","output_style":"default",
+            "agents":["general-purpose","Explore"],"skills":[],
+            "plugins":[{"name":"cortex","path":"/home/u/.claude/plugins/cortex"}],"uuid":"u1"})
+    }
+
+    fn notices(e: &[Emit]) -> Vec<(String, String)> {
+        e.iter()
+            .filter_map(|e| match &e.body {
+                ChatBody::Notice { code, text, .. } => Some((code.clone(), text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Plan agent-events, item ready: `system/init` says what the CLI runs
+    /// with, and an MCP server that failed or needs signing in is told to
+    /// the person once, not at every restart of the CLI.
+    #[test]
+    fn init_gives_agent_ready_and_mcp_notices_proof_agent_events_ready() {
+        let mut t = TState::default();
+        let mcp = json!([{"name":"tracker","status":"connected"},{"name":"cortex","status":"failed"},
+            {"name":"claude.ai Gmail","status":"needs-auth"},{"name":"docs","status":"pending"}]);
+        let e = t.line(&init_line(mcp.clone()), &no);
+        let ChatBody::AgentReady(r) = &e[0].body else {
+            panic!("{e:?}")
+        };
+        assert_eq!(
+            serde_json::to_value(r).unwrap(),
+            json!({"version":"2.1.3","model":"claude-opus-4-5","permissionMode":"default","cwd":"/home/u/shop",
+                "keySource":"none","toolsCount":4,"agents":["general-purpose","Explore"],"plugins":["cortex"],
+                "mcp":[{"name":"tracker","status":"connected"},{"name":"cortex","status":"failed"},
+                    {"name":"claude.ai Gmail","status":"needs_auth"},{"name":"docs","status":"pending"}]})
+        );
+        let n = notices(&e);
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert_eq!(n[0].0, "mcp_failed");
+        assert!(n[0].1.contains("cortex"), "{}", n[0].1);
+        assert_eq!(n[1].0, "mcp_needs_auth");
+        assert!(n[1].1.contains("claude.ai Gmail"), "{}", n[1].1);
+        assert_eq!(t.model.as_deref(), Some("claude-opus-4-5"));
+
+        // The CLI restarts (next turn, a resume) and reports the same: nothing new.
+        assert!(t.line(&init_line(mcp), &no).is_empty());
+        // The state is saved with the chat: a runner restart does not repeat them either.
+        let mut back: TState = serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap();
+        // cortex works again, Gmail still needs signing in: a new ready, no notice.
+        let fixed = json!([{"name":"tracker","status":"connected"},{"name":"cortex","status":"connected"},
+            {"name":"claude.ai Gmail","status":"needs-auth"}]);
+        let e = back.line(&init_line(fixed.clone()), &no);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].body.kind(), "agent.ready");
+        // cortex fails again later: told again.
+        let again = json!([{"name":"cortex","status":"failed"},{"name":"claude.ai Gmail","status":"needs-auth"}]);
+        let n = notices(&back.line(&init_line(again), &no));
+        assert_eq!(n.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["mcp_failed"]);
+    }
+
+    /// Fields are optional: a bare init (or another CLI's) fills what it has,
+    /// junk is read past, and lists stay bounded.
+    #[test]
+    fn a_sparse_or_odd_init_still_gives_a_bounded_ready() {
+        let r = ready_of(&json!({"type":"system","subtype":"init","session_id":"S"}));
+        assert_eq!(r, AgentReady::default());
+        assert_eq!(serde_json::to_value(&r).unwrap(), json!({}));
+        let many: Vec<Value> = (0..500)
+            .map(|i| json!({"name":format!("s{i}"),"status":"connected"}))
+            .collect();
+        let r = ready_of(&json!({"mcp_servers":many,"tools":"not a list","model":"  ",
+            "agents":[1,{"name":"x"},"y\u{1b}[31m"],"plugins":[]}));
+        assert_eq!(r.mcp.len(), MAX_READY_LIST);
+        assert_eq!(r.tools_count, None);
+        assert_eq!(r.model, None);
+        assert_eq!(r.agents, Some(vec!["x".to_string(), "y".to_string()]));
+        assert_eq!(r.plugins, Some(vec![]));
+        let r = ready_of(&json!({"mcp_servers":[{"status":"failed"},{"name":"a"}]}));
+        assert_eq!(
+            r.mcp,
+            vec![McpServerState {
+                name: "a".into(),
+                status: "unknown".into()
+            }]
+        );
+    }
+
+    /// Owner bug 2026-10-26: a newer CLI's heartbeat and summary lines showed
+    /// "The agent did something this version of tmuxedo can't show".
+    #[test]
+    fn newer_cli_lines_are_known() {
+        let mut t = TState::default();
+        for v in [
+            json!({"type":"tool_progress","tool_use_id":"t1","tool_name":"Bash","elapsed_time_seconds":12,"heartbeat":true,"session_id":"S","uuid":"u1"}),
+            json!({"type":"tool_use_summary","summary":"Ran 3 commands","preceding_tool_use_ids":["t1"]}),
+            json!({"type":"prompt_suggestion","suggestion":"Run the tests","uuid":"u2","session_id":"S"}),
+            json!({"type":"control_cancel_request","request_id":"r1"}),
+            json!({"type":"control_request_progress","request_id":"r1"}),
+            json!({"type":"auth_status","isAuthenticating":true,"output":[],"uuid":"u3","session_id":"S"}),
+        ] {
+            assert!(t.line(&v, &no).is_empty(), "{v}");
+        }
+        assert_eq!(t.unknown, 0);
+        let e = t.line(
+            &json!({"type":"auth_status","isAuthenticating":false,"output":[],"error":"token expired","uuid":"u4","session_id":"S"}),
+            &no,
+        );
+        let n = started(&e);
+        assert_eq!(n["code"], "auth_error");
+        assert!(n["text"].as_str().unwrap().contains("token expired"));
+        // A type nobody knows still says so.
+        let e = t.line(&json!({"type":"brand_new_event"}), &no);
+        assert_eq!(started(&e)["code"], "unknown_event");
     }
 
     fn started(e: &[Emit]) -> Value {
@@ -1798,6 +2083,15 @@ mod tests {
     }
 
     #[test]
+    fn a_permission_need_names_its_risk_class() {
+        let native = |c: &str| json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": c}});
+        let it = needs_item(&native("git push origin main"), "n1", "2026-01-01T00:00:00Z", "/w").unwrap();
+        assert_eq!((it.risk.as_str(), it.risk_class.as_deref()), ("high", Some("git_push")));
+        let it = needs_item(&native("npm test"), "n2", "2026-01-01T00:00:00Z", "/w").unwrap();
+        assert_eq!((it.risk.as_str(), it.risk_class), ("normal", None));
+    }
+
+    #[test]
     fn risk_classes() {
         let b = |c: &str| risk("Bash", &json!({ "command": c }), "/w");
         assert_eq!(b("git push origin main"), Some("Pushes to a remote"));
@@ -1850,5 +2144,93 @@ mod tests {
         // High risk: no allow_session.
         let hi = needs_item(&json!({"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"git push"},"permission_suggestions":[{}]}), "n2", "t", "/w").unwrap();
         assert_eq!((hi.risk.as_str(), hi.options.len()), ("high", 2));
+    }
+
+    /// The two `api_retry` lines are the real ones from the recorded session
+    /// (tests/fixtures/claude-stream, CLI 2.1.332: `error` is a string).
+    #[test]
+    fn api_retries_are_counted_on_the_turn_proof_agent_events_retries() {
+        // proof:agent-events/retries
+        let mut t = TState::default();
+        let real = [
+            r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":547,"error_status":529,"error":"overloaded","session_id":"S","uuid":"u1"}"#,
+            r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":1101,"error_status":529,"error":"overloaded","session_id":"S","uuid":"u2"}"#,
+        ];
+        let first = t.line(&serde_json::from_str(real[0]).unwrap(), &no);
+        assert_eq!(
+            first.iter().map(|e| &e.body).collect::<Vec<_>>(),
+            vec![&ChatBody::Notice {
+                code: "api_retry".into(),
+                text: "Retrying after overloaded.".into(),
+                native: None
+            }]
+        );
+        assert!(
+            t.line(&serde_json::from_str(real[1]).unwrap(), &no).is_empty(),
+            "only the first retry gives a row"
+        );
+        // An older CLI's object error, with no delay or status: still counted.
+        assert!(t
+            .line(
+                &json!({"type":"system","subtype":"api_retry","error":{"type":"rate_limit_error\x1b[31m"}}),
+                &no
+            )
+            .is_empty());
+        let done = t.line(&json!({"type":"result","subtype":"success","duration_ms":9}), &no);
+        let Some(ChatBody::TurnDone { usage: Some(u), .. }) = done.last().map(|e| &e.body) else {
+            panic!("no turn.done usage: {done:?}");
+        };
+        assert_eq!(u["retryCount"], json!(3));
+        assert_eq!(
+            u["retries"],
+            json!([
+                {"attempt": 1, "delayMs": 547, "status": 529, "error": "overloaded"},
+                {"attempt": 2, "delayMs": 1101, "status": 529, "error": "overloaded"},
+                {"attempt": 3, "error": "rate_limit_error"},
+            ])
+        );
+        assert_eq!(u["durationMs"], json!(9));
+
+        // The next turn starts from nothing: its first retry shows again, and a turn
+        // without retries carries neither field.
+        let again = t.line(&serde_json::from_str(real[0]).unwrap(), &no);
+        assert_eq!(again.len(), 1);
+        let done = t.line(&json!({"type":"result","subtype":"success"}), &no);
+        let Some(ChatBody::TurnDone { usage: Some(u), .. }) = done.last().map(|e| &e.body) else {
+            panic!()
+        };
+        assert_eq!(u["retryCount"], json!(1));
+        let done = t.line(&json!({"type":"result","subtype":"success","duration_ms":1}), &no);
+        let Some(ChatBody::TurnDone { usage: Some(u), .. }) = done.last().map(|e| &e.body) else {
+            panic!()
+        };
+        assert!(u.get("retryCount").is_none() && u.get("retries").is_none());
+    }
+
+    #[test]
+    fn turn_done_lists_only_the_newest_retries() {
+        let mut t = TState::default();
+        for i in 1..=(MAX_TURN_RETRIES as u64 + 5) {
+            t.line(
+                &json!({"type":"system","subtype":"api_retry","attempt":i,"error":"overloaded"}),
+                &no,
+            );
+        }
+        let done = t.line(
+            &json!({"type":"result","subtype":"error_during_execution","is_error":true}),
+            &no,
+        );
+        let Some(ChatBody::TurnDone {
+            usage: Some(u), status, ..
+        }) = done.last().map(|e| &e.body)
+        else {
+            panic!()
+        };
+        assert_eq!(status, "failed");
+        assert_eq!(u["retryCount"], json!(MAX_TURN_RETRIES + 5));
+        let list = u["retries"].as_array().unwrap();
+        assert_eq!(list.len(), MAX_TURN_RETRIES);
+        assert_eq!(list[0]["attempt"], json!(6));
+        assert_eq!(list[MAX_TURN_RETRIES - 1]["attempt"], json!(MAX_TURN_RETRIES + 5));
     }
 }

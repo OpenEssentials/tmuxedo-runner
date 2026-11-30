@@ -4,6 +4,10 @@
 //! The golden trees live in `tests/fixtures/addons/`; `TMUXEDO_BLESS=1`
 //! rewrites them.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 

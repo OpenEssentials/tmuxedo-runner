@@ -16,6 +16,7 @@ pub mod mask;
 pub mod seal;
 pub mod ssh;
 pub mod sshwire;
+pub mod tpm;
 
 use mask::MaskSet;
 use serde_json::Value;

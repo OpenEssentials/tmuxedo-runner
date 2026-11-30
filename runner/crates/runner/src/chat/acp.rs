@@ -20,6 +20,9 @@
 //! Text that is not masked yet (a message being streamed, a thought) is never
 //! written to disk with the state.
 //!
+//! Cursor's extension methods (`cursor/ask_question`, `cursor/create_plan`,
+//! `cursor/update_todos`, `cursor/task`) are read from Cursor's ACP docs.
+//!
 //! **The field names are this file's reading of the ACP specification
 //! (protocol version 1), written from memory without the schema at hand and
 //! without a real agent**: `tests/fixtures/acp/` and the fake agent repeat the
@@ -30,7 +33,9 @@ use super::codex::{Ask, Out};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use tmuxedo_protocol::chat::{ChatBody, Diff, FileChange, Location, NeedsItem, PlanEntry, MAX_TOOL_OUTPUT};
+use tmuxedo_protocol::chat::{
+    ChatBody, Diff, FileChange, Location, NeedsItem, PlanEntry, Question, QuestionOption, MAX_TOOL_OUTPUT,
+};
 
 /// A line from the agent longer than this is dropped (with a notice).
 pub const MAX_FRAME: usize = super::codex::MAX_FRAME;
@@ -44,6 +49,16 @@ const LIVE_TAIL: usize = 16 * 1024;
 const MAX_TEXT: usize = 512 * 1024;
 /// Options of one permission request kept at most.
 const MAX_OPTIONS: usize = 8;
+/// Cursor's `cursor/ask_question`: questions and options per question kept at most.
+const MAX_QUESTIONS: usize = 4;
+const MAX_CHOICES: usize = 8;
+/// Cursor's to-do list (`cursor/update_todos`, `cursor/create_plan`) kept at most.
+const MAX_TODOS: usize = 100;
+
+/// Cursor's blocking extension requests (design §8.3; https://cursor.com/docs/cli/acp):
+/// a multiple-choice question and a plan to approve. Both become needs-you items.
+pub const ASK_QUESTION: &str = "cursor/ask_question";
+pub const CREATE_PLAN: &str = "cursor/create_plan";
 
 /// A call that was announced and has no result yet.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -71,6 +86,11 @@ pub struct Asked {
     pub tool: String,
     /// `(optionId, kind)`.
     pub options: Vec<(String, String)>,
+    /// The request's method: empty for `session/request_permission` (records written
+    /// before this was kept), else [`ASK_QUESTION`] or [`CREATE_PLAN`].
+    pub method: String,
+    /// For a question: `(questionId, [(optionId, label)])` in the order shown.
+    pub questions: Vec<(String, Vec<(String, String)>)>,
 }
 
 /// What the translator remembers between lines (persisted with the session).
@@ -111,6 +131,8 @@ pub struct AState {
     /// Lines this version could not show.
     pub unknown: u64,
     pub asked: Vec<Asked>,
+    /// Cursor's to-do list as last told: `(id, content, status)`, merged by id.
+    pub todos: Vec<(String, String, String)>,
     #[serde(skip)]
     pub now_ms: u64,
 }
@@ -307,8 +329,125 @@ fn pick<'a>(options: &'a [(String, String)], decision: &str) -> Option<&'a str> 
 
 /// The answer that refuses a request nobody will see (too many open): reject, else cancel.
 pub fn refuse(ask: &Ask) -> Vec<u8> {
-    let options = options_of(&ask.params);
-    outcome(&ask.rpc, pick(&options, "decline"))
+    match ask.method.as_str() {
+        ASK_QUESTION | CREATE_PLAN => ext_outcome(&ask.method, &ask.rpc, "decline", None, &[], None),
+        _ => {
+            let options = options_of(&ask.params);
+            outcome(&ask.rpc, pick(&options, "decline"))
+        }
+    }
+}
+
+/// The questions of a `cursor/ask_question` (`questions: [{id, prompt, options: [{id, label}],
+/// allowMultiple?}]`), with their ids: questions without an id, a prompt or an option are dropped.
+/// A question as shown, its id, and its `(optionId, label)` choices.
+type Asking = (Question, String, Vec<(String, String)>);
+
+fn questions_of(params: &Value) -> Vec<Asking> {
+    let ok = |id: &str| !id.is_empty() && id.len() <= 200;
+    params
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|q| ok(s(q, "id")) && !s(q, "prompt").trim().is_empty())
+        .take(MAX_QUESTIONS)
+        .filter_map(|q| {
+            let choices: Vec<(String, String)> = q
+                .get("options")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|o| ok(s(o, "id")) && !s(o, "label").trim().is_empty())
+                .take(MAX_CHOICES)
+                .map(|o| (s(o, "id").to_string(), cut(s(o, "label").trim(), 200)))
+                .collect();
+            if choices.is_empty() {
+                return None;
+            }
+            let question = Question {
+                text: cut(s(q, "prompt").trim(), 2000),
+                header: String::new(),
+                options: choices
+                    .iter()
+                    .map(|(_, label)| QuestionOption {
+                        label: label.clone(),
+                        description: String::new(),
+                        preview: None,
+                    })
+                    .collect(),
+                multi: q.get("allowMultiple").and_then(Value::as_bool).unwrap_or(false),
+            };
+            Some((question, s(q, "id").to_string(), choices))
+        })
+        .collect()
+}
+
+/// Cursor's to-do items (`{id, content, status}`); status `pending | in_progress | completed | cancelled`.
+fn todos_of(v: Option<&Value>) -> Vec<(String, String, String)> {
+    v.and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|t| !s(t, "content").trim().is_empty())
+        .take(MAX_TODOS)
+        .map(|t| {
+            (
+                cut(s(t, "id"), 200),
+                cut(s(t, "content").trim(), 2000),
+                cut(s(t, "status"), 40),
+            )
+        })
+        .collect()
+}
+
+/// The answer to one of Cursor's blocking requests, in its `outcome` words:
+/// a question is `answered` (with the options picked) | `skipped` | `cancelled`,
+/// a plan is `accepted` | `rejected` | `cancelled`.
+fn ext_outcome(
+    method: &str,
+    rpc: &Value,
+    decision: &str,
+    reason: Option<&str>,
+    questions: &[(String, Vec<(String, String)>)],
+    answers: Option<&serde_json::Map<String, Value>>,
+) -> Vec<u8> {
+    let o = match (method, decision) {
+        (ASK_QUESTION, "accept") => {
+            let given = answers.cloned().unwrap_or_default();
+            let picked: Vec<Value> = questions
+                .iter()
+                .enumerate()
+                .map(|(i, (qid, choices))| {
+                    let labels: Vec<&str> = match given.get(&i.to_string()).or_else(|| given.get(qid)) {
+                        Some(Value::String(t)) => vec![t.trim()],
+                        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::trim).collect(),
+                        _ => vec![],
+                    };
+                    let ids: Vec<&str> = choices
+                        .iter()
+                        .filter(|(_, label)| labels.contains(&label.as_str()))
+                        .map(|(id, _)| id.as_str())
+                        .collect();
+                    json!({ "questionId": qid, "selectedOptionIds": ids })
+                })
+                .collect();
+            json!({ "outcome": "answered", "answers": picked })
+        }
+        (ASK_QUESTION, "decline") => json!({
+            "outcome": "skipped",
+            "reason": reason.unwrap_or("The user skipped the question."),
+        }),
+        (CREATE_PLAN, "accept") => json!({ "outcome": "accepted" }),
+        (CREATE_PLAN, "decline") => json!({
+            "outcome": "rejected",
+            "reason": reason.unwrap_or("Keep planning; the user did not approve the plan yet."),
+        }),
+        _ => json!({ "outcome": "cancelled" }),
+    };
+    frame(json!({ "id": rpc, "result": { "outcome": o } }))
 }
 
 fn done(
@@ -419,20 +558,52 @@ impl AState {
     /// A permission request became a needs-you item.
     pub fn opened(&mut self, ask: &Ask) {
         if self.asked.len() < MAX_OPEN {
+            let ext = matches!(ask.method.as_str(), ASK_QUESTION | CREATE_PLAN);
             self.asked.push(Asked {
                 rpc: ask.rpc.clone(),
                 tool: cut(s(&ask.params["toolCall"], "toolCallId"), 200),
                 options: options_of(&ask.params),
+                method: if ext { ask.method.clone() } else { String::new() },
+                questions: if ask.method == ASK_QUESTION {
+                    questions_of(&ask.params)
+                        .into_iter()
+                        .map(|(_, id, choices)| (id, choices))
+                        .collect()
+                } else {
+                    vec![]
+                },
             });
         }
     }
 
     /// The answer to one open request (nothing when it is not open any more).
     pub fn answer_one(&mut self, rpc: &Value, decision: &str) -> Vec<Vec<u8>> {
+        self.answer_with(rpc, decision, None)
+    }
+
+    /// The answer to one open request with what the person said: the options picked
+    /// for a question, the reason for a plan sent back.
+    pub fn answer_with(&mut self, rpc: &Value, decision: &str, r: Option<&Response>) -> Vec<Vec<u8>> {
         let Some(i) = self.asked.iter().position(|a| &a.rpc == rpc) else {
             return vec![];
         };
         let a = self.asked.remove(i);
+        if !a.method.is_empty() {
+            let reason = r
+                .and_then(|r| r.message.as_deref())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(|m| cut(m, 4000));
+            let answers = r.and_then(|r| r.answers.as_ref());
+            return vec![ext_outcome(
+                &a.method,
+                &a.rpc,
+                decision,
+                reason.as_deref(),
+                &a.questions,
+                answers,
+            )];
+        }
         if decision == "decline" {
             self.deny(&a.tool);
         }
@@ -677,8 +848,40 @@ impl AState {
                     params: params.clone(),
                 });
             }
+            ASK_QUESTION | CREATE_PLAN if !self.loading => {
+                let usable = if method == ASK_QUESTION {
+                    !questions_of(params).is_empty()
+                } else {
+                    !s(params, "plan").trim().is_empty()
+                };
+                if !usable {
+                    out.writes.push(frame(json!({
+                        "id": id, "error": { "code": -32602, "message": "nothing to ask" }
+                    })));
+                    return self.unknown(out);
+                }
+                out.emits.extend(self.flush());
+                if method == CREATE_PLAN {
+                    if let Some(todos) = params.get("todos").filter(|t| t.is_array()) {
+                        self.todos = todos_of(Some(todos));
+                        out.emits.push(self.todos_event());
+                    }
+                }
+                out.asks.push(Ask {
+                    rpc: id.clone(),
+                    method: method.to_string(),
+                    params: params.clone(),
+                });
+            }
+            "cursor/update_todos" | "cursor/task" => {
+                // Told as notifications by the docs; answered, should one come as a request.
+                self.notification(method, params, out);
+                out.writes.push(frame(
+                    json!({ "id": id, "result": { "outcome": { "outcome": "accepted" } } }),
+                ));
+            }
             _ => {
-                // Files and terminals were not offered; questions and plans are not carried yet.
+                // Files and terminals were not offered; elicitation is not carried yet.
                 out.writes.push(frame(json!({
                     "id": id, "error": { "code": -32601, "message": "not supported by this client" }
                 })));
@@ -708,7 +911,28 @@ impl AState {
                 let u = p.get("update").unwrap_or(&Value::Null);
                 self.update(u, out);
             }
-            // Cursor's extensions (design §8.3) are a later slice: known, not shown.
+            _ if self.loading => {}
+            "cursor/update_todos" => {
+                let given = todos_of(p.get("todos"));
+                if p.get("merge").and_then(Value::as_bool).unwrap_or(false) {
+                    for (id, content, status) in given {
+                        match self.todos.iter().position(|t| !id.is_empty() && t.0 == id) {
+                            Some(i) => self.todos[i] = (id, content, status),
+                            None if self.todos.len() < MAX_TODOS => self.todos.push((id, content, status)),
+                            None => {}
+                        }
+                    }
+                } else {
+                    self.todos = given;
+                }
+                out.emits.extend(self.flush());
+                out.emits.push(self.todos_event());
+            }
+            "cursor/task" => {
+                out.emits.extend(self.flush());
+                self.task(p, out);
+            }
+            // Cursor's other extensions (`cursor/generate_image`, …): known, not shown.
             m if m.starts_with("cursor/") => {}
             _ => self.unknown(out),
         }
@@ -801,6 +1025,84 @@ impl AState {
             | "config_option_update"
             | "usage_update" => {}
             _ => self.unknown(out),
+        }
+    }
+
+    /// Cursor's to-do list as the chat's plan (cancelled items are left out).
+    fn todos_event(&self) -> Emit {
+        let entries = self
+            .todos
+            .iter()
+            .filter(|(_, _, st)| st != "cancelled")
+            .map(|(_, text, st)| PlanEntry {
+                text: text.clone(),
+                status: match st.as_str() {
+                    "in_progress" => "in_progress",
+                    "completed" => "done",
+                    _ => "pending",
+                }
+                .into(),
+            })
+            .collect();
+        top(ChatBody::PlanUpdated { entries })
+    }
+
+    /// `cursor/task` (`toolCallId, description, prompt, subagentType, model?, agentId?,
+    /// durationMs?`): a helper agent, shown as a sub-agent call like Claude's Task. It ends
+    /// with a `tool_call_update` on the same id, when the task says how long it took, or
+    /// with the turn.
+    fn task(&mut self, p: &Value, out: &mut Out) {
+        let id = s(p, "toolCallId");
+        if id.is_empty() || id.len() > 200 {
+            return self.unknown(out);
+        }
+        let description = cut(s(p, "description").trim(), 300);
+        let kind = match p.get("subagentType") {
+            Some(Value::String(t)) => cut(t, 60),
+            Some(o) => cut(s(o, "custom"), 60),
+            None => String::new(),
+        };
+        if !self.tools.contains_key(id) && self.tools.len() < MAX_OPEN {
+            let mut input = json!({ "description": description, "prompt": cut(s(p, "prompt"), 8192) });
+            if !kind.is_empty() {
+                input["subagentType"] = json!(kind);
+            }
+            if !s(p, "model").is_empty() {
+                input["model"] = json!(cut(s(p, "model"), 100));
+            }
+            let f = tool_facts("Task", &input, false);
+            let title = if description.is_empty() {
+                "Started a helper".to_string()
+            } else {
+                f.title.clone()
+            };
+            out.emits.push(top(ChatBody::ToolStarted {
+                tool_id: id.to_string(),
+                kind: f.kind.into(),
+                title: title.clone(),
+                input: cut_input(&input, 0),
+                locations: vec![],
+                name: Some(f.name).filter(|n| !n.is_empty()),
+                server: None,
+                subject: f.subject.filter(|t| !t.is_empty()),
+                variant: f.variant.map(str::to_owned),
+            }));
+            self.tools.insert(
+                id.to_string(),
+                ATool {
+                    kind: "other".into(),
+                    name: "Task".into(),
+                    title,
+                    started_ms: self.now_ms,
+                    ..ATool::default()
+                },
+            );
+        }
+        if let Some(ms) = p.get("durationMs").and_then(Value::as_u64) {
+            if self.tools.remove(id).is_some() {
+                out.emits
+                    .push(top(done(id.to_string(), "completed", "", false, None, Some(ms))));
+            }
         }
     }
 
@@ -959,6 +1261,10 @@ impl AState {
     /// the neutral tool names; "for this session" only where the agent offers
     /// `allow_always`, and never for a high-risk call.
     pub fn needs_item(&self, ask: &Ask, id: &str, expires_at: &str, cwd: &str) -> NeedsItem {
+        match ask.method.as_str() {
+            ASK_QUESTION | CREATE_PLAN => return ext_item(ask, id, expires_at),
+            _ => {}
+        }
         let call = ask.params.get("toolCall").unwrap_or(&Value::Null);
         let open = self.tools.get(s(call, "toolCallId"));
         let kind = match s(call, "kind") {
@@ -1023,6 +1329,11 @@ impl AState {
             tool: Some(if tool.is_empty() { "other" } else { tool }.into()),
             input: Some(cut_input(if raw.is_null() { &input } else { raw }, 0)),
             why: why.map(str::to_owned),
+            risk_class: if tool.is_empty() {
+                None
+            } else {
+                super::claude::risk_class(tool, &input, cwd)
+            },
             questions: vec![],
             markdown: None,
             expires_at: expires_at.to_string(),
@@ -1030,9 +1341,116 @@ impl AState {
     }
 }
 
-/// The neutral word for a person's answer (the same as Codex's; see [`AState::answer_one`]).
+/// The needs-you item for one of Cursor's blocking requests: a question (Answer / Skip)
+/// or a plan (Approve / Keep planning). Never high risk: nothing runs on the answer alone.
+fn ext_item(ask: &Ask, id: &str, expires_at: &str) -> NeedsItem {
+    let p = &ask.params;
+    let mut item = NeedsItem {
+        id: id.to_string(),
+        kind: "question".into(),
+        risk: "normal".into(),
+        options: vec!["answers".into(), "deny".into()],
+        title: String::new(),
+        tool: None,
+        input: None,
+        why: None,
+        risk_class: None,
+        questions: vec![],
+        markdown: None,
+        expires_at: expires_at.to_string(),
+    };
+    if ask.method == CREATE_PLAN {
+        item.kind = "plan".into();
+        item.options = vec!["approve_plan".into(), "keep_planning".into()];
+        let name = one_line(s(p, "name"), 120);
+        item.title = if name.is_empty() {
+            "Approve the plan".into()
+        } else {
+            format!("Approve the plan: {name}")
+        };
+        let mut md = String::new();
+        if !name.is_empty() {
+            md.push_str(&format!("# {name}\n\n"));
+        }
+        let overview = s(p, "overview").trim();
+        if !overview.is_empty() {
+            md.push_str(overview);
+            md.push_str("\n\n");
+        }
+        md.push_str(s(p, "plan").trim());
+        item.markdown = Some(cut(&md, 128 * 1024));
+        return item;
+    }
+    item.questions = questions_of(p).into_iter().map(|(q, _, _)| q).collect();
+    let header = one_line(s(p, "title"), 40);
+    if !header.is_empty() {
+        if let Some(q) = item.questions.first_mut() {
+            q.header = header;
+        }
+    }
+    let n = item.questions.len();
+    item.title = if n == 1 {
+        "Answer a question".into()
+    } else {
+        format!("Answer {n} questions")
+    };
+    item
+}
+
+/// The neutral word for a person's answer (see [`AState::answer_with`]): for a permission the
+/// same as Codex's; a question answered or a plan approved is `accept`, a question skipped or
+/// a plan sent back is `decline`. A question's answer must be one of the agent's options
+/// (Cursor has no free-text answer).
 pub fn decision(item: &NeedsItem, r: &Response) -> Result<&'static str, (&'static str, String)> {
-    super::codex::decision(item, r)
+    if item.kind == "permission" {
+        return super::codex::decision(item, r);
+    }
+    if !item.options.contains(&r.kind) {
+        return Err((
+            "invalid_response",
+            format!("{} is not an answer to this item ({})", r.kind, item.options.join(", ")),
+        ));
+    }
+    match r.kind.as_str() {
+        "approve_plan" => Ok("accept"),
+        "keep_planning" | "deny" => Ok("decline"),
+        "answers" => {
+            let given = r.answers.clone().unwrap_or_default();
+            for (i, q) in item.questions.iter().enumerate() {
+                let labels: Vec<&str> = match given.get(&q.text).or_else(|| given.get(&i.to_string())) {
+                    Some(Value::String(t)) => vec![t.trim()],
+                    Some(Value::Array(a)) if q.multi => a.iter().filter_map(Value::as_str).map(str::trim).collect(),
+                    _ => vec![],
+                };
+                if labels.is_empty() {
+                    return Err(("invalid_response", format!("question {} has no answer", i + 1)));
+                }
+                if !labels.iter().all(|l| q.options.iter().any(|o| o.label == *l)) {
+                    return Err((
+                        "invalid_response",
+                        format!("question {}: this agent takes one of its own options only", i + 1),
+                    ));
+                }
+            }
+            Ok("accept")
+        }
+        k => Err(("invalid_response", format!("unknown answer {k}"))),
+    }
+}
+
+/// A person's answer keyed the way [`AState::answer_with`] reads it: by question index.
+pub fn by_index(item: &NeedsItem, r: &Response) -> Response {
+    let mut r = r.clone();
+    if let Some(given) = r.answers.take() {
+        let mut out = serde_json::Map::new();
+        for (i, q) in item.questions.iter().enumerate() {
+            if let Some(v) = given.get(&q.text).or_else(|| given.get(&i.to_string())) {
+                out.insert(i.to_string(), v.clone());
+            }
+        }
+        r.answers = Some(out);
+    }
+    r
 }
 
 #[cfg(test)]

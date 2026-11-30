@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tmuxedo</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="top">
+    <span id="dot" class="dot" aria-hidden="true"></span>
+    <div class="who">
+      <h1 id="title">tmuxedo</h1>
+      <p id="sentence" class="muted"></p>
+    </div>
+    <button id="bell" class="icon" aria-pressed="true" title="Notifications" aria-label="Notifications">🔔</button>
+    <button id="gear" class="icon" title="Settings" aria-label="Settings">⚙</button>
+  </header>
+
+  <p id="message" class="banner" role="status" hidden></p>
+  <p id="error" class="banner warn" role="alert" hidden></p>
+
+  <main id="app" aria-live="polite">
+    <!-- Not paired -->
+    <section id="unpaired" class="center" hidden>
+      <h2>Pair this PC</h2>
+      <p class="muted">Use this PC's terminals from tmuxedo on your phone or in a browser.</p>
+      <button id="pair" class="primary">Pair this PC</button>
+    </section>
+
+    <!-- Waiting for an approval: the QR code first, then a passkey, then the browser link -->
+    <section id="waiting" class="center" hidden>
+      <h2>Sign in with your phone</h2>
+      <p class="muted">Scan with your phone's camera, then type this code there.</p>
+      <div id="qr" class="qr" role="img" aria-label="QR code to pair this PC"></div>
+      <p class="code" id="code"></p>
+      <p id="opened" class="note" hidden>Confirm on your phone…</p>
+      <p id="software-key" class="note warn" hidden>This PC has no TPM, so its key is not hardware-bound.</p>
+      <div class="row">
+        <button id="passkey">Use a passkey</button>
+        <button id="browser">Open in my browser</button>
+        <button id="cancel" class="ghost">Cancel</button>
+      </div>
+    </section>
+
+    <!-- Paired: the dashboard -->
+    <section id="dashboard" hidden>
+      <div id="needs-wrap" hidden>
+        <h2 class="label">Needs you</h2>
+        <div id="needs" class="grid"></div>
+      </div>
+      <h2 class="label" id="sessions-label">Sessions</h2>
+      <div id="cards" class="grid"></div>
+      <p id="cards-note" class="note muted" hidden></p>
+    </section>
+
+    <!-- Settings: four tabs only -->
+    <section id="settings" hidden>
+      <div class="tabs" role="tablist">
+        <button role="tab" data-tab="isolation">Isolation</button>
+        <button role="tab" data-tab="guardrails">Guardrails</button>
+        <button role="tab" data-tab="updates">Updates</button>
+        <button role="tab" data-tab="about">About</button>
+      </div>
+
+      <div class="pane" data-pane="isolation">
+        <h3 class="label">Where terminals run</h3>
+        <div id="iso-full" class="choice">
+          <strong>As you <span class="muted small">(full access)</span></strong>
+          <p class="muted small">What you can open, your terminals can, including anyone who takes control from tmuxedo. The file jail still keeps remote file access inside your folders.</p>
+          <button id="iso-to-full" class="ghost danger" hidden>Switch to full access…</button>
+        </div>
+        <div id="iso-sep" class="choice">
+          <strong>As a separate user <span class="muted small">(recommended)</span></strong>
+          <p class="muted small">Terminals run as a hidden standard Windows user, “tmuxedo”. They cannot read your files, your .ssh or your saved credentials, and reach only the project folders you grant.</p>
+          <p id="iso-state" class="small"></p>
+          <button id="iso-to-sep" class="primary" hidden>Move terminals to the separate user…</button>
+          <button id="iso-setup" hidden>Set up the separate user</button>
+        </div>
+        <p id="iso-busy" class="small" hidden></p>
+        <p id="iso-error" class="small warn" role="alert" hidden></p>
+        <div id="iso-folders" hidden>
+          <h3 class="label">Folders the terminals may use</h3>
+          <ul id="grants" class="grants"></ul>
+          <p id="grants-none" class="muted small">None yet. Terminals start in the separate user's own folder. Grant project folders, never your whole profile.</p>
+          <button id="iso-grant">Grant a folder…</button>
+          <p class="muted small">A granted folder is readable and writable from every terminal, including files like .env in it. Revoking closes it again.</p>
+          <p class="muted small">Agents sign in separately here: open a terminal from tmuxedo and sign in once. Your own logins are never shared with the separate user.</p>
+          <hr>
+          <button id="iso-remove" class="ghost danger">Remove the separate user…</button>
+        </div>
+      </div>
+
+      <div class="pane" data-pane="guardrails">
+        <label class="switch"><input type="checkbox" id="observe"> <span>Observe-only</span></label>
+        <p class="muted small">Remote viewers can watch, not type. Enforced by this PC, not by tmuxedo's servers.</p>
+        <label class="switch"><input type="checkbox" id="confirm-on"> <span>Ask on this PC before remote control</span></label>
+        <div id="confirm-more" hidden>
+          <label class="small">Answer within
+            <select id="confirm-timeout">
+              <option value="15">15 seconds</option>
+              <option value="30">30 seconds</option>
+              <option value="60">1 minute</option>
+              <option value="120">2 minutes</option>
+            </select>
+          </label>
+          <p class="muted small">No answer counts as Deny.</p>
+        </div>
+        <p id="account" class="muted small"></p>
+        <hr>
+        <button id="kill" class="danger">Kill switch</button>
+        <p class="muted small">Stops everything: every terminal on this PC ends, and this PC's credential and key are deleted here. Works without tmuxedo's servers.</p>
+      </div>
+
+      <div class="pane" data-pane="updates">
+        <label class="switch"><input type="checkbox" checked disabled> <span>Update automatically <span class="chip">coming</span></span></label>
+        <p class="muted small">Updates arrive with the installer: signed, checked before they install, and your terminals keep running.</p>
+        <p class="small">Channel: <strong>stable</strong></p>
+      </div>
+
+      <div class="pane" data-pane="about">
+        <dl id="facts" class="facts"></dl>
+        <button id="unpair" class="ghost danger">Unpair this PC…</button>
+        <details id="log-box">
+          <summary>Runner log</summary>
+          <pre id="log" class="log"></pre>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <!-- The + sheet -->
+  <div id="sheet" class="overlay" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <h2 id="sheet-title">New session</h2>
+      <div id="shells"><p class="muted">Looking for shells…</p></div>
+      <button id="sheet-close" class="ghost">Close</button>
+    </div>
+  </div>
+
+  <!-- Confirm on this PC -->
+  <div id="confirm" class="overlay" hidden>
+    <div class="sheet" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">Allow remote control?</h2>
+      <p id="confirm-what"></p>
+      <p id="confirm-left" class="muted small"></p>
+      <p id="confirm-note" class="small warn" role="alert" hidden></p>
+      <div class="row">
+        <button id="deny" class="primary">Deny</button>
+        <button id="allow">Allow…</button>
+      </div>
+      <p class="muted small">Allow asks Windows Hello first.</p>
+      <p class="muted small">Not you? Deny, then use the kill switch in Settings → Guardrails.</p>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

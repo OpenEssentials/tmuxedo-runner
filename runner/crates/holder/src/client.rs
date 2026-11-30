@@ -13,7 +13,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,7 +67,7 @@ impl HolderClient {
     /// lag the holder before the holder's sender threads block (which in
     /// turn only lets the ring wrap; it never blocks a PTY).
     pub async fn connect(path: &Path, client: &str) -> io::Result<(HolderClient, mpsc::Receiver<HolderEvent>)> {
-        let mut s = UnixStream::connect(path).await?;
+        let mut s = crate::platform::connect_async(path).await?;
         s.write_all(&wire::encode_json(&Request::Hello {
             proto: HOLDER_PROTO,
             client: client.into(),
@@ -92,7 +91,7 @@ impl HolderClient {
             },
             Msg::Data { .. } => return Err(io::Error::other("unexpected data before hello")),
         };
-        let (mut rd, mut wr) = s.into_split();
+        let (mut rd, mut wr) = crate::platform::split_async(s);
         let (tx, mut wrx) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
             while let Some(b) = wrx.recv().await {
@@ -222,6 +221,12 @@ impl HolderClient {
         self.call(move |rid| Request::Remove { rid, id })
     }
 
+    /// Which live pane process `pid` belongs to ([`Request::PaneOf`]).
+    pub fn pane_of(&self, pid: u32) -> impl std::future::Future<Output = Result<Option<String>, String>> {
+        let f = self.call(move |rid| Request::PaneOf { rid, pid });
+        async move { f.await.map(|v| pane_of_answer(&v)) }
+    }
+
     /// Fire-and-forget attach: the outcome arrives as [`HolderEvent::Attached`].
     pub fn attach_nowait(&self, id: &str, from: u64) {
         let rid = self.next_rid();
@@ -261,6 +266,48 @@ impl HolderClient {
         // Keep messages well under MAX_MSG.
         for chunk in bytes.chunks(256 * 1024) {
             let _ = self.tx.send(wire::encode_data(id, 0, chunk));
+        }
+    }
+}
+
+/// The pane id in a `pane_of` answer (`{"id": "<pane>"}`; null or anything
+/// else is no pane).
+pub fn pane_of_answer(v: &Value) -> Option<String> {
+    v.get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// [`HolderClient::pane_of`] for a caller that cannot wait on a future (the
+/// runner's actor answering a hook or a secret request): its own short
+/// connection, a handshake, one request, at most `timeout` per read or
+/// write. A holder too old to know the op never answers: the timeout makes
+/// that "no pane".
+pub fn pane_of_blocking(socket: &Path, pid: u32, timeout: std::time::Duration) -> io::Result<Option<String>> {
+    use std::io::Write;
+    let mut s = crate::platform::Stream::connect(socket)?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+    let mut out = wire::encode_json(&Request::Hello {
+        proto: HOLDER_PROTO,
+        client: "pane-of".into(),
+    });
+    out.extend(wire::encode_json(&Request::PaneOf { rid: 1, pid }));
+    s.write_all(&out)?;
+    s.flush()?;
+    let mut rd = io::BufReader::new(s);
+    loop {
+        match wire::read_msg(&mut rd)? {
+            Msg::Json(j) => match serde_json::from_slice::<Event>(&j) {
+                Ok(Event::Hello { proto, .. }) if proto != HOLDER_PROTO => {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "holder protocol differs"))
+                }
+                Ok(Event::Ok { rid: 1, data }) => return Ok(pane_of_answer(&data)),
+                Ok(Event::Error { message, .. }) => return Err(io::Error::other(message)),
+                _ => continue,
+            },
+            Msg::Data { .. } => continue,
         }
     }
 }

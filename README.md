@@ -17,6 +17,7 @@ This repository holds everything that runs **on your machine**, plus the wire co
 | `packages/protocol` | The same wire contract in TypeScript (`@tmuxedo/protocol`): frames, attach tickets, runner tokens, glances, the login callback relay, with **golden fixtures** in `packages/protocol/fixtures/` that both the Rust and the TypeScript tests check. |
 | `docs/protocol.md` | The relay protocol v1 specification that the code and fixtures implement (runner, gateway and client sides). |
 | `apps/mac` | **tmuxedo for Mac**: the menu-bar app that bundles and supervises the runner, pairs the Mac with a key in its Secure Enclave, and can run your terminals as a separate, locked-down macOS user. See [apps/mac/README.md](apps/mac/README.md). |
+| `apps/windows` | **tmuxedo for Windows** (early): the tray app that ships and supervises the runner, pairs the PC with a key held by Windows (TPM where present), and can run your terminals as a separate Windows user. See [apps/windows/README.md](apps/windows/README.md). |
 
 The server side (web app, gateway, database) is not in this repository.
 
@@ -24,7 +25,7 @@ The server side (web app, gateway, database) is not in this repository.
 
 ### Architecture
 
-Everything on your machine talks over unix sockets. The only network connection is the one the runner opens
+Everything on your machine talks over unix sockets (named pipes on Windows). The only network connection is the one the runner opens
 **outwards**, a WebSocket to the server's gateway. Nothing listens on a network port, so the machine can sit
 behind NAT or a firewall that allows outbound HTTPS.
 
@@ -37,7 +38,7 @@ flowchart LR
     agents["Shells and coding agents<br/>(Claude Code, Codex, ...)"]
     hook["Agent hook shim<br/>(tmuxedo-runner hook)"]
     cli["tmuxedo CLI / TUI"]
-    mac["tmuxedo for Mac<br/>(menu-bar app, Secure Enclave key)"]
+    mac["tmuxedo for Mac / Windows<br/>(menu-bar or tray app, hardware-held key)"]
     holder -- "PTY" --- agents
     runner -- "holder.sock" --> holder
     agents -. "hooks" .-> hook
@@ -225,11 +226,14 @@ A change to the wire format changes the Rust code, the TypeScript code and the f
 of them.
 
 The Mac app builds with Xcode and XcodeGen on macOS 14 or newer; see [apps/mac/README.md](apps/mac/README.md).
+The Windows app's core builds and tests on any OS, the app itself on Windows with the Rust MSVC toolchain;
+see [apps/windows/README.md](apps/windows/README.md).
 
 CI (`.github/workflows/ci.yml`) runs all of this on every push and pull request: on Linux, and the
 full runner test suite natively on macOS, Intel and Apple Silicon. On all three, the agent detection crate
 (`runner/crates/detect`) must have every line and every branch covered by its tests. It also builds and
-tests the Mac app (unsigned), and runs the publication gate (`scripts/scrub.py`) plus gitleaks and
+tests the Mac app (unsigned), tests the Windows app's core and builds the app and the runner on Windows
+(unsigned), and runs the publication gate (`scripts/scrub.py`) plus gitleaks and
 trufflehog over the whole history.
 
 ## Releases
@@ -278,6 +282,16 @@ server's manifest, enrols the machine and installs the two user services (`tmuxe
 ```sh
 curl -fsSL https://tmuxedo.dev/dl/install.sh | sh
 ```
+
+Or from npm (Node 18 or newer; Linux and macOS, x64 and arm64):
+
+```sh
+npm i -g @tmuxedo/runner
+tmuxedo-runner enrol --server https://tmuxedo.dev
+tmuxedo-runner install-service
+```
+
+An npm install does not update itself; run `npm update -g @tmuxedo/runner`.
 
 With a binary you built yourself:
 

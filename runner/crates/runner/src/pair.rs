@@ -46,7 +46,7 @@ pub fn version_json() -> String {
 pub fn holder_info(socket: &Path) -> String {
     use tmuxedo_holder::wire::{self, Event, Msg, Request, HOLDER_PROTO};
     let none = || json!({ "running": false }).to_string();
-    let Ok(mut s) = std::os::unix::net::UnixStream::connect(socket) else {
+    let Ok(mut s) = crate::platform::connect_local(socket) else {
         return none();
     };
     let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
@@ -250,6 +250,8 @@ pub fn pair_with(
         hooks: true,
         worktree_dir: None,
         automation_labels: Vec::new(),
+        isolation: Default::default(),
+        max_sessions: None,
     };
     cfg.save(config_path)?;
     let _ = writeln!(

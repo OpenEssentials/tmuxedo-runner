@@ -1,8 +1,8 @@
 //! `runner.toml`: server URL and the machine's `tmr.` (aimux-era: `amr.`) token (mode 0600).
 
+use crate::platform::fs::OpenOptionsExt;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,6 +38,16 @@ pub struct RunnerConfig {
     /// empty (the default) = no automation reaches this machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation_labels: Vec<String>,
+    /// Isolation modes for headless command tasks (`[isolation.user]`,
+    /// `[isolation.container]`): a wrapper argv each (crate::isolation).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub isolation: std::collections::BTreeMap<String, crate::isolation::ModeConfig>,
+    /// The most agent sessions this machine runs at once, set here at the
+    /// machine (`tmuxedo config set max-sessions`; crate::session_limit).
+    /// Absent = no local cap; the website's cap (if any) still applies, and
+    /// the lower of the two wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u32>,
 }
 
 fn yes() -> bool {
@@ -91,6 +101,10 @@ impl RunnerConfig {
     /// Write atomically with mode 0600 (the token is a credential).
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let text = toml::to_string(self).map_err(|e| e.to_string())?;
+        // The config folder is the runner's own (private on Windows: its DACL is what 0600 means there).
+        if let Some(dir) = path.parent() {
+            crate::platform::private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
         write_private(path, text.as_bytes())
     }
 }
@@ -112,8 +126,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
+        crate::platform::set_file_mode(&f, 0o600).map_err(|e| e.to_string())?;
         f.write_all(bytes).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
@@ -153,6 +166,7 @@ pub fn http_base(server: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::fs::PermissionsExt;
 
     #[test]
     fn urls() {
@@ -178,6 +192,20 @@ mod tests {
             hooks: true,
             worktree_dir: Some("~/wt".into()),
             automation_labels: vec!["ci".into()],
+            isolation: [(
+                "user".to_string(),
+                crate::isolation::ModeConfig {
+                    wrapper: vec![
+                        "/usr/bin/sudo".into(),
+                        "-n".into(),
+                        "-u".into(),
+                        "task".into(),
+                        "--".into(),
+                    ],
+                },
+            )]
+            .into(),
+            max_sessions: Some(3),
         };
         c.save(&p).unwrap();
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
@@ -186,6 +214,7 @@ mod tests {
         let minimal: RunnerConfig = toml::from_str("server='s'\ntoken='t'").unwrap();
         assert!(minimal.auto_update);
         assert_eq!(minimal.history_lines, None);
+        assert_eq!(minimal.max_sessions, None);
     }
 
     #[test]

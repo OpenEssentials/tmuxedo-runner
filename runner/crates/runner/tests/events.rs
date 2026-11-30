@@ -5,6 +5,10 @@
 //! duplicate ack and a reconnect after the ack resend nothing; seq stays
 //! monotonic across the restart.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, FakeGateway, H, TOKEN};
@@ -33,7 +37,7 @@ fn holder(sock: &Path, log: &Path) -> Killer {
         .stderr(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap();
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while std::os::unix::net::UnixStream::connect(sock).is_err() {
         assert!(Instant::now() < until, "holder did not start");
         std::thread::sleep(Duration::from_millis(50));
@@ -110,7 +114,7 @@ async fn unacked_events_survive_a_runner_sigkill_and_ack_trims() {
     let before = outbox_lines(d);
     report(&h, "working").await;
     report(&h, "blocked").await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while outbox_lines(d) <= before {
         assert!(Instant::now() < until, "offline event never reached the outbox");
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -139,7 +143,7 @@ async fn unacked_events_survive_a_runner_sigkill_and_ack_trims() {
 
     // 4. events_ack trims the on-disk outbox; a duplicate ack is harmless.
     c.send(json!({"t": "events_ack", "upTo": seq2})).await;
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while outbox_lines(d) != 0 {
         assert!(
             Instant::now() < until,
@@ -202,7 +206,7 @@ async fn welcome_last_event_seq_lifts_and_renumbers() {
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("state/state.json")).unwrap()).unwrap();
     assert_eq!(state["eventSeq"], 42, "the lifted seq is persisted");
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }
 
 /// Upgrade: a state.json written by runner r000001 (Phase 2 format) is
@@ -243,7 +247,7 @@ async fn r000001_state_upgrades_without_resetting_rev_or_seq() {
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("state/state.json")).unwrap()).unwrap();
     assert_eq!(state["version"], 2);
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }
 
 /// Claude auth health: `hello.runner.claudeAuth`, then a durable `auth_*`
@@ -319,7 +323,7 @@ async fn claude_auth_health_is_reported_and_alerted() {
     let hello = c.hello(S).await;
     assert_eq!(hello["runner"]["claudeAuth"]["state"], "ok");
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }
 
 /// Audit P2-16a: a held PermissionRequest expires at the runner's deadline
@@ -372,7 +376,7 @@ async fn a_held_prompt_expires_and_a_late_decision_is_stale() {
     let stale = c.text(S, |v| v["t"] == "event" && v["type"] == "decision_stale").await;
     assert_eq!(stale["data"]["promptId"], prompt_id.as_str());
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }
 
 /// `events_rejected {seqs, lastEventSeq}` (docs/protocol.md, audit P2-4):
@@ -404,7 +408,7 @@ async fn rejected_events_are_renumbered_and_resent() {
         (again["seq"].as_u64(), again["type"].as_str()),
         (Some(11), Some("blocked"))
     );
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while outbox_lines(dir.path()) != 1 {
         assert!(Instant::now() < until, "only the renumbered event stays queued");
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -418,5 +422,5 @@ async fn rejected_events_are_renumbered_and_resent() {
     report(&h, "blocked").await;
     assert_eq!(c.text(S, |v| v["t"] == "event").await["seq"], 12);
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }

@@ -72,6 +72,10 @@
       "types": "./dist/checkpoint.d.ts",
       "default": "./dist/checkpoint.js"
     },
+    "./workflow-run": {
+      "types": "./dist/workflow-run.d.ts",
+      "default": "./dist/workflow-run.js"
+    },
     "./needs": {
       "types": "./dist/needs.d.ts",
       "default": "./dist/needs.js"
@@ -99,6 +103,22 @@
     "./queued": {
       "types": "./dist/queued.d.ts",
       "default": "./dist/queued.js"
+    },
+    "./live": {
+      "types": "./dist/live.d.ts",
+      "default": "./dist/live.js"
+    },
+    "./preview": {
+      "types": "./dist/preview.d.ts",
+      "default": "./dist/preview.js"
+    },
+    "./sessions": {
+      "types": "./dist/sessions.d.ts",
+      "default": "./dist/sessions.js"
+    },
+    "./profiles": {
+      "types": "./dist/profiles.d.ts",
+      "default": "./dist/profiles.js"
     }
   },
   "files": [

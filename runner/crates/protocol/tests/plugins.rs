@@ -140,3 +140,23 @@ fn usage_alert_levels_parse_like_the_typescript_side() {
         assert_eq!(one(case["alerts"].clone()), want, "{case}");
     }
 }
+
+#[test]
+fn usage_lazy_pct_and_links_check_like_the_typescript_side() {
+    use tmuxedo_protocol::plugins::usage_link_ok;
+    let one = |pct: Value| {
+        let v = serde_json::json!([{ "id": "claude", "settings": { "usage": { "enabled": true, "lazyPct": pct } } }]);
+        parse_config_plugins(&v).unwrap()[0].1.usage_lazy_pct
+    };
+    for case in fx()["usage_lazy_pct"].as_array().unwrap() {
+        let want = case["want"].as_u64().map(|w| w as u8);
+        assert_eq!(one(case["lazyPct"].clone()), want, "{case}");
+    }
+    for case in fx()["usage_links"].as_array().unwrap() {
+        assert_eq!(
+            usage_link_ok(case["link"].as_str().unwrap()),
+            case["ok"].as_bool().unwrap(),
+            "{case}"
+        );
+    }
+}

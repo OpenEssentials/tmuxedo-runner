@@ -6,6 +6,10 @@
 //! pane's `TMUXEDO_FILES_DIR`, the disk frame, and which caller may use
 //! which method.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{FakeGateway, TOKEN};
@@ -75,7 +79,7 @@ async fn an_upload_survives_a_runner_restart_and_a_download_comes_back_in_frames
             .stderr(std::fs::File::create(d.join("holder.log")).unwrap())
             .spawn()
             .unwrap();
-        let until = Instant::now() + S;
+        let until = Instant::now() + common::patience(S);
         while std::os::unix::net::UnixStream::connect(&hsock).is_err() {
             assert!(Instant::now() < until, "holder did not start");
             std::thread::sleep(Duration::from_millis(50));
@@ -235,7 +239,7 @@ async fn an_upload_survives_a_runner_restart_and_a_download_comes_back_in_frames
     // The paths can be longer than the pane is wide (macOS temp folders): the
     // rows are joined, so a wrapped path reads whole (the paths hold no spaces).
     let root = files_root.canonicalize().unwrap().display().to_string();
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         let r = common::call_once(
             &rsock,
@@ -412,6 +416,9 @@ async fn a_file_request_is_a_needs_you_item_and_an_upload_answers_it() {
     c.text_t(S, "hello").await;
     c.send(json!({"t": "welcome", "machineId": "m1", "userId": "u1", "lastEventSeq": 0, "features": ["needs"]}))
         .await;
+    // The machine's (empty) needs set is the runner's answer to a needs-relaying welcome: until it
+    // comes, the runner may not know web relays needs and the event would carry no item id.
+    c.text(S, |v| v["t"] == "needs" && v["paneId"] == "").await;
     let _h = common::H::attach_to(&sock).await;
     let cwd = dir.path().display().to_string();
     let ask = |what: &str| {
@@ -549,7 +556,7 @@ async fn a_file_request_is_a_needs_you_item_and_an_upload_answers_it() {
     ask("a photo of the whiteboard").await;
     let b = ask("a photo of the whiteboard").await;
     let newest = format!("file-{}", b["result"]["requestId"].as_str().unwrap());
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     loop {
         let l = common::call_once(&sock, &json!({"id": "l2", "method": "needs.list", "params": {}})).await;
         let ids: Vec<String> = l["result"]["items"]

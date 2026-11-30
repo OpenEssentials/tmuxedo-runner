@@ -11,7 +11,6 @@
 
 use crate::api::{err, ApiErr, ApiResult};
 use crate::daemon::Daemon;
-use crate::events::Event;
 use crate::plugin::{self, LogEntry};
 use serde_json::{json, Value};
 
@@ -23,6 +22,7 @@ pub const METHODS: &[&str] = &[
     "plugin.action.list",
     "plugin.action.invoke",
     "plugin.log.list",
+    "plugin.widget_read",
 ];
 
 fn opt_str<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
@@ -50,17 +50,9 @@ impl Daemon {
                 let on = method == "plugin.enable";
                 self.plugins.loaded(&id).ok_or_else(|| not_found(&id))?;
                 if self.plugins.enabled(&id) != on {
-                    self.plugins
-                        .set_enabled(&id, on)
+                    self.plugin_set_enabled(&id, on)
+                        .await
                         .map_err(|e| err("plugin_not_found", e))?;
-                    self.sync_skills();
-                    self.plugin_toggled(&id, on);
-                    if on {
-                        self.plugin_recheck(&id).await;
-                    } else {
-                        self.prt.auth.remove(&id);
-                    }
-                    self.plugin_ui_changed(&id).await;
                 }
                 let info = self.plugins.infos(Some(&id)).remove(0);
                 let t = if on { "plugin_enabled" } else { "plugin_disabled" };
@@ -79,8 +71,49 @@ impl Daemon {
                 let logs: Vec<&LogEntry> = self.plugins.logs(opt_str(p, "plugin_id"), limit);
                 Ok(json!({ "type": "plugin_log_list", "logs": logs }))
             }
+            "plugin.widget_read" => self.plugin_widget_read(p),
             m => Err(err("unknown_method", format!("unknown method {m}"))),
         }
+    }
+
+    /// Turn a loaded plugin on or off, with everything that follows (skills,
+    /// helpers, logins, surfaces): `plugin.enable` / `plugin.disable` and the
+    /// setup profile's plugins step (crate::profile).
+    pub(crate) async fn plugin_set_enabled(&mut self, id: &str, on: bool) -> Result<(), String> {
+        self.plugins.set_enabled(id, on)?;
+        self.sync_skills();
+        self.plugin_toggled(id, on);
+        if on {
+            self.plugin_recheck(id).await;
+        } else {
+            self.helpers.stop(id);
+            self.prt.auth.remove(id);
+        }
+        self.plugin_ui_changed(id).await;
+        Ok(())
+    }
+
+    /// `plugin.widget_read {plugin_id, widget}`: the newest `widget_data` the
+    /// plugin's helper sent for a `data = "custom"` widget (crate::plugin_helper),
+    /// starting the helper on the first read. Local socket only.
+    fn plugin_widget_read(&mut self, p: &Value) -> ApiResult {
+        let id = opt_str(p, "plugin_id").ok_or_else(|| err("invalid_params", "plugin_id is required"))?;
+        let widget = opt_str(p, "widget").ok_or_else(|| err("invalid_params", "widget is required"))?;
+        let l = self.plugins.loaded(id).ok_or_else(|| not_found(id))?;
+        if !l.enabled {
+            return Err(err("plugin_disabled", format!("plugin {id} is disabled")));
+        }
+        let decls = l.plugin.manifest().widget.clone();
+        if !decls
+            .iter()
+            .any(|d| d.name == widget && d.data == crate::plugin_helper::CUSTOM)
+        {
+            return Err(err("not_found", format!("plugin {id} has no custom widget {widget}")));
+        }
+        let (root, tier) = (std::path::PathBuf::from(&l.root), l.tier);
+        self.helpers
+            .read(id, &root, tier, &decls, widget)
+            .map_err(|e| err("not_supported", e))
     }
 
     /// Enabling writes the plugin's shim and generated files; disabling
@@ -220,36 +253,9 @@ impl Daemon {
     /// A new tab (in the context's workspace, else the focused one) running
     /// `argv`, then a login shell. argv comes from the manifest only.
     async fn plugin_run_in_new_tab(&mut self, ctx: &Value, label: &str, argv: &[String]) -> Result<String, String> {
-        let ws = match opt_str(ctx, "workspace_id") {
-            Some(w) => w.to_string(),
-            None => self
-                .state
-                .focused_workspace()
-                .map(|w| w.id.clone())
-                .ok_or("no workspace")?,
-        };
-        let cwd = match opt_str(ctx, "focused_pane_cwd") {
-            Some(c) => c.to_owned(),
-            None => self.new_pane_cwd(self.state.workspace(&ws).map(|w| w.cwd.clone())),
-        };
-        let cmd = argv.iter().map(|a| plugin::sh_quote(a)).collect::<Vec<_>>().join(" ");
-        let run = plugin::run_then_shell(&self.shell, &cmd);
-        let default = self.default_argv();
-        let (tab, pane) = self
-            .state
-            .create_tab(
-                &ws,
-                &cwd,
-                Some(label.chars().take(40).collect()),
-                default,
-                Default::default(),
-            )
-            .map_err(|e| e.1)?;
-        let _ = self.state.focus_pane(&pane);
-        self.spawn_pane(&pane, Some(run));
-        self.emit(Event::new("tab_created", json!({ "tab": self.tab_info(&tab) })));
-        self.emit(Event::new("pane_created", json!({ "pane": self.pane_info(&pane) })));
-        self.commit_topology().await;
+        let ws = opt_str(ctx, "workspace_id").map(str::to_owned);
+        let cwd = opt_str(ctx, "focused_pane_cwd").map(str::to_owned);
+        let (_, pane) = self.open_in_new_tab(ws.as_deref(), cwd, label, argv).await?;
         Ok(format!("opened {pane}"))
     }
 }

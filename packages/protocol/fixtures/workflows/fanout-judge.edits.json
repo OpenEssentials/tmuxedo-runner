@@ -1,0 +1,12 @@
+[
+  { "op": "set_top", "key": "name", "value": "Fan-out then judge" },
+  { "op": "set_top", "key": "description", "value": "Three builders and a judge." },
+  { "op": "set_step", "step": "build", "key": "role", "value": "builder@4" },
+  { "op": "set_step", "step": "build", "key": "subagents", "value": ["explorer"] },
+  { "op": "set_step", "step": "judge", "key": "prompt", "value": "Pick one." },
+  { "op": "unset_step", "step": "judge", "key": "color" },
+  { "op": "set_step", "step": "ship", "key": "needs_you", "value": "reply" },
+  { "op": "add_step", "fields": { "id": "announce", "after": ["ship"], "agent": { "plugin": "codex" }, "prompt": "Write the note." } },
+  { "op": "set_layout", "step": "judge", "x": 400, "y": 150 },
+  { "op": "set_layout", "step": "announce", "x": 900, "y": 140 }
+]

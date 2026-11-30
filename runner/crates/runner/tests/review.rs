@@ -3,9 +3,13 @@
 //! runner daemon and a fake gateway, on a temporary repository. The folder
 //! comes from the runner's record of the session; a request never names one.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
-use common::{options, start_holder, FakeGateway};
+use common::{options, start_holder, FakeGateway, H};
 use serde_json::json;
 use std::path::Path;
 use std::process::Command;
@@ -54,7 +58,9 @@ async fn review_reads_a_sessions_repository_through_the_gateway() {
 
     let holder = start_holder(dir.path());
     let gw = FakeGateway::start().await;
-    let task = tokio::spawn(daemon::run(options(dir.path(), &gw.url, holder.clone())));
+    let o = options(dir.path(), &gw.url, holder.clone());
+    let sock = o.runner_socket.clone();
+    let task = tokio::spawn(daemon::run(o));
     let mut c = gw.accept(S).await.expect("runner dials out");
     let hello = c.hello(S).await;
     assert!(hello.to_string().contains("\"review\""), "{hello}");
@@ -64,6 +70,11 @@ async fn review_reads_a_sessions_repository_through_the_gateway() {
         .await;
     let w = c.res("w").await;
     let pane = w["result"]["root_pane"]["pane_id"].as_str().unwrap().to_string();
+    // The folder is the shell's own once it runs (before its exec, the pane's process is the holder's fork).
+    let h = H::attach_to(&sock).await;
+    h.ok("pane.send_text", json!({"pane_id": pane, "text": "echo rv-$((2*3))\n"}))
+        .await;
+    h.wait_text(&pane, "rv-6").await;
 
     c.send(json!({"t":"req","id":"s","method":"git.status","params":{"pane": pane}}))
         .await;
@@ -81,7 +92,7 @@ async fn review_reads_a_sessions_repository_through_the_gateway() {
     let d = c.res("d").await;
     assert!(d["result"]["patch"].as_str().unwrap().contains("+two"), "{d}");
 
-    // A path that escapes, a session that does not exist, and discard (not built).
+    // A path that escapes, and a session that does not exist.
     c.send(json!({"t":"req","id":"e","method":"git.diff","params":{"pane": pane, "path": "../x"}}))
         .await;
     assert_eq!(c.res("e").await["error"]["code"], "invalid_path");
@@ -90,7 +101,11 @@ async fn review_reads_a_sessions_repository_through_the_gateway() {
     assert_eq!(c.res("f").await["error"]["code"], "not_found");
     c.send(json!({"t":"req","id":"g","method":"git.discard","params":{"pane": pane}}))
         .await;
-    assert_eq!(c.res("g").await["error"]["code"], "not_supported");
+    // Discard puts the change back, after a checkpoint of it.
+    let g = c.res("g").await;
+    assert_eq!(g["result"]["type"], "git_discarded", "{g}");
+    assert_eq!(g["result"]["files"], 1, "{g}");
+    assert_eq!(std::fs::read_to_string(proj.join("a.txt")).unwrap(), "one\n");
     c.send(json!({"t":"req","id":"h","method":"git.status","params":{"pane": pane, "chat": "c1"}}))
         .await;
     assert_eq!(c.res("h").await["error"]["code"], "invalid_params");

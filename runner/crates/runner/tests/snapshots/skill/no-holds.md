@@ -40,8 +40,17 @@ Files the person uploads (from the browser, their phone or `tmuxedo upload`) arr
 - To ask for a file, run `tmuxedo files request "what you need"`: the person gets an upload button, and the file lands in the inbox.
 - Uploads are at most 2.0 GiB; files are removed after 14 days unless the person pins them.
 
+## Other agents on this machine
+
+You can read and drive the other agent sessions on this machine, as the person can, without a token. Do it when your task calls for it (a helper you started, a session the person pointed you to); what you type there shows as yours.
+
+- Agents in terminals: `tmuxedo agent list`, `tmuxedo agent read <pane> --source recent-unwrapped` (the screen, long lines whole), `tmuxedo agent wait <pane>`, `tmuxedo agent prompt <pane> <text> --wait`. A full-screen agent's screen holds only what it shows now: `tmuxedo agent read <pane> --source transcript` gives its whole conversation from its own transcript, when its agent keeps one.
+- You cannot answer another session's approval or question, and you cannot turn on Auto-approve: those stay with the person. When a session waits on them (`chat wait` says `needs`), tell the person; do not type an answer into its terminal.
+
 ## Limits
 
 - New panes open in `~/work`; keep your work in a project folder there.
 - Everything printed here is shown on the person's devices and kept in the pane's history: never print passwords, tokens or keys.
+- A tmuxedo API token can be locked to the addresses its owner listed. A call made with one from anywhere else answers `403 ip_not_allowed`, naming the address the server saw: retrying will not help, so tell the person which address it was and let them add it or run the call from a listed place.
+- Approvals and questions are the person's to answer: typing into a pane whose agent is waiting on them is refused (`awaiting_person`). Wait for the answer, then carry on.
 - `/home/dev/.local/state/tmuxedo` holds tmuxedo's own files (including this skill); they are regenerated, so do not edit them.

@@ -86,5 +86,5 @@ async fn project_env_follows_the_repository() {
         .await;
     assert_eq!(r["result"]["project"], "github.com/org/shop");
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(crate::common::patience(S), task).await;
 }

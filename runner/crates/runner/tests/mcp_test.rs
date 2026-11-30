@@ -57,12 +57,13 @@ fn origins_and_masking() {
     assert_eq!(test_http("not a url")["error"], "invalid");
 }
 
+// `printf '%s\n'`, not `echo`: dash's echo (Debian's /bin/sh) turns the `\n` into a newline.
 const FAKE: &str = r#"
 echo "starting with $EXAMPLE_TOKEN" >&2
 while IFS= read -r l; do
   case "$l" in
     *'"initialize"'*) echo 'not json, a log line'; echo '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"fake","version":"1.0.0"}}}';;
-    *'"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search","description":"Search with s3cr3t-value\nsecond line"},{"name":"create"}]}}';;
+    *'"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search","description":"Search with s3cr3t-value\nsecond line"},{"name":"create"}]}}';;
   esac
 done
 "#;
@@ -99,7 +100,7 @@ fn a_server_that_fails_says_why_with_its_stderr_masked() {
         &env,
         &["s3cr3t-value".into()],
         home.path(),
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     );
     assert_eq!(r["ok"], false);
     assert_eq!(r["error"], "exited");

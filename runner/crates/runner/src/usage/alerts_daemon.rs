@@ -47,9 +47,12 @@ impl Daemon {
                 a.used_pct
             );
         }
-        let changed = open != self.usage_open || self.usage_lazy_tick();
+        let (lazy_changed, woken) = self.usage_lazy_tick();
+        let changed = open != self.usage_open || lazy_changed;
         self.usage_open = open;
-        for (plugin, panes) in self.usage_alerts.resume_due(now_s) {
+        for (plugin, mut panes) in self.usage_alerts.resume_due(now_s) {
+            // An agent the lazy resume just started is not also sent `continue`.
+            panes.retain(|p| !woken.contains(p));
             self.usage_resume(&plugin, &panes);
         }
         if changed {
@@ -127,11 +130,31 @@ impl Daemon {
                         v
                     })
                     .collect();
-                serde_json::json!({ "plugin": r.plugin, "name": name, "windows": windows, "observedAt": r.observed_at })
+                let mut v = serde_json::json!({ "plugin": r.plugin, "name": name, "mode": r.mode, "windows": windows, "observedAt": r.observed_at });
+                if let Some(m) = &r.metered {
+                    v["metered"] = serde_json::json!({ "tokens": m.tokens, "costUsd": m.cost_usd, "estimate": true, "period": m.period });
+                }
+                v
             })
             .collect();
         let on = self.plugins.active().any(|p| self.plugins.usage_enabled(p.id()));
-        serde_json::json!({ "type": "usage_list", "enabled": on, "records": records })
+        // Agents with no usage source of their own (Cursor): where their plan is shown, while
+        // AI usage is on and the agent is installed here.
+        let links: Vec<serde_json::Value> = if on {
+            self.plugins
+                .active()
+                .filter(|p| self.wire.agent_versions.get(p.id()).is_some_and(Option::is_some))
+                .filter_map(|p| {
+                    let m = p.manifest();
+                    let url = m.usage.as_ref()?.link.clone()?;
+                    tmuxedo_protocol::plugins::usage_link_ok(&url)
+                        .then(|| serde_json::json!({ "plugin": m.id, "name": m.name, "url": url }))
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        serde_json::json!({ "type": "usage_list", "enabled": on, "records": records, "metered": self.otlp_list(), "links": links })
     }
 
     /// "Resume at reset" or "Don't resume" on a limit item: Some(outcome).

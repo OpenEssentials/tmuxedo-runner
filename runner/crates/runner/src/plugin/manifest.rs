@@ -25,6 +25,10 @@ pub const CAPABILITIES: &[&str] = &[
     "secrets.inject",
     "prompt.keystroke",
     "usage.report",
+    "events.receive",
+    "live.capture",
+    "live.input",
+    "live.devices",
 ];
 
 /// Keys a `[keystroke]` allowlist may name (D-12): digits and letters one at
@@ -118,8 +122,20 @@ pub struct Manifest {
     pub publisher: String,
     #[serde(default)]
     pub description: String,
+    /// What the plugin is (`kind`): `agent` (the default; an agent CLI) or
+    /// `live-source` (a live-view source, docs/design/live-view.md §7).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Agent status events this plugin subscribes to (`events = [...]`, at
+    /// the top of the manifest; needs `events.receive`). The host hands it
+    /// only these (super::manifest_events).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
+    /// A live source's `[live]` (kind `live-source` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveSection>,
     #[serde(default)]
     pub agent: AgentSection,
     #[serde(default)]
@@ -169,10 +185,21 @@ pub struct Manifest {
     /// much of a plan's limits is used. Absent = no gauge.
     #[serde(default)]
     pub usage: Option<UsageSection>,
+    /// Plugin widgets (`[[widget]]`, `widget.v1`, docs/design/widgets.md §7):
+    /// declarative dashboards drawn by `tmuxedo widget <plugin>:<name>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widget: Vec<WidgetDecl>,
 }
 
+pub use super::manifest_events::{min_gap, EventRouter, EVENTS_CAPABILITY, EVENTS_PER_SECOND, SUBSCRIBABLE_EVENTS};
+pub use super::manifest_live::{
+    LiveSection, LIVE_CAPABILITIES, LIVE_CAPTURE, LIVE_DEVICES, LIVE_DEVICE_KINDS, LIVE_INPUT, LIVE_KINDS, PLUGIN_KINDS,
+};
 pub use super::manifest_usage::{
-    UsageContextMap, UsageSection, UsageSource, UsageWindowMap, USAGE_CAPABILITY, USAGE_SOURCE_KINDS,
+    UsageContextMap, UsageOtlp, UsageSection, UsageSource, UsageWindowMap, USAGE_CAPABILITY, USAGE_SOURCE_KINDS,
+};
+pub use super::manifest_widget::{
+    WidgetDecl, WidgetItem, WIDGET_CHANNELS, WIDGET_KINDS, WIDGET_MAX, WIDGET_MAX_ITEMS, WIDGET_SCHEMA,
 };
 
 /// How a plugin's CLI runs helpers (`multi_agent.subagents`).
@@ -209,6 +236,15 @@ pub struct MultiAgentSection {
     pub hosts: Vec<String>,
     #[serde(default)]
     pub limits: MultiAgentLimits,
+    /// Background sessions outside tmuxedo's panes (D-18; crate::background):
+    /// the CLI's arguments that print them as JSON (Claude: `agents --json`).
+    /// Empty: the CLI has none, or none that is machine-readable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_list: Vec<String>,
+    /// The CLI's arguments that open one of them in a terminal; `{id}` is
+    /// the session's id (Claude: `attach {id}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attach_argv: Vec<String>,
 }
 
 /// The CLI's own setting keys behind a role's `limits`; empty = the CLI has none.
@@ -225,6 +261,20 @@ pub struct MultiAgentLimits {
 impl MultiAgentSection {
     pub fn native(&self) -> bool {
         self.subagents == "native"
+    }
+
+    /// As `hello.runner.plugins[].multiAgent` says it.
+    pub fn wire(&self) -> tmuxedo_protocol::plugins::PluginMultiAgent {
+        let key = |k: &String| (!k.is_empty()).then(|| k.clone());
+        tmuxedo_protocol::plugins::PluginMultiAgent {
+            subagents: self.subagents.clone(),
+            role_fields: self.role_fields.clone(),
+            hosts: self.hosts.clone(),
+            limits: tmuxedo_protocol::plugins::PluginMultiAgentLimits {
+                max_concurrency: key(&self.limits.max_concurrency),
+                max_depth: key(&self.limits.max_depth),
+            },
+        }
     }
 
     /// How far this CLI's helper format carries `field` (one of [`ROLE_FIELDS`]).
@@ -396,6 +446,22 @@ pub struct ChatSection {
     pub mode_flag: String,
     #[serde(default)]
     pub modes: Vec<ChatMode>,
+    /// The flag that takes a model name (`--model`). Empty: the CLI's own
+    /// default model only (`chat.start` with a `model` is refused).
+    #[serde(default)]
+    pub model_flag: String,
+    /// The flag that takes a generated MCP config file (`--mcp-config`), and
+    /// the one that makes it the only MCP the CLI loads
+    /// (`--strict-mcp-config`). Both empty: a chat cannot pick its MCP
+    /// servers (`chat.start` with `mcp` is refused, `mcp_unsupported`).
+    #[serde(default)]
+    pub mcp_config_flag: String,
+    #[serde(default)]
+    pub mcp_strict_flag: String,
+    /// Variables set on the child of a strict-MCP chat (Claude's
+    /// `ENABLE_CLAUDEAI_MCP_SERVERS=false`: no claude.ai connectors).
+    #[serde(default)]
+    pub mcp_strict_env: std::collections::BTreeMap<String, String>,
     /// Login kinds that may always use chat (D-C4). `subscription` not
     /// listed: allowed only when web's chat policy says so (admins by default).
     #[serde(default)]
@@ -893,6 +959,15 @@ impl Manifest {
         self.capabilities.iter().any(|c| c == capability)
     }
 
+    /// `kind`, `agent` when the manifest does not say.
+    pub fn kind(&self) -> &str {
+        if self.kind.is_empty() {
+            "agent"
+        } else {
+            &self.kind
+        }
+    }
+
     pub fn agent_label(&self) -> &str {
         self.agent.labels.first().map(String::as_str).unwrap_or(&self.id)
     }
@@ -927,6 +1002,17 @@ impl Manifest {
         for c in &self.capabilities {
             if !CAPABILITIES.contains(&c.as_str()) {
                 e.push(format!("unknown capability {c:?}"));
+            }
+        }
+        match self.kind() {
+            "agent" => self.lint_not_live(&mut e),
+            "live-source" => {
+                self.lint_live(&mut e);
+                return e;
+            }
+            k => {
+                e.push(format!("kind {k:?} is not one of {PLUGIN_KINDS:?}"));
+                return e;
             }
         }
         if self.agent.labels.is_empty() {
@@ -1316,6 +1402,8 @@ impl Manifest {
         self.lint_needs(&mut e);
         self.lint_multi_agent(&mut e);
         self.lint_usage(&mut e);
+        self.lint_widgets(&mut e);
+        self.lint_events(&mut e);
         e
     }
 
@@ -1382,6 +1470,12 @@ impl Manifest {
                 "multi_agent.hosts must name this plugin ({:?}): a CLI with helpers hosts its own roles",
                 self.id
             ));
+        }
+        if !m.attach_argv.is_empty() && m.background_list.is_empty() {
+            e.push("multi_agent.attach_argv needs background_list: only a listed session can be opened".into());
+        }
+        if !m.attach_argv.is_empty() && !m.attach_argv.iter().any(|a| a.contains("{id}")) {
+            e.push("multi_agent.attach_argv must name the session with {id}".into());
         }
         if m.subagents == "none"
             && !(m.role_fields.is_empty() && m.hosts.is_empty() && m.limits == MultiAgentLimits::default())
@@ -1608,6 +1702,19 @@ kind = "pane.run"
         ] {
             assert!(e.contains(want), "missing {want:?} in:\n{e}");
         }
+    }
+
+    #[test]
+    fn multi_agent_background_sessions_lint() {
+        let ok = MINIMAL.to_string()
+            + "[multi_agent]\nsubagents = \"none\"\nbackground_list = [\"agents\", \"--json\"]\nattach_argv = [\"attach\", \"{id}\"]\n";
+        let m = Manifest::parse(&ok).unwrap();
+        assert_eq!(m.lint(), Vec::<String>::new());
+        assert_eq!(m.multi_agent.as_ref().unwrap().attach_argv, ["attach", "{id}"]);
+        let bad = MINIMAL.to_string() + "[multi_agent]\nsubagents = \"none\"\nattach_argv = [\"attach\"]\n";
+        let e = Manifest::parse(&bad).unwrap().lint().join("\n");
+        assert!(e.contains("attach_argv needs background_list"), "{e}");
+        assert!(e.contains("must name the session with {id}"), "{e}");
     }
 
     #[test]

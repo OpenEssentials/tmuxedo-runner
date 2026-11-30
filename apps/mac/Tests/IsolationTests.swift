@@ -242,6 +242,7 @@ final class HelperCoreTests: XCTestCase {
         XCTAssertEqual(env["HOME"], Iso.home)
         XCTAssertEqual(env["TMUXEDO_SIGNER_SOCKET"], Iso.signerSocket)
         XCTAssertEqual(env["TMUXEDO_RUNNER_SOCKET_GROUP"], "601")
+        XCTAssertEqual(env["TMUXEDO_LIVE_WINDOWS"], "1")
         XCTAssertEqual(r["StandardOutPath"] as? String, Iso.runnerLog)
         let h = HelperCore.holderPlist(runner: Iso.runnerPath)
         XCTAssertEqual(h["UserName"] as? String, "tmuxedo")

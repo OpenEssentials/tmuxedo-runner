@@ -1,6 +1,7 @@
 //! `install-service` / `uninstall-service`: two user services, the holder and
 //! the runner, so restarting or upgrading the runner never touches the
-//! holder (decision 0001). systemd --user on Linux, LaunchAgents on macOS.
+//! holder (decision 0001). systemd --user on Linux, LaunchAgents on macOS,
+//! per-user logon tasks on Windows (docs/design/windows.md §5).
 //!
 //! **Moving from the aimux-era services** (`aimux-holder.service` /
 //! `aimux-runner.service`, LaunchAgents `ai.aimux.*`) without ending a session:
@@ -24,7 +25,13 @@ pub const LEGACY_RUNNER_UNIT: &str = "aimux-runner.service";
 pub const LEGACY_HOLDER_LABEL: &str = "ai.aimux.holder";
 pub const LEGACY_RUNNER_LABEL: &str = "ai.aimux.runner";
 
-pub fn holder_unit(exe: &Path) -> String {
+/// systemd's `Environment=` value for PATH: quoted, `%` doubled (a specifier otherwise).
+fn unit_path(path: &str) -> String {
+    format!("\"PATH={}\"", path.replace('%', "%%"))
+}
+
+/// `path`: crate::agent_path::service_path, so the agent CLIs are found.
+pub fn holder_unit(exe: &Path, path: &str) -> String {
     format!(
         "[Unit]
 Description=tmuxedo PTY holder (keeps terminal sessions alive across runner restarts)
@@ -32,6 +39,8 @@ Documentation=https://tmuxedo.dev
 
 [Service]
 Type=simple
+# The login shell's PATH and the usual install folders (install-service writes it).
+Environment={path}
 # --wait: while an older holder still serves sessions, stand by until it exits.
 ExecStart={exe} holder --wait
 Restart=always
@@ -42,11 +51,12 @@ KillMode=control-group
 [Install]
 WantedBy=default.target
 ",
-        exe = exe.display()
+        exe = exe.display(),
+        path = unit_path(path)
     )
 }
 
-pub fn runner_unit(exe: &Path) -> String {
+pub fn runner_unit(exe: &Path, path: &str) -> String {
     format!(
         "[Unit]
 Description=tmuxedo runner (connects this machine to tmuxedo)
@@ -57,6 +67,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# The login shell's PATH and the usual install folders, so agent CLIs are found.
+Environment={path}
 ExecStart={exe} run --no-start-holder
 Restart=always
 RestartSec=2
@@ -67,11 +79,12 @@ RestartPreventExitStatus={code}
 WantedBy=default.target
 ",
         exe = exe.display(),
-        code = crate::EXIT_NO_RESTART
+        code = crate::EXIT_NO_RESTART,
+        path = unit_path(path)
     )
 }
 
-pub fn launch_agent(label: &str, exe: &Path, args: &[&str], log: &Path) -> String {
+pub fn launch_agent(label: &str, exe: &Path, args: &[&str], log: &Path, path: &str) -> String {
     let args_xml: String = std::iter::once(exe.display().to_string())
         .chain(args.iter().map(|s| s.to_string()))
         .map(|a| format!("    <string>{}</string>\n", xml_escape(&a)))
@@ -86,6 +99,11 @@ pub fn launch_agent(label: &str, exe: &Path, args: &[&str], log: &Path) -> Strin
   <key>ProgramArguments</key>
   <array>
 {args_xml}  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{path}</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -99,12 +117,292 @@ pub fn launch_agent(label: &str, exe: &Path, args: &[&str], log: &Path) -> Strin
 </dict>
 </plist>
 "#,
-        log = xml_escape(&log.display().to_string())
+        log = xml_escape(&log.display().to_string()),
+        path = xml_escape(path)
     )
 }
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Windows logon tasks (docs/design/windows.md §5), in their own Task
+/// Scheduler folder.
+pub const HOLDER_TASK: &str = "\\tmuxedo\\holder";
+pub const RUNNER_TASK: &str = "\\tmuxedo\\runner";
+
+/// How long the Windows supervisor waits before starting its child again
+/// (the systemd units' `RestartSec=2`).
+pub const SUPERVISE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One argument for a Task Scheduler `<Arguments>` string, which the
+/// program's C runtime splits by the usual Windows rules.
+fn task_arg(a: &str, out: &mut String) {
+    tmuxedo_holder::platform::spawn::quote_arg(a, out);
+}
+
+/// The task definition (Task Scheduler schema 1.2) for one logon task: start
+/// at this user's logon, only while they are logged on (their own token, no
+/// stored password, no elevation), one instance, no time limit, normal
+/// priority, on battery too. The action is `exe supervise -- <args>`: Task
+/// Scheduler's own restart-on-failure waits at least a minute and is not
+/// documented to fire on a non-zero exit, so the supervisor restarts the
+/// program every 2 s itself (as `Restart=always`), and the task's restart
+/// setting only covers the supervisor.
+pub fn logon_task_xml(user_sid: &str, exe: &Path, args: &[&str], description: &str) -> String {
+    let mut a = String::new();
+    for (i, arg) in ["supervise", "--"].iter().chain(args).enumerate() {
+        if i > 0 {
+            a.push(' ');
+        }
+        task_arg(arg, &mut a);
+    }
+    let sid = xml_escape(user_sid);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{description}</Description>
+    <URI>{uri}</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{sid}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{sid}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>{args}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        description = xml_escape(description),
+        uri = xml_escape(if args.first() == Some(&"holder") {
+            HOLDER_TASK
+        } else {
+            RUNNER_TASK
+        }),
+        exe = xml_escape(&exe.display().to_string()),
+        args = xml_escape(&a),
+    )
+}
+
+/// The file `schtasks /XML` reads: UTF-16 little-endian with a byte-order
+/// mark, as the declaration says.
+pub fn utf16_file(text: &str) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xFE];
+    for u in text.encode_utf16() {
+        out.extend(u.to_le_bytes());
+    }
+    out
+}
+
+/// Windows: register (or replace) the two logon tasks with `schtasks.exe`
+/// and start them now. `tmp` holds the task files for the moment
+/// `schtasks` reads them.
+pub fn schtasks_install_plan(tmp: &Path, exe: &Path, user_sid: &str) -> Vec<Step> {
+    schtasks_register_plan(tmp, exe, user_sid, true)
+}
+
+/// As [`schtasks_install_plan`]; `start` false only registers (the tasks
+/// already run: a runner that found itself at a new path, [`follow_binary`]).
+pub fn schtasks_register_plan(tmp: &Path, exe: &Path, user_sid: &str, start: bool) -> Vec<Step> {
+    let mut s = vec![];
+    for (task, args, what) in [
+        (
+            HOLDER_TASK,
+            vec!["holder", "--wait"],
+            "tmuxedo terminal holder (keeps terminal sessions alive across runner restarts)",
+        ),
+        (
+            RUNNER_TASK,
+            vec!["run", "--no-start-holder"],
+            "tmuxedo runner (connects this machine to tmuxedo)",
+        ),
+    ] {
+        let file = tmp.join(format!("{}.xml", task.rsplit('\\').next().unwrap_or("task")));
+        let f = file.to_string_lossy().into_owned();
+        s.push(Step::WriteBytes(
+            file.clone(),
+            utf16_file(&logon_task_xml(user_sid, exe, &args, what)),
+        ));
+        s.push(Step::Run(cmd(&["schtasks", "/Create", "/TN", task, "/XML", &f, "/F"])));
+        s.push(Step::Remove(file));
+        if start {
+            s.push(Step::Try(cmd(&["schtasks", "/Run", "/TN", task])));
+            s.push(Step::Say(format!("installed the logon task {task}")));
+        } else {
+            s.push(Step::Say(format!("the logon task {task} now starts {}", exe.display())));
+        }
+    }
+    s
+}
+
+/// The program a registered task starts: `<Command>` of the XML that
+/// `schtasks /Query /XML` prints (entities undone). None when there is none.
+pub fn task_command(xml: &str) -> Option<String> {
+    let start = xml.find("<Command>")? + "<Command>".len();
+    let end = start + xml[start..].find("</Command>")?;
+    let raw = xml[start..end].trim();
+    let raw = raw.trim_matches('"');
+    let text = raw
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether a task that starts `registered` must be registered again for
+/// `exe`: it names another file (Windows compares names without case). No
+/// task (not installed, or unreadable) changes nothing.
+pub fn tasks_need_update(registered: Option<&str>, exe: &Path) -> bool {
+    let norm = |s: &str| {
+        let s = s.replace('/', "\\");
+        s.strip_prefix("\\\\?\\").unwrap_or(&s).to_lowercase()
+    };
+    registered.is_some_and(|r| norm(r) != norm(&exe.to_string_lossy()))
+}
+
+/// Text that `schtasks` printed: UTF-16 little-endian when it says so
+/// (a byte-order mark, or a NUL in every second byte), else UTF-8 or the
+/// console's code page read as UTF-8 (the XML is ASCII but for paths).
+pub fn decode_output(bytes: &[u8]) -> String {
+    let utf16 = bytes.starts_with(&[0xFF, 0xFE])
+        || (bytes.len() >= 4 && bytes.len() & 1 == 0 && bytes.iter().skip(1).step_by(2).take(16).all(|b| *b == 0));
+    if utf16 {
+        let body = bytes.strip_prefix(&[0xFF, 0xFE][..]).unwrap_or(bytes);
+        let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Windows: when the logon tasks start another binary than this one (an
+/// update or the installer put a new version in a new `app-<version>`
+/// folder, windows.md §5, §12.2), register both again for this path. The
+/// running tasks are not restarted: the next start (logon, the supervisor's
+/// restart) runs this binary. Nothing when the tasks are not installed.
+#[cfg(windows)]
+pub fn follow_binary() -> Result<bool, String> {
+    let exe = crate::update::current_exe()?;
+    let out = Command::new("schtasks")
+        .args(["/Query", "/TN", RUNNER_TASK, "/XML"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("schtasks: {e}"))?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let registered = task_command(&decode_output(&out.stdout));
+    if !tasks_need_update(registered.as_deref(), &exe) {
+        return Ok(false);
+    }
+    let sid = tmuxedo_holder::platform::current_user_sid().map_err(|e| format!("reading your user SID: {e}"))?;
+    let tmp = crate::paths::state_dir();
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    execute(schtasks_register_plan(&tmp, &exe, sid.as_str(), false))?;
+    Ok(true)
+}
+
+/// Windows: end and delete both tasks. Ending a task ends the processes it
+/// started, so this stops the holder and every session in it, as stopping
+/// the services does elsewhere.
+pub fn schtasks_uninstall_plan() -> Vec<Step> {
+    let mut s = vec![];
+    for task in [RUNNER_TASK, HOLDER_TASK] {
+        s.push(Step::Try(cmd(&["schtasks", "/End", "/TN", task])));
+        s.push(Step::Try(cmd(&["schtasks", "/Delete", "/TN", task, "/F"])));
+    }
+    s.push(Step::Say(format!("removed {RUNNER_TASK} and {HOLDER_TASK}")));
+    s
+}
+
+/// What the supervisor does after its child exits with `code` (`None`: no
+/// code, e.g. it could not be started or was ended): start it again after
+/// [`SUPERVISE_DELAY`], unless the runner said not to (token revoked or
+/// replaced; `RestartPreventExitStatus` in the systemd unit).
+pub fn supervise_again(code: Option<i32>) -> bool {
+    code != Some(crate::EXIT_NO_RESTART)
+}
+
+/// `tmuxedo-runner supervise -- <args>`: the action of a Windows logon task
+/// (see [`logon_task_xml`]). Runs this binary with `args` and starts it again
+/// whenever it exits. Its own console is let go of first, and the child gets
+/// none that shows (`CREATE_NO_WINDOW`), so a logon task opens no window
+/// (beyond a moment's flash at logon). Not used on Unix.
+pub fn supervise(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("supervise: nothing to run");
+        return 2;
+    }
+    let exe = match crate::update::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("supervise: {e}");
+            return 1;
+        }
+    };
+    #[cfg(windows)]
+    {
+        // SAFETY: plain call; the supervisor needs no console of its own.
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+    }
+    loop {
+        let mut c = Command::new(&exe);
+        c.args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let code = match c.status() {
+            Ok(st) => st.code(),
+            Err(e) => {
+                crate::log!("supervise: {}: {e}", exe.display());
+                None
+            }
+        };
+        if !supervise_again(code) {
+            return code.unwrap_or(0);
+        }
+        std::thread::sleep(SUPERVISE_DELAY);
+    }
 }
 
 fn systemd_dir() -> PathBuf {
@@ -120,6 +418,7 @@ fn launch_agents_dir() -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     Write(PathBuf, String),
+    WriteBytes(PathBuf, Vec<u8>),
     Remove(PathBuf),
     /// A command whose failure aborts the install.
     Run(Vec<String>),
@@ -134,11 +433,12 @@ fn cmd(args: &[&str]) -> Vec<String> {
 
 /// systemd --user: install (or refresh) the tmuxedo units and retire the
 /// aimux-era ones without stopping the old holder.
-pub fn systemd_install_plan(dir: &Path, exe: &Path, legacy_runner: bool, legacy_holder: bool) -> Vec<Step> {
+pub fn systemd_install_plan(dir: &Path, exe: &Path, path: &str, legacy_runner: bool, legacy_holder: bool) -> Vec<Step> {
     let mut s = vec![
-        Step::Write(dir.join(HOLDER_UNIT), holder_unit(exe)),
-        Step::Write(dir.join(RUNNER_UNIT), runner_unit(exe)),
+        Step::Write(dir.join(HOLDER_UNIT), holder_unit(exe, path)),
+        Step::Write(dir.join(RUNNER_UNIT), runner_unit(exe, path)),
         Step::Say(format!("wrote {HOLDER_UNIT} and {RUNNER_UNIT} in {}", dir.display())),
+        Step::Say(format!("service PATH: {path}")),
     ];
     if legacy_runner {
         // The runner holds no sessions: stopping it is free.
@@ -184,11 +484,12 @@ pub fn launchd_install_plan(
     logs: &Path,
     uid: u32,
     exe: &Path,
+    path: &str,
     legacy_runner: bool,
     legacy_holder: bool,
 ) -> Vec<Step> {
     let target = format!("gui/{uid}");
-    let mut s = vec![];
+    let mut s = vec![Step::Say(format!("service PATH: {path}"))];
     if legacy_runner {
         let p = agents.join(format!("{LEGACY_RUNNER_LABEL}.plist"));
         s.push(Step::Try(cmd(&["launchctl", "bootout", &target, &p.to_string_lossy()])));
@@ -201,9 +502,9 @@ pub fn launchd_install_plan(
         (HOLDER_LABEL, vec!["holder", "--wait"], logs.join("tmuxedo-holder.log")),
         (RUNNER_LABEL, vec!["run"], logs.join("tmuxedo-runner.log")),
     ] {
-        let path = agents.join(format!("{label}.plist"));
-        let p = path.to_string_lossy().into_owned();
-        s.push(Step::Write(path.clone(), launch_agent(label, exe, &args, &log)));
+        let plist = agents.join(format!("{label}.plist"));
+        let p = plist.to_string_lossy().into_owned();
+        s.push(Step::Write(plist.clone(), launch_agent(label, exe, &args, &log, path)));
         s.push(Step::Try(cmd(&["launchctl", "bootout", &target, &p])));
         s.push(Step::Run(cmd(&["launchctl", "bootstrap", &target, &p])));
         s.push(Step::Say(format!("installed {p}")));
@@ -222,6 +523,7 @@ fn execute(steps: Vec<Step>) -> Result<(), String> {
     for step in steps {
         match step {
             Step::Write(p, body) => std::fs::write(&p, body).map_err(|e| format!("{}: {e}", p.display()))?,
+            Step::WriteBytes(p, body) => std::fs::write(&p, body).map_err(|e| format!("{}: {e}", p.display()))?,
             Step::Remove(p) => {
                 let _ = std::fs::remove_file(&p);
             }
@@ -255,6 +557,22 @@ fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Windows: the logon tasks, named by the current user's SID (no user name
+/// to escape, and it survives a rename). Their files go through the state
+/// folder for the moment `schtasks` reads them.
+#[cfg(windows)]
+fn install_tasks(exe: &Path) -> Result<(), String> {
+    let sid = tmuxedo_holder::platform::current_user_sid().map_err(|e| format!("reading your user SID: {e}"))?;
+    let tmp = crate::paths::state_dir();
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    execute(schtasks_install_plan(&tmp, exe, sid.as_str()))
+}
+
+#[cfg(not(windows))]
+fn install_tasks(_exe: &Path) -> Result<(), String> {
+    Err("logon tasks are for Windows".into())
+}
+
 pub fn install() -> Result<(), String> {
     let exe = crate::update::current_exe()?;
     if let Some(dir) = exe.parent() {
@@ -265,21 +583,26 @@ pub fn install() -> Result<(), String> {
             }
         }
     }
+    if cfg!(windows) {
+        return install_tasks(&exe);
+    }
+    // Services start with a bare PATH; agent CLIs live in the user's folders.
+    let path = crate::agent_path::for_service();
     if cfg!(target_os = "macos") {
         let agents = launch_agents_dir();
         std::fs::create_dir_all(&agents).map_err(|e| e.to_string())?;
         let logs = tmuxedo_holder::home_dir().join("Library/Logs");
         let _ = std::fs::create_dir_all(&logs);
-        let uid = unsafe { libc::getuid() };
+        let uid = crate::platform::uid();
         let lr = agents.join(format!("{LEGACY_RUNNER_LABEL}.plist")).exists();
         let lh = agents.join(format!("{LEGACY_HOLDER_LABEL}.plist")).exists();
-        return execute(launchd_install_plan(&agents, &logs, uid, &exe, lr, lh));
+        return execute(launchd_install_plan(&agents, &logs, uid, &exe, &path, lr, lh));
     }
     let dir = systemd_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let lr = dir.join(LEGACY_RUNNER_UNIT).exists();
     let lh = dir.join(LEGACY_HOLDER_UNIT).exists();
-    execute(systemd_install_plan(&dir, &exe, lr, lh))?;
+    execute(systemd_install_plan(&dir, &exe, &path, lr, lh))?;
     linger_hint();
     Ok(())
 }
@@ -299,8 +622,11 @@ fn linger_hint() {
 
 /// Stop and remove the services, the tmuxedo ones and any aimux-era ones.
 pub fn uninstall() -> Result<(), String> {
+    if cfg!(windows) {
+        return execute(schtasks_uninstall_plan());
+    }
     if cfg!(target_os = "macos") {
-        let uid = unsafe { libc::getuid() };
+        let uid = crate::platform::uid();
         for label in [RUNNER_LABEL, HOLDER_LABEL, LEGACY_RUNNER_LABEL, LEGACY_HOLDER_LABEL] {
             let path = launch_agents_dir().join(format!("{label}.plist"));
             let _ = run(
@@ -327,8 +653,20 @@ pub fn uninstall() -> Result<(), String> {
 /// aimux-era holder that is still serving is stopped too, so the restarted
 /// tmuxedo holder is the only one.
 pub fn restart_holder(holder_pid: Option<u32>) -> Result<(), String> {
+    if cfg!(windows) {
+        // Ending the task ends the supervisor; the holder it started may
+        // outlive it (whether Task Scheduler ends the tree is not
+        // documented), so it is ended by pid too.
+        let _ = run("schtasks", &["/End", "/TN", HOLDER_TASK]);
+        if let Some(pid) = holder_pid {
+            crate::platform::signal(pid as i32, crate::platform::sig::SIGTERM);
+        }
+        run("schtasks", &["/Run", "/TN", HOLDER_TASK])?;
+        let _ = run("schtasks", &["/End", "/TN", RUNNER_TASK]);
+        return run("schtasks", &["/Run", "/TN", RUNNER_TASK]);
+    }
     if cfg!(target_os = "macos") {
-        let uid = unsafe { libc::getuid() };
+        let uid = crate::platform::uid();
         let _ = run("launchctl", &["bootout", &format!("gui/{uid}/{LEGACY_HOLDER_LABEL}")]);
         return run("launchctl", &["kickstart", "-k", &format!("gui/{uid}/{HOLDER_LABEL}")]);
     }
@@ -343,8 +681,7 @@ pub fn restart_holder(holder_pid: Option<u32>) -> Result<(), String> {
         );
     }
     match holder_pid {
-        // SAFETY: plain kill(2).
-        Some(pid) if unsafe { libc::kill(pid as i32, libc::SIGTERM) } == 0 => Ok(()),
+        Some(pid) if crate::platform::signal(pid as i32, crate::platform::sig::SIGTERM) => Ok(()),
         _ => Err("no holder service and no running holder found".into()),
     }
 }
@@ -356,20 +693,154 @@ mod tests {
     #[test]
     fn units_reference_the_binary_and_each_other() {
         let exe = Path::new("/home/u/.local/bin/tmuxedo-runner");
-        let h = holder_unit(exe);
+        let path = "/home/u/.local/bin:/home/u/100%/bin:/usr/bin";
+        let h = holder_unit(exe, path);
+        assert!(
+            h.contains("Environment=\"PATH=/home/u/.local/bin:/home/u/100%%/bin:/usr/bin\""),
+            "{h}"
+        );
         assert!(h.contains("ExecStart=/home/u/.local/bin/tmuxedo-runner holder --wait"));
         assert!(h.contains("Restart=always"));
-        let r = runner_unit(exe);
+        let r = runner_unit(exe, path);
+        assert!(r.contains("Environment=\"PATH=/home/u/.local/bin:"), "{r}");
         assert!(r.contains("ExecStart=/home/u/.local/bin/tmuxedo-runner run --no-start-holder"));
         assert!(r.contains("Requires=tmuxedo-holder.service"));
         assert!(r.contains("After=tmuxedo-holder.service"));
         assert!(r.contains("Restart=always"));
         assert!(r.contains("RestartPreventExitStatus=78"));
         assert!(!h.contains("aimux") && !r.contains("aimux"));
-        let p = launch_agent(RUNNER_LABEL, exe, &["run"], Path::new("/tmp/l.log"));
+        let p = launch_agent(
+            RUNNER_LABEL,
+            exe,
+            &["run"],
+            Path::new("/tmp/l.log"),
+            "/a&b/bin:/usr/bin",
+        );
+        assert!(p.contains("<key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>/a&amp;b/bin:/usr/bin</string>"), "{p}");
         assert!(p.contains("<string>dev.tmuxedo.runner</string>"));
         assert!(p.contains("<string>/home/u/.local/bin/tmuxedo-runner</string>\n    <string>run</string>"));
         assert!(p.contains("<key>KeepAlive</key>"));
+    }
+
+    #[test]
+    fn logon_tasks_supervise_the_holder_and_runner() {
+        let exe = Path::new("C:\\Users\\a b\\AppData\\Local\\tmuxedo\\app-1.2.3\\tmuxedo-runner.exe");
+        let sid = "S-1-5-21-1-2-3-1001";
+        let x = logon_task_xml(sid, exe, &["holder", "--wait"], "holder & <co>");
+        assert!(x.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"));
+        assert!(x.contains("<URI>\\tmuxedo\\holder</URI>"));
+        assert!(x.contains("<Description>holder &amp; &lt;co&gt;</Description>"));
+        assert_eq!(x.matches(&format!("<UserId>{sid}</UserId>")).count(), 2);
+        assert!(x.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(x.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(x.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(x.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(x.contains(&format!("<Command>{}</Command>", exe.display())));
+        assert!(x.contains("<Arguments>supervise -- holder --wait</Arguments>"));
+        let r = logon_task_xml(sid, exe, &["run", "--no-start-holder"], "runner");
+        assert!(r.contains("<URI>\\tmuxedo\\runner</URI>"));
+        assert!(r.contains("<Arguments>supervise -- run --no-start-holder</Arguments>"));
+        // Arguments are quoted for the C runtime, then escaped for XML.
+        let q = logon_task_xml(sid, exe, &["run", "--work-dir", "C:\\my work\\", "a\"&b"], "r");
+        assert!(
+            q.contains("<Arguments>supervise -- run --work-dir \"C:\\my work\\\\\" \"a\\\"&amp;b\"</Arguments>"),
+            "{q}"
+        );
+        assert!(!x.contains("aimux") && !x.contains("Password"));
+    }
+
+    #[test]
+    fn task_files_are_utf16_with_a_bom() {
+        assert_eq!(utf16_file("<é"), vec![0xFF, 0xFE, b'<', 0, 0xE9, 0]);
+    }
+
+    #[test]
+    fn tasks_follow_the_binary_to_a_new_folder() {
+        let exe = Path::new(r"C:\Users\u\AppData\Local\tmuxedo\app-1.2.0\tmuxedo-runner.exe");
+        let xml = logon_task_xml(
+            "S-1-5-21-9",
+            Path::new(r"C:\Users\u\AppData\Local\tmuxedo\app-1.1.0\tmuxedo-runner.exe"),
+            &["run"],
+            "x",
+        );
+        let old = task_command(&xml).unwrap();
+        assert!(old.ends_with(r"app-1.1.0\tmuxedo-runner.exe"), "{old}");
+        assert!(tasks_need_update(Some(&old), exe));
+        assert!(
+            !tasks_need_update(Some(&old.to_uppercase()), Path::new(&old)),
+            "case is not a difference"
+        );
+        assert!(!tasks_need_update(Some(r"\\?\C:\a\r.exe"), Path::new("c:/a/r.exe")));
+        assert!(!tasks_need_update(None, exe), "not installed: nothing to do");
+        assert_eq!(
+            task_command("<Exec><Command>\"C:\\R&amp;D\\r.exe\"</Command></Exec>").as_deref(),
+            Some(r"C:\R&D\r.exe")
+        );
+        assert_eq!(task_command("<Exec></Exec>"), None);
+        // schtasks's output, as UTF-16 or as bytes.
+        assert_eq!(
+            decode_output(&utf16_file("<Command>a</Command>")),
+            "<Command>a</Command>"
+        );
+        let bare: Vec<u8> = "<C>".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_output(&bare), "<C>");
+        assert_eq!(decode_output(b"<Command>b</Command>"), "<Command>b</Command>");
+        // Registering again does not start a second copy.
+        let plan = schtasks_register_plan(Path::new("/state"), exe, "S-1-5-21-9", false);
+        assert!(!plan
+            .iter()
+            .any(|s| matches!(s, Step::Try(c) if c.contains(&"/Run".to_string()))));
+        assert_eq!(plan.iter().filter(|s| matches!(s, Step::Run(_))).count(), 2);
+    }
+
+    #[test]
+    fn schtasks_plans() {
+        let exe = Path::new("C:\\t\\tmuxedo-runner.exe");
+        let plan = schtasks_install_plan(Path::new("/state"), exe, "S-1-5-21-9");
+        let r = runs(&plan);
+        assert_eq!(
+            r,
+            vec![
+                "schtasks /Create /TN \\tmuxedo\\holder /XML /state/holder.xml /F",
+                "schtasks /Run /TN \\tmuxedo\\holder",
+                "schtasks /Create /TN \\tmuxedo\\runner /XML /state/runner.xml /F",
+                "schtasks /Run /TN \\tmuxedo\\runner",
+            ]
+        );
+        // Each task file is written before it is read and removed after.
+        let file = Path::new("/state/holder.xml");
+        let w = plan
+            .iter()
+            .position(|s| matches!(s, Step::WriteBytes(p, _) if p == file))
+            .unwrap();
+        let rm = plan
+            .iter()
+            .position(|s| *s == Step::Remove(file.to_path_buf()))
+            .unwrap();
+        assert!(w < 1 && rm == 2);
+        let Step::WriteBytes(_, b) = &plan[w] else {
+            unreachable!()
+        };
+        assert_eq!(&b[..2], &[0xFF, 0xFE]);
+        let u = runs(&schtasks_uninstall_plan());
+        assert_eq!(
+            u,
+            vec![
+                "schtasks /End /TN \\tmuxedo\\runner",
+                "schtasks /Delete /TN \\tmuxedo\\runner /F",
+                "schtasks /End /TN \\tmuxedo\\holder",
+                "schtasks /Delete /TN \\tmuxedo\\holder /F",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_supervisor_stops_only_when_told_not_to_restart() {
+        assert!(supervise_again(Some(0)));
+        assert!(supervise_again(Some(1)));
+        assert!(supervise_again(None));
+        assert!(!supervise_again(Some(crate::EXIT_NO_RESTART)));
     }
 
     fn runs(plan: &[Step]) -> Vec<String> {
@@ -384,10 +855,10 @@ mod tests {
     #[test]
     fn fresh_systemd_install() {
         let d = Path::new("/h/.config/systemd/user");
-        let plan = systemd_install_plan(d, Path::new("/b/tmuxedo-runner"), false, false);
+        let plan = systemd_install_plan(d, Path::new("/b/tmuxedo-runner"), "/p:/usr/bin", false, false);
         assert!(plan.contains(&Step::Write(
             d.join(HOLDER_UNIT),
-            holder_unit(Path::new("/b/tmuxedo-runner"))
+            holder_unit(Path::new("/b/tmuxedo-runner"), "/p:/usr/bin")
         )));
         assert_eq!(
             runs(&plan),
@@ -402,7 +873,7 @@ mod tests {
     #[test]
     fn systemd_migration_never_stops_the_old_holder() {
         let d = Path::new("/h/.config/systemd/user");
-        let plan = systemd_install_plan(d, Path::new("/b/tmuxedo-runner"), true, true);
+        let plan = systemd_install_plan(d, Path::new("/b/tmuxedo-runner"), "/usr/bin", true, true);
         let r = runs(&plan);
         assert_eq!(
             r,
@@ -439,6 +910,7 @@ mod tests {
             Path::new("/Users/u/Library/Logs"),
             501,
             Path::new("/b/tmuxedo-runner"),
+            "/Users/u/.local/bin:/usr/bin",
             true,
             true,
         );
@@ -463,5 +935,6 @@ mod tests {
             .unwrap();
         assert!(holder_plist.contains("<string>holder</string>\n    <string>--wait</string>"));
         assert!(holder_plist.contains("tmuxedo-holder.log"));
+        assert!(holder_plist.contains("<string>/Users/u/.local/bin:/usr/bin</string>"));
     }
 }

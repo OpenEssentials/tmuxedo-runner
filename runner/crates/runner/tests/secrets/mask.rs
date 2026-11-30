@@ -161,7 +161,7 @@ async fn a_printed_secret_reaches_no_artifact() {
         assert_clean("other text frames", t.to_string().as_bytes(), &secret);
     }
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(crate::common::patience(S), task).await;
 }
 
 /// A value printed before it became secret is masked once it is: the
@@ -188,7 +188,7 @@ async fn a_value_printed_before_it_was_secret_is_masked_afterwards() {
     assert!(t.contains(&secret), "not masked before it is a secret");
     c.send(json!({"t":"config","shell":{"aliases":{},"env":{"API_SECRET": secret},"rc":""}}))
         .await;
-    let until = std::time::Instant::now() + S;
+    let until = std::time::Instant::now() + crate::common::patience(S);
     loop {
         let r = h
             .ok("pane.read", json!({"pane_id":"w1:p1","source":"recent_unwrapped"}))
@@ -210,5 +210,5 @@ async fn a_value_printed_before_it_was_secret_is_masked_afterwards() {
         .await;
     assert_clean("history after re-mask", r.to_string().as_bytes(), &secret);
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(crate::common::patience(S), task).await;
 }

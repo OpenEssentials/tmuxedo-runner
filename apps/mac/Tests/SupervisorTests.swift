@@ -103,6 +103,34 @@ final class SupervisorTests: XCTestCase {
         XCTAssertTrue(sup.refusalReason(from: ["tmuxedo connected this machine to account u2, but it serves only u1; refusing"]).contains("different account"))
     }
 
+    /// The menu-bar dot (live-view.md §8): on from the runner's presence line, off when the
+    /// last viewer leaves, the gateway drops or the runner exits.
+    func testWatchedByFollowsTheRunnersLiveLines() {
+        sup.start()
+        launcher.last.say("2026-11-01T12:00:00Z live: Watched by Ada")
+        drainMain(self)
+        XCTAssertEqual(sup.watchedBy, "Watched by Ada")
+        XCTAssertEqual(sup.remoteLog.map(\.text), ["live: Watched by Ada"])
+        launcher.last.say("live: Controlled by Ada")
+        drainMain(self)
+        XCTAssertEqual(sup.watchedBy, "Controlled by Ada")
+        launcher.last.say("live: no one is watching")
+        drainMain(self)
+        XCTAssertNil(sup.watchedBy)
+        launcher.last.say("live: Watched by Lin")
+        launcher.last.say("gateway disconnected (code None: eof); reconnecting in 2.0s")
+        drainMain(self)
+        XCTAssertNil(sup.watchedBy)
+        launcher.last.say("live: Watched by Lin")
+        drainMain(self)
+        launcher.last.finish(1)
+        drainMain(self)
+        XCTAssertNil(sup.watchedBy, "a runner that exited streams nothing")
+        XCTAssertNil(Supervisor.parseWatched("live: stream ls_1 opened"))
+        XCTAssertEqual(Display.off.sentence(watchedBy: "Watched by Ada"), "\(Display.off.sentence) Watched by Ada.")
+        XCTAssertEqual(Display.off.sentence(watchedBy: nil), Display.off.sentence)
+    }
+
     func testRefusalReasons() {
         XCTAssertTrue(sup.refusalReason(from: ["exiting without restart (close code 4003)"]).contains("revoked"))
         XCTAssertTrue(sup.refusalReason(from: ["exiting without restart (close code 4001)"]).contains("replaced"))
@@ -181,6 +209,8 @@ final class SupervisorTests: XCTestCase {
         XCTAssertEqual(s.environment["TMUXEDO_SERVER"], "https://tmuxedo.dev")
         XCTAssertEqual(s.environment["TMUXEDO_SIGNER_FD"], "3")
         XCTAssertEqual(s.environment["HOME"], "/Users/me")
+        XCTAssertEqual(s.environment["TMUXEDO_LIVE_WINDOWS"], "1")
+        XCTAssertEqual(s.environment["TMUXEDO_LIVE_DEVICES"], "1")
         XCTAssertTrue(s.environment["PATH"]!.contains("/opt/homebrew/bin"))
         XCTAssertEqual(s.signerFD, 9)
         let guarded = LaunchSpec.runner(binary: URL(fileURLWithPath: "/A/r"), server: "s", token: "t", signerFD: nil, workDir: nil,

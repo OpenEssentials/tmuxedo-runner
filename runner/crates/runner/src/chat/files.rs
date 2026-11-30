@@ -377,10 +377,10 @@ mod tests {
         std::fs::write(root.join("docs/a.md"), "# A\n").unwrap();
         std::fs::write(root.join(".env"), "KEY=1\n").unwrap();
         std::fs::write(d.path().join("outside.txt"), "secret\n").unwrap();
-        std::os::unix::fs::symlink(d.path().join("outside.txt"), root.join("link.txt")).unwrap();
-        std::os::unix::fs::symlink(d.path(), root.join("up")).unwrap();
-        std::os::unix::fs::symlink(root.join(".env"), root.join("innocent.txt")).unwrap();
-        std::os::unix::fs::symlink(root.join("docs"), root.join("alias")).unwrap();
+        crate::platform::fs::symlink(d.path().join("outside.txt"), root.join("link.txt")).unwrap();
+        crate::platform::fs::symlink(d.path(), root.join("up")).unwrap();
+        crate::platform::fs::symlink(root.join(".env"), root.join("innocent.txt")).unwrap();
+        crate::platform::fs::symlink(root.join("docs"), root.join("alias")).unwrap();
         std::fs::hard_link(d.path().join("outside.txt"), root.join("hard.txt")).unwrap();
         let jail = crate::jail::Root::open_trusted(&root).unwrap();
         let open = |p: &str| -> Result<String, Refusal> {

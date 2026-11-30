@@ -71,8 +71,14 @@ pub struct RunOptions {
     pub backoff_max: Duration,
     pub auto_update: bool,
     pub watchdog: bool,
+    /// The cgroup v2 mount the memory watchdog and machine stats read; None = `/sys/fs/cgroup`.
+    /// Tests point it at a fake tree (a limit without a real container).
+    pub cgroup_root: Option<PathBuf>,
     /// Prepend the `claude` hook shim to every pane's PATH.
     pub inject_hooks: bool,
+    /// Run the local OTLP receiver (crate::usage::otlp) and point agents'
+    /// telemetry at it while their AI usage is on. `TMUXEDO_OTLP=0` turns it off.
+    pub otlp: bool,
     /// The binary registered as the Claude hook (`<exe> hook`).
     pub hook_exe: PathBuf,
     /// Opt-in on-disk pane history.
@@ -101,6 +107,12 @@ pub struct RunOptions {
     /// every real runner; the in-process test harness turns it off where a
     /// test plays the agent from its own process.
     pub verify_hook_callers: bool,
+    /// Answering a chat's needs-you item (`chat.respond`) and a client's
+    /// `fresh_stepup` (Auto-approve, a high-risk allow) on the local socket. Off in
+    /// every real runner: those are the person's, from web, the phone or the
+    /// terminal UI through the gateway, never an agent on this machine (Phase 18c).
+    /// The in-process test harness turns it on where a test plays the person.
+    pub local_answers: bool,
     /// An idle chat nobody watches stops its agent after this (crate::chat).
     pub chat_park_after: Duration,
     /// A chat nobody watches this long is unattended (D-C4 guarded (b); crate::chat).
@@ -115,12 +127,35 @@ pub struct RunOptions {
     pub confirm_poll: Duration,
     /// The files root (crate::files); None = `$TMUXEDO_FILES_ROOT` or the XDG default.
     pub files_root: Option<PathBuf>,
+    /// After a restart, how long an agent's state may stay unclear before a person is asked.
+    pub workflow_unsure: Duration,
+    /// How long memory must stay below the warning's clear level before its incident ends (memory_warn::CLEAR_HOLD).
+    pub memory_clear_hold: Duration,
+    /// How long a run's agent may take to be ready for its prompt.
+    pub workflow_agent_ready: Duration,
+    /// What a dry run and a run take as free memory, instead of the machine's (tests).
+    pub workflow_free_bytes: Option<u64>,
     /// Where checkpoints live (crate::checkpoint); None = `$TMUXEDO_CHECKPOINTS_ROOT` or the XDG default.
     pub checkpoints_root: Option<PathBuf>,
     /// Automation labels this machine's owner turned on (crate::task); empty = no tasks.
     pub automation_labels: Vec<String>,
+    /// Isolation modes this machine's owner set up for tasks (crate::isolation).
+    pub isolation: crate::isolation::Isolation,
     /// Session recordings (crate::replay): one folder per recorded session.
     pub recordings_dir: PathBuf,
+    /// Live view (crate::live): sources on offer and the idle stops.
+    pub live: crate::live::LiveOptions,
+    /// Live previews (crate::preview): detection and the proxy's limits.
+    pub preview: crate::preview::Options,
+    /// Replaces a plugin's agent CLI program, by plugin id (tests' fakes;
+    /// crate::background). Empty: the CLI found on PATH.
+    pub agent_cli: BTreeMap<String, PathBuf>,
+    /// runner.toml `max_sessions`: the session limit set at the machine (crate::session_limit).
+    pub max_sessions: Option<u32>,
+    /// runner.toml itself, where `runner.set_max_sessions` writes; None = not persisted (tests).
+    pub config_path: Option<PathBuf>,
+    /// runner.toml `name`: what a session-limit refusal calls this machine (else its host name).
+    pub machine_name: Option<String>,
 }
 
 impl RunOptions {
@@ -147,7 +182,9 @@ impl RunOptions {
             backoff_max: Duration::from_secs(60),
             auto_update: false,
             watchdog: true,
+            cgroup_root: None,
             inject_hooks: true,
+            otlp: std::env::var("TMUXEDO_OTLP").as_deref() != Ok("0"),
             hook_exe: crate::update::current_exe().unwrap_or_else(|_| PathBuf::from("tmuxedo-runner")),
             pane_history: false,
             history: crate::config::HistorySize::DEFAULT,
@@ -160,6 +197,7 @@ impl RunOptions {
             gw_stall: GW_STALL,
             prompt_hold: PROMPT_HOLD,
             verify_hook_callers: true,
+            local_answers: false,
             chat_park_after: crate::chat::PARK_AFTER,
             chat_unwatched_grace: crate::chat::UNWATCHED_GRACE,
             signer: None,
@@ -167,8 +205,22 @@ impl RunOptions {
             confirm: Default::default(),
             confirm_poll: Duration::from_millis(500),
             files_root: None,
+            workflow_unsure: std::env::var("TMUXEDO_WORKFLOW_UNSURE_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .map_or(crate::workflow::engine::UNSURE_AFTER_RESTART, Duration::from_millis),
+            memory_clear_hold: crate::memory_warn::CLEAR_HOLD,
+            workflow_agent_ready: crate::workflow::engine::AGENT_READY,
+            workflow_free_bytes: None,
             checkpoints_root: None,
             automation_labels: Vec::new(),
+            isolation: Default::default(),
+            live: crate::live::LiveOptions::from_env(),
+            preview: crate::preview::Options::from_env(),
+            agent_cli: BTreeMap::new(),
+            max_sessions: None,
+            config_path: None,
+            machine_name: None,
         }
     }
 }
@@ -193,12 +245,33 @@ pub(crate) enum Timer {
 }
 
 pub(crate) enum Internal {
+    /// A workflow branch's diff is written, or couldn't be (crate::workflow::engine).
+    WorkflowDiff {
+        run: String,
+        step: String,
+        i: u32,
+        result: Result<String, String>,
+    },
     Spawned {
         pane_id: String,
         hid: String,
         result: Result<u32, String>,
     },
     UpdateReady,
+    /// A setup-profile script finished (crate::profile).
+    ProfileScript {
+        hash: String,
+        outcome: crate::profile::ScriptOutcome,
+    },
+    /// The secrets policy changed: a setup script skipped for its secrets may run now.
+    ProfileSecrets,
+    /// A setup-profile drift check ended (crate::profile_status).
+    ProfileDrift {
+        hash: String,
+        found: Vec<tmuxedo_protocol::profiles::Drift>,
+    },
+    /// Data points from the local OTLP receiver (crate::usage::otlp).
+    Otlp(Vec<crate::usage::otlp::Point>),
     /// A chat turn's checkpoint is done: the message goes to the agent now (crate::checkpoint).
     ChatCheckpointed {
         sid: String,
@@ -245,6 +318,11 @@ pub(crate) enum Internal {
     },
     /// The files worker's results (crate::files::worker::Out).
     Files(crate::files::worker::Out),
+    /// The background-session list commands answered (crate::background).
+    Background {
+        reply: ReplyTo,
+        found: Vec<(String, Result<Vec<Value>, String>)>,
+    },
     /// The Mac answered confirm-on-this-Mac question number `question`.
     Confirmed {
         question: u64,
@@ -317,6 +395,15 @@ pub struct Daemon {
     /// Checkpoints and undo (crate::checkpoint).
     pub(crate) checkpoints: crate::checkpoint::Store,
     pub(crate) replay: crate::replay::Rt,
+    /// Live view streams (crate::live).
+    pub(crate) live: crate::live::LiveManager,
+    /// Background sessions outside our panes (crate::background).
+    pub(crate) background: crate::background::Background,
+    /// "Watched by …" on the host (crate::live_notice); `live_notify`: also on the desktop.
+    live_notice: crate::live_notice::LiveNotice,
+    live_notify: bool,
+    /// Devices lent to a team (crate::device_lease), shared with the threads that boot and delete them.
+    pub(crate) device_leases: crate::device_lease::Leases,
     dirty: bool,
     exit: Option<ExitReason>,
     pub(crate) waiters: Vec<Waiter>,
@@ -332,8 +419,12 @@ pub struct Daemon {
     pub(crate) launch: crate::launch_config::LaunchConfig,
     /// Keep-awake while agents work (crate::awake).
     pub(crate) awake: crate::awake::KeepAwake,
+    /// The session limit: both caps and the starts in flight (crate::session_limit).
+    pub(crate) session_limits: crate::session_limit::Limits,
     /// The plugin host (built-in plugins + their enable state).
     pub(crate) plugins: crate::plugin::Host,
+    /// Plugin helpers feeding custom widgets (crate::plugin_helper).
+    pub(crate) helpers: crate::plugin_helper::Helpers,
     /// Claude login health (None: no Claude Code on this machine).
     pub(crate) auth: Option<crate::claude_auth::AuthHealth>,
     /// Every other plugin at run time: login health, lifted links,
@@ -348,7 +439,7 @@ pub struct Daemon {
     /// Glances sent per pane in this process (`rev`; survives set changes).
     glance_rev: HashMap<String, u64>,
     /// Machine stats (docs/protocol.md "Machine stats"): samples only while the gateway asks.
-    stats: crate::stats::Sampler,
+    pub(crate) stats: crate::stats::Sampler,
     /// AI usage (crate::usage): the newest record per plugin, sent on change.
     pub(crate) usage: crate::usage::Store,
     /// Usage alerts at 80 %, 95 % and the limit (crate::usage::alerts), and the ones open now.
@@ -357,6 +448,11 @@ pub struct Daemon {
     pub(crate) usage_alerts_at: Option<Instant>,
     /// Restored agents waiting to be opened before they resume (crate::usage::lazy), by pane.
     pub(crate) usage_lazy: BTreeMap<String, crate::usage::lazy::Waiting>,
+    /// The waiting set an earlier run left (`<state>/usage-lazy.json`), read
+    /// while panes are restored and then dropped.
+    pub(crate) usage_lazy_saved: BTreeMap<String, crate::usage::lazy::Saved>,
+    /// Tokens and cost from agents' telemetry (crate::usage::otlp_daemon).
+    pub(crate) otlp: crate::usage::otlp_daemon::Metered,
     pub(crate) usage_lazy_shown: Vec<(String, usize)>,
     /// Loopback OAuth callbacks seen in `open_url`s, for `login_callback`.
     login_relay: crate::login_relay::Relay,
@@ -366,10 +462,15 @@ pub struct Daemon {
     pub(crate) chats: crate::chat::Chats,
     /// Values the masker hides (crate::secrets).
     pub(crate) secrets: crate::secrets::Secrets,
+    /// Setup profiles: what the runner holds and last applied (crate::profile).
+    pub(crate) profile: crate::profile::ProfileRt,
     /// Headless tasks started through the task API (crate::task).
     pub(crate) tasks: crate::task::Tasks,
+    pub(crate) workflows: crate::workflow::engine::Workflows,
     /// The runner key, policy and delivered values (crate::secrets::delivery).
     pub(crate) delivery: crate::secrets::delivery::Rt,
+    /// The owner's away summary for the local socket (crate::away_summary).
+    pub(crate) away: crate::away_summary::Rt<ReplyTo>,
     secrets_relaunch_pending: bool,
     /// Folder → project key lookups (crate::project).
     pub(crate) projects: crate::project::Resolver,
@@ -389,6 +490,12 @@ pub struct Daemon {
     pub(crate) needs: crate::needs::Needs,
     /// Queued prompts already delivered (crate::queued).
     pub(crate) queued: crate::queued::Delivered,
+    /// The live preview worker (crate::preview); None when previews are off.
+    preview: Option<mpsc::Sender<crate::preview::Msg>>,
+    /// The panes last handed to it.
+    preview_panes: Vec<(String, u32)>,
+    /// The pane folders last handed to it (`place`).
+    preview_places: HashMap<String, String>,
 }
 
 /// Per glanced pane: when to look next, what was seen, what was sent.
@@ -445,11 +552,10 @@ pub async fn connect_holder(opts: &RunOptions) -> Result<(HolderClient, mpsc::Re
 /// Start `<this exe> holder` in its own session, detached from us, so it
 /// survives this process (including `kill -9`).
 fn spawn_holder(opts: &RunOptions) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
     // The path recorded at startup (current_exe is "… (deleted)" after a
     // self-update; audit P2-16d).
     let exe = crate::update::current_exe().map_err(std::io::Error::other)?;
-    std::fs::create_dir_all(&opts.state_dir)?;
+    crate::platform::private_dir(&opts.state_dir)?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -461,15 +567,7 @@ fn spawn_holder(opts: &RunOptions) -> std::io::Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // SAFETY: setsid is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    crate::platform::new_session(&mut cmd)?;
     let child = cmd.spawn()?;
     log!("started holder (pid {})", child.id());
     std::thread::spawn(move || {
@@ -498,6 +596,8 @@ pub const RUNNER_FEATURES: &[&str] = &[
     tmuxedo_protocol::frames::FEATURE_GLANCE,
     tmuxedo_protocol::frames::FEATURE_LOGIN_CALLBACK,
     tmuxedo_protocol::frames::FEATURE_NAMES,
+    // Setup profiles (docs/design/setup-profiles.md §7): `profile` in, `profile_status` out.
+    tmuxedo_protocol::profiles::FEATURE,
     tmuxedo_protocol::chat::FEATURE_CHAT,
     tmuxedo_protocol::frames::FEATURE_CHAT_OFFER,
     // Files (Phase 15): dropped from the hello when files are off on this machine.
@@ -514,9 +614,16 @@ pub const RUNNER_FEATURES: &[&str] = &[
     tmuxedo_protocol::checkpoint::FEATURE_SESSION_SUMMARY,
     // Session recording and replay (Phase 27): replay.* through web.
     tmuxedo_protocol::replay::FEATURE_REPLAY,
+    // Workflow runs (Phase 18): `run` frames for the run view.
+    tmuxedo_protocol::runs::FEATURE_RUNS,
+    // The machine's session limit: `sessions` frames, `config.maxSessions`, `machine_session_limit`.
+    tmuxedo_protocol::frames::FEATURE_SESSION_LIMIT,
+    // Tab merge (plan tab-merge): `layout.arrange` `gather: "machine"`, unknown fields refused.
+    tmuxedo_protocol::frames::FEATURE_TAB_MERGE,
 ];
 
 pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
+    let memory_clear_hold = opts.memory_clear_hold;
     let (holder, holder_rx) = connect_holder(&opts).await?;
     // (For the log only: the socket connect_holder chose.)
     let at = opts
@@ -552,11 +659,37 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         claude_auth: auth.as_ref().map(|a| a.json()),
         features: Some(RUNNER_FEATURES.iter().map(|f| f.to_string()).collect()),
         plugins: None,
-        automation: crate::task::consent(&opts.automation_labels),
+        automation: crate::task::consent(&opts.automation_labels).map(|mut a| {
+            a.isolation = opts.isolation.offered();
+            a
+        }),
         keep_awake: None,
         network: None,
     };
     let mut info = info;
+    // The file browser on Windows waits for its jail suite to pass on a Windows machine
+    // (docs/design/windows.md §7, "Advertising"); chat files and sharing use the jail regardless.
+    if cfg!(windows) {
+        if let Some(f) = info.features.as_mut() {
+            f.retain(|x| x != tmuxedo_protocol::fs::FEATURE_FS);
+        }
+    }
+    // Live previews: ports in sessions, on Linux and macOS unless turned off.
+    let preview = opts
+        .preview
+        .enabled
+        .then(|| crate::preview::spawn(opts.preview.clone()));
+    if preview.is_some() {
+        if let Some(f) = info.features.as_mut() {
+            f.push(tmuxedo_protocol::preview::FEATURE.into());
+        }
+    }
+    // Live view: only when this machine has a source to offer.
+    if opts.live.enabled() {
+        if let Some(f) = info.features.as_mut() {
+            f.push(tmuxedo_protocol::live::FEATURE.into());
+        }
+    }
     // Files: a root outside every repository, or off (logged) when there is none.
     let files_root = opts
         .files_root
@@ -569,10 +702,7 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
                 None
             }
         });
-    let shell_argv = opts
-        .shell
-        .clone()
-        .unwrap_or_else(|| vec![crate::util::login_shell(), "-l".into()]);
+    let shell_argv = opts.shell.clone().unwrap_or_else(crate::util::login_shell_argv);
     let launch: crate::launch_config::LaunchConfig = std::fs::read(opts.state_dir.join("config.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -581,11 +711,14 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
     if let Err(e) = crate::launch_config::write_shell_wrappers(&opts.home, &opts.state_dir) {
         log!("shell wrappers: {e}");
     }
-    if !launch.shell.is_empty() || !launch.projects.is_empty() {
+    if !launch.effective_shell().is_empty() || !launch.projects.is_empty() {
         let hook = (!launch.projects.is_empty()).then(|| opts.hook_exe.display().to_string());
-        if let Err(e) =
-            crate::launch_config::write_shell_files_with(&opts.home, &opts.state_dir, &launch.shell, hook.as_deref())
-        {
+        if let Err(e) = crate::launch_config::write_shell_files_with(
+            &opts.home,
+            &opts.state_dir,
+            &launch.effective_shell(),
+            hook.as_deref(),
+        ) {
             log!("shell settings: {e}");
         }
     }
@@ -662,11 +795,28 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
     // written below carry a status line only for these.
     wire.usage_wanted = crate::plugin_wire::load_usage_wishes(&opts.state_dir);
     wire.usage_alert_levels = crate::plugin_wire::load_usage_alert_levels(&opts.state_dir);
+    wire.usage_lazy_pct = crate::plugin_wire::load_usage_lazy_pct(&opts.state_dir);
     for (id, on) in &wire.usage_wanted {
         plugins.set_usage(id, *on);
     }
     plugins.hosted = wire.hosted;
     plugins.hook_exe = Some(opts.hook_exe.clone());
+    // The local OTLP receiver, before the settings files below name it.
+    let otlp_bound = if opts.otlp && opts.inject_hooks {
+        match crate::usage::otlp::bind(&opts.state_dir) {
+            Ok(b) => {
+                plugins.otlp = Some(b.target.clone());
+                Some(b)
+            }
+            Err(e) => {
+                log!("otlp: the receiver can't listen: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    plugins.otlp_theirs = crate::usage::otlp_daemon::theirs(&plugins, &launch.effective_shell().env, &opts.home);
     // What the last plugin set built is still there; the next config rebuilds it.
     plugins.set_plugin_set(crate::plugin_gen::existing_lines(&opts.state_dir, &opts.hook_exe));
     let shim_dir = if opts.inject_hooks {
@@ -686,6 +836,14 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         None
     };
     let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+    if let Some(b) = otlp_bound {
+        let tx = internal_tx.clone();
+        if let Err(e) = crate::usage::otlp::serve(b, move |points| {
+            let _ = tx.send(Internal::Otlp(points));
+        }) {
+            log!("otlp: the receiver can't serve: {e}");
+        }
+    }
     let (files, files_in) = match files_root {
         Some(root) => {
             let (ftx, frx) = mpsc::channel(crate::files::worker::CHANNEL);
@@ -747,7 +905,7 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
     let mut secrets = crate::secrets::Secrets::default();
     secrets.replace_source(
         crate::secrets::Source::ShellEnv,
-        crate::secrets::secret_named(&launch.shell.env),
+        crate::secrets::secret_named(&launch.effective_shell().env),
     );
     let delivery = crate::secrets::delivery::Rt::new(&opts.state_dir);
     let queued = crate::queued::Delivered::load(&opts.state_dir);
@@ -757,10 +915,12 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
             .or_else(|| crate::checkpoint::configured_root(std::path::Path::new(&opts.home))),
     );
     let state_dir_for_ssh = opts.state_dir.join("ssh");
-    let stats = crate::stats::Sampler::new(crate::stats::Roots::system(
-        std::path::Path::new(&opts.home),
-        holder.pid,
-    ));
+    let session_limits = crate::session_limit::Limits::new(opts.max_sessions, launch.max_sessions);
+    let mut stats_roots = crate::stats::Roots::system(std::path::Path::new(&opts.home), holder.pid);
+    if let (Some(root), Some(_)) = (&opts.cgroup_root, &stats_roots.cgroup) {
+        stats_roots.cgroup = Some(root.clone());
+    }
+    let stats = crate::stats::Sampler::new(stats_roots);
     let mut usage = crate::usage::Store::new(&opts.state_dir);
     // Readings kept from the last run count only for plugins whose AI usage is still on.
     for r in usage.records() {
@@ -770,6 +930,11 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
     }
     let usage_alerts = crate::usage::alerts::Alerts::load(&opts.state_dir);
     let history_state_dir = opts.state_dir.clone();
+    // Tasks from before a restart, read before panes and chats are adopted.
+    let tasks = crate::task::Tasks::load(&opts.state_dir);
+    let workflows = crate::workflow::engine::Workflows::load(&opts.state_dir);
+    let live = crate::live::LiveManager::new(opts.live.clone());
+    let usage_lazy_saved = crate::usage::lazy::load(&opts.state_dir);
     let mut d = Daemon {
         addon_report: None,
         shell: shell_argv[0].clone(),
@@ -786,7 +951,7 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         rr: 0,
         timers: vec![],
         watchdog_stopping: vec![],
-        memory_warn: crate::memory_warn::MemoryWarn::new(launch.memory_warn != Some(false)),
+        memory_warn: crate::memory_warn::MemoryWarn::new(launch.memory_warn != Some(false), memory_clear_hold),
         prompts: HashMap::new(),
         info,
         internal_tx,
@@ -794,6 +959,11 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         review: Default::default(),
         checkpoints,
         replay: Default::default(),
+        live,
+        live_notice: crate::live_notice::LiveNotice::default(),
+        background: Default::default(),
+        live_notify: crate::live_notice::desktop_enabled(),
+        device_leases: Default::default(),
         dirty: true,
         exit: None,
         waiters: vec![],
@@ -805,8 +975,10 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
             Box::new(crate::awake::ChildInhibitor::for_this_os()),
             launch.keep_awake != Some(false),
         ),
+        session_limits,
         launch,
         plugins,
+        helpers: Default::default(),
         wire,
         auth,
         prt: crate::plugin_rt::PluginRt::default(),
@@ -821,13 +993,18 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         usage_open: vec![],
         usage_alerts_at: None,
         usage_lazy: BTreeMap::new(),
+        usage_lazy_saved,
+        otlp: Default::default(),
         usage_lazy_shown: vec![],
         login_relay: crate::login_relay::Relay::default(),
         confirm,
         chats,
         secrets,
-        tasks: crate::task::Tasks::default(),
+        profile: Default::default(),
+        tasks,
+        workflows,
         delivery,
+        away: Default::default(),
         secrets_relaunch_pending: false,
         projects: Default::default(),
         history: crate::history::Recorder::new(&history_state_dir),
@@ -838,10 +1015,14 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         files_in,
         needs,
         queued,
+        preview,
+        preview_panes: Vec::new(),
+        preview_places: HashMap::new(),
     };
     d.init_plugin_auth();
     d.persist();
     d.adopt_panes().await?;
+    d.usage_lazy_restored();
     {
         let list = d.holder.list().await?;
         let held: HashMap<String, Value> = list["panes"]
@@ -851,7 +1032,9 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
             .into_iter()
             .filter_map(|p| Some((p["id"].as_str()?.to_string(), p)))
             .collect();
+        let open_turns = d.task_open_turns();
         d.chat_adopt(&held).await;
+        d.task_restored(open_turns);
     }
     d.main_loop(holder_rx, internal_rx).await
 }
@@ -919,7 +1102,7 @@ impl Daemon {
             env.insert("BROWSER".into(), shim.join("x-www-browser").display().to_string());
         }
         // The user's launch settings (validated: no runner-managed names).
-        for (k, v) in &self.launch.shell.env {
+        for (k, v) in &self.launch.effective_shell().env {
             env.entry(k.clone()).or_insert_with(|| v.clone());
         }
         // The pane's project (its folder's git repository) over the machine's (D-7).
@@ -933,6 +1116,10 @@ impl Daemon {
                 let names: Vec<&str> = self.launch.projects[&k].keys().map(String::as_str).collect();
                 env.insert("__TMUXEDO_PROJECT_VARS".into(), names.join(" "));
                 for (n, v) in &self.launch.projects[&k] {
+                    // A name the setup profile locked stays as the profile says.
+                    if self.launch.env_locked(n) {
+                        continue;
+                    }
                     match v {
                         Some(v) => {
                             env.insert(n.clone(), v.clone());
@@ -948,6 +1135,17 @@ impl Daemon {
         for (k, v) in self.pane_secret_env() {
             env.entry(k).or_insert(v);
         }
+        // The setup profile's env secret refs for panes (setup-profiles.md §8.1),
+        // under their env names; a locked one over everything else.
+        for (k, v, locked) in self.profile_pane_secret_env() {
+            if locked {
+                env.insert(k, v);
+            } else {
+                env.entry(k).or_insert(v);
+            }
+        }
+        // A command task's own secrets (task.start `secrets`), its pane only.
+        env.extend(self.task_pane_env(pane_id));
         // SSH keys bound to this pane's scope: the runner's agent (§6a).
         self.ssh_pane_env(pane_id, &mut env);
         // git asks the runner for credentials bound to a host (§4 #2).
@@ -1012,7 +1210,7 @@ impl Daemon {
     /// programs and shells are left alone (their env already has the
     /// settings' variables).
     fn with_shell_settings(&self, argv: Vec<String>, env: &mut BTreeMap<String, String>) -> Vec<String> {
-        if self.launch.shell.is_empty() && self.launch.projects.is_empty() {
+        if self.launch.effective_shell().is_empty() && self.launch.projects.is_empty() {
             return argv;
         }
         let dir = crate::launch_config::shell_dir(&self.opts.state_dir);
@@ -1024,13 +1222,21 @@ impl Daemon {
     /// shell files. Applies to new launches and new panes.
     /// Build what the kept plugin set gives each agent (crate::plugin_gen);
     /// true when a shim gains or loses its plugin-set line.
+    /// A skill that is an instructions file shares the argument the builder writes.
+    pub(crate) fn skill_instructions(&self, id: &str) -> Option<String> {
+        let form = self.plugins.get(id)?.manifest().skill.as_ref()?.form.clone();
+        let at = self.plugins.skill_dir(id, &self.opts.state_dir)?;
+        (form == "agents-md").then(|| std::fs::read_to_string(at.join("AGENTS.md")).ok())?
+    }
+
     pub(crate) fn sync_plugin_set(&mut self) -> bool {
         let dir = self.opts.state_dir.clone();
         let roles = crate::role_set::load(&dir);
         let set = match crate::plugin_set::load(&dir) {
             Some(set) => set,
             // Roles alone are built too (as helpers), against an empty set.
-            None if roles.is_some() => tmuxedo_protocol::plugin_set::PluginSet {
+            // So are the Live tools (crate::live_mcp) while live view is served.
+            None if roles.is_some() || self.opts.live.enabled() => tmuxedo_protocol::plugin_set::PluginSet {
                 v: 1,
                 items: vec![],
                 machine: Default::default(),
@@ -1038,14 +1244,9 @@ impl Daemon {
             },
             None => return false,
         };
-        // A skill that is an instructions file shares the argument the builder writes.
-        let skill_text = |id: &str| {
-            let form = self.plugins.get(id)?.manifest().skill.as_ref()?.form.clone();
-            let at = self.plugins.skill_dir(id, &dir)?;
-            (form == "agents-md").then(|| std::fs::read_to_string(at.join("AGENTS.md")).ok())?
-        };
+        let skill_text = |id: &str| self.skill_instructions(id);
         let multi_agent = |id: &str| self.plugins.get(id)?.manifest().multi_agent.clone();
-        let lines = crate::plugin_gen::rebuild_all_with(
+        let lines = crate::plugin_gen::rebuild_all_live(
             &dir,
             &set,
             roles.as_ref(),
@@ -1053,6 +1254,7 @@ impl Daemon {
             &self.opts.hook_exe,
             skill_text,
             multi_agent,
+            self.opts.live.enabled(),
         );
         self.report_addons();
         self.plugins.set_plugin_set(lines)
@@ -1128,10 +1330,10 @@ impl Daemon {
             // Rewritten shims lose the agent-env line: put it back once applied.
             self.secrets_relaunch_pending = true;
         }
-        if next.shell != self.launch.shell || next.projects.is_empty() != self.launch.projects.is_empty() {
+        let shell = next.effective_shell();
+        if shell != self.launch.effective_shell() || next.projects.is_empty() != self.launch.projects.is_empty() {
             let hook = (!next.projects.is_empty()).then(|| self.opts.hook_exe.display().to_string());
-            if let Err(e) = write_shell_files_with(&self.opts.home, &self.opts.state_dir, &next.shell, hook.as_deref())
-            {
+            if let Err(e) = write_shell_files_with(&self.opts.home, &self.opts.state_dir, &shell, hook.as_deref()) {
                 log!("config: shell files: {e}");
             }
         }
@@ -1157,7 +1359,7 @@ impl Daemon {
         }
         let grew = self.secrets.replace_source(
             crate::secrets::Source::ShellEnv,
-            crate::secrets::secret_named(&self.launch.shell.env),
+            crate::secrets::secret_named(&self.launch.effective_shell().env),
         );
         self.mask_changed(grew);
     }
@@ -1429,11 +1631,14 @@ impl Daemon {
 
     fn spawn_in_holder(&mut self, pane_id: &str, spec: SpawnSpec) {
         let hid = spec.id.clone();
-        let holder = self.holder.clone();
+        // Asked now, not in the task: the request goes out before anything typed
+        // into the pane after this (the holder drops input for a pane it doesn't
+        // have yet, and a workflow types its agent's line straight away).
+        let spawned = self.holder.spawn(spec);
         let tx = self.internal_tx.clone();
         let pane_id = pane_id.to_string();
         tokio::spawn(async move {
-            let result = holder.spawn(spec).await.map(|v| v["pid"].as_u64().unwrap_or(0) as u32);
+            let result = spawned.await.map(|v| v["pid"].as_u64().unwrap_or(0) as u32);
             let _ = tx.send(Internal::Spawned { pane_id, hid, result });
         });
     }
@@ -1473,16 +1678,28 @@ impl Daemon {
                     }
                     self.holder.attach(&hid, 0).await?;
                 }
-                Some(_) => {
-                    // Exited while we were away: the pane closes.
+                Some(h) => {
+                    // Exited while we were away: the pane closes (a task's keeps its exit code).
+                    let code = h["exited"]["code"].as_i64().map(|c| c as i32);
+                    let signal = h["exited"]["signal"].as_str().map(str::to_owned);
+                    self.task_pane_exited(&id, code, signal);
+                    self.workflow_pane_lost(&id);
                     let _ = self.holder.remove(&hid).await;
                     closed_exited.push(id);
                 }
+                None if self.task_pane_gone(&id) => {
+                    // A task's command is never started a second time.
+                    closed_exited.push(id);
+                }
                 None => {
+                    self.workflow_pane_lost(&id);
+                    // Never wrote a byte: start it as it was first meant to. A pane with an
+                    // agent session reported is never fresh, even before its first output
+                    // reached us: it is restored, so the session resumes (or waits).
                     let fresh = self
                         .state
                         .pane(&id)
-                        .map(|p| p.high_water == 0 && p.base == 0)
+                        .map(|p| p.high_water == 0 && p.base == 0 && p.meta.session_id.is_none())
                         .unwrap_or(false);
                     if fresh {
                         self.spawn_pane(&id, None);
@@ -1650,6 +1867,8 @@ impl Daemon {
         mut internal_rx: mpsc::UnboundedReceiver<Internal>,
     ) -> Result<ExitReason, String> {
         self.catch_up(&mut holder_rx, &mut internal_rx).await;
+        // The held setup profile, applied before the gateway answers (offline too).
+        self.profile_boot().await;
         let (gw_tx, mut gw_rx) = mpsc::channel::<GwEvent>(256);
         let gw_task = tokio::spawn(gateway::connection_loop(
             GatewayOptions {
@@ -1660,11 +1879,12 @@ impl Daemon {
                 unsupported_wait: Duration::from_secs(15 * 60),
                 signer: self.opts.signer.clone(),
                 files: self.files_in.clone(),
+                preview: self.preview.clone(),
             },
             gw_tx,
         ));
         let (local_tx, mut local_rx) = mpsc::channel::<LocalReq>(64);
-        let local_task = match crate::local::serve(&self.opts.runner_socket, local_tx).await {
+        let local_task = match crate::local::serve(&self.opts.runner_socket, &self.opts.holder_socket, local_tx).await {
             Ok(t) => {
                 if let Some(legacy) = &self.opts.legacy_runner_socket {
                     crate::migrate::link_legacy_runner_socket(&self.opts.runner_socket, legacy);
@@ -1692,23 +1912,28 @@ impl Daemon {
         if let Err(e) = crate::secrets::ssh::serve(&ssh_sock, ssh_tx) {
             log!("ssh agent socket {}: {e} (SSH keys unavailable)", ssh_sock.display());
         }
-        let mut tick = tokio::time::interval(COALESCE);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The coalescing tick, armed for the earliest thing due (`next_tick`):
+        // 10 ms while output is pending, the detection cadence when idle.
+        let tick = tokio::time::sleep(COALESCE);
+        tokio::pin!(tick);
         let mut slow = tokio::time::interval(Duration::from_secs(5));
         // The memory watchdog: every second. Below the threshold it reads two
         // small cgroup files; at 5 s a fast allocation outran it to the OOM.
         let mut memory = tokio::time::interval(Duration::from_secs(1));
         memory.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut preview_tick = tokio::time::interval(Duration::from_secs(1));
+        preview_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut update = tokio::time::interval_at(
             tokio::time::Instant::now() + self.opts.update_after,
             Duration::from_secs(6 * 3600),
         );
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
-        let mut sigint =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|e| e.to_string())?;
+        let mut sigterm = crate::platform::Signal::terminate().map_err(|e| e.to_string())?;
+        let mut sigint = crate::platform::Signal::interrupt().map_err(|e| e.to_string())?;
 
         while self.exit.is_none() {
+            let now = Instant::now();
+            tick.as_mut().reset(tokio::time::Instant::from_std(self.next_tick(now)));
+            crate::perf::add(&crate::perf::c::loop_wakeups, 1);
             tokio::select! {
                 ev = holder_rx.recv() => {
                     match ev {
@@ -1728,9 +1953,10 @@ impl Daemon {
                         self.flush_events().await;
                     }
                 }
-                _ = tick.tick() => self.on_tick().await,
+                _ = &mut tick => self.on_tick().await,
                 _ = slow.tick() => self.on_slow().await,
                 _ = memory.tick(), if self.opts.watchdog => self.watchdog().await,
+                _ = preview_tick.tick(), if self.preview.is_some() => self.preview_panes(),
                 _ = update.tick(), if self.opts.auto_update => self.check_update(),
                 _ = sigterm.recv() => self.exit = Some(ExitReason::Signal),
                 _ = sigint.recv() => self.exit = Some(ExitReason::Signal),
@@ -1767,7 +1993,7 @@ impl Daemon {
         }
     }
 
-    async fn send_msg(&mut self, m: Message) {
+    pub(crate) async fn send_msg(&mut self, m: Message) {
         self.queue_msg(m);
     }
 
@@ -1811,6 +2037,88 @@ impl Daemon {
     }
 
     /// Move overflowed frames into the outbound queue as it frees up.
+    /// Live view: end idle streams (telling the gateway) and send the
+    /// pictures that are due. A picture never waits: when the outbound queue
+    /// is full or backed up it is dropped, and the next one replaces it.
+    fn live_tick(&mut self, now: Instant) {
+        let (frames, ended) = self.live.tick(now);
+        for (stream, reason) in ended {
+            log!("live: stream {stream} ended ({reason})");
+            self.live_end(&stream, reason);
+        }
+        if frames.is_empty() || !self.welcomed {
+            return;
+        }
+        let Some(gw) = &self.gw else { return };
+        // Backed up: the streams slow down (crate::live_adapt).
+        let mut dropped = !self.gw_overflow.is_empty();
+        if !dropped {
+            for f in frames {
+                if gw.out.try_send(Message::Binary(f.into())).is_err() {
+                    dropped = true;
+                    break;
+                }
+            }
+        }
+        if dropped {
+            self.live.note_dropped();
+        }
+    }
+
+    /// `live.tool` from an agent's MCP server: run the tool, and tell the
+    /// gateway about input that landed so it is audited like a person's.
+    fn live_tool(&mut self, req: &LocalReq) -> crate::api::ApiResult {
+        let agent: String = req.params["agent"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+            .take(64)
+            .collect();
+        // Limits follow the calling process, which an agent cannot rename.
+        let key = req
+            .peer_pid()
+            .map_or_else(|| format!("agent:{agent}"), |p| format!("pid:{p}"));
+        let done = self
+            .live
+            .tool(&req.params, &key, self.welcomed, Instant::now())
+            .map_err(|(code, msg)| crate::api::err(code, msg))?;
+        if let Some((stream, tool)) = done.input {
+            let f = tmuxedo_protocol::frames::RunnerFrame::LiveAgent {
+                stream,
+                tool,
+                agent: if agent.is_empty() { "unknown".into() } else { agent },
+            };
+            if let Ok(t) = serde_json::to_string(&f) {
+                self.queue_msg(Message::Text(t.into()));
+            }
+        }
+        Ok(done.result)
+    }
+
+    /// The last named viewer left: say so (the Mac app's menu-bar dot goes off).
+    fn live_unwatched(&self, was: bool) {
+        if was && !self.live_notice.watched() {
+            log!("live: {}", crate::live_notice::NOBODY);
+        }
+    }
+
+    /// Tell the gateway a live stream is over.
+    pub(crate) fn live_end(&mut self, stream: &str, reason: &str) {
+        let was = self.live_notice.watched();
+        self.live_notice.forget(stream);
+        self.live_unwatched(was);
+        if self.welcomed {
+            let f = tmuxedo_protocol::frames::RunnerFrame::LiveEnd {
+                stream: stream.into(),
+                reason: reason.into(),
+            };
+            if let Ok(t) = serde_json::to_string(&f) {
+                self.queue_msg(Message::Text(t.into()));
+            }
+        }
+    }
+
     fn flush_overflow(&mut self) {
         let Some(gw) = self.gw.clone() else {
             self.gw_overflow.clear();
@@ -1860,6 +2168,10 @@ impl Daemon {
         self.gw_overflow_bytes = 0;
         self.gw_stuck_since = None;
         self.welcomed = false;
+        self.live.gateway_lost(Instant::now());
+        let was = self.live_notice.watched();
+        self.live_notice.clear();
+        self.live_unwatched(was);
         for rt in self.panes.values_mut() {
             rt.detach();
         }
@@ -1881,8 +2193,9 @@ impl Daemon {
         let key = self
             .projects
             .project_for(std::path::Path::new(cwd), &machine, &self.launch.projects);
-        let mut base = self.launch.shell.env.clone();
+        let mut base = self.launch.effective_shell().env.clone();
         base.extend(self.pane_secret_env());
+        base.extend(self.profile_pane_secret_env().into_iter().map(|(k, v, _)| (k, v)));
         let (set, unset, touched) =
             crate::project::shell_delta(key.as_ref().map(|k| &self.launch.projects[k]), &previous, &base);
         Ok(json!({ "project": key, "set": set, "unset": unset, "names": touched }))
@@ -2004,6 +2317,8 @@ impl Daemon {
                 }
             }
             HolderEvent::Data { id, offset, bytes } => {
+                crate::perf::add(&crate::perf::c::holder_events, 1);
+                crate::perf::add(&crate::perf::c::holder_bytes, bytes.len() as u64);
                 let Some(pid) = self.by_hid.get(&id).cloned() else {
                     return;
                 };
@@ -2113,7 +2428,7 @@ impl Daemon {
             if let Some(rt) = self.panes.get_mut(id) {
                 rt.closing = true;
                 let hid = rt.hid.clone();
-                self.holder.kill_nowait(&hid, libc::SIGHUP);
+                self.holder.kill_nowait(&hid, crate::platform::sig::SIGHUP);
                 self.timers.push((
                     Instant::now() + Duration::from_secs(3),
                     Timer::KillHard(id.clone(), hid),
@@ -2147,6 +2462,9 @@ impl Daemon {
 
     async fn on_internal(&mut self, m: Internal) {
         match m {
+            Internal::ProfileScript { hash, outcome } => self.profile_script_done(hash, outcome).await,
+            Internal::ProfileSecrets => self.profile_secrets_changed().await,
+            Internal::ProfileDrift { hash, found } => self.profile_drift_done(hash, found).await,
             Internal::Spawned { pane_id, hid, result } => match result {
                 Ok(pid) => {
                     if let Some(rt) = self.panes.get_mut(&pane_id) {
@@ -2171,6 +2489,7 @@ impl Daemon {
                 }
             },
             Internal::UpdateReady => self.exit = Some(ExitReason::Updated),
+            Internal::Otlp(points) => self.otlp_intake(points).await,
             Internal::TaskExit {
                 pane_id,
                 hid,
@@ -2196,8 +2515,10 @@ impl Daemon {
                 crate::api::respond(reply, result, self)
             }
             Internal::Files(o) => self.on_files(o).await,
+            Internal::Background { reply, found } => self.background_listed(reply, found),
             Internal::ChatCheckpointed { sid, turn, text } => self.chat_checkpointed(&sid, turn, &text).await,
             Internal::TaskCheckpointed { pane_id } => self.task_checkpointed(&pane_id),
+            Internal::WorkflowDiff { run, step, i, result } => self.workflow_diffed(&run, &step, i, result),
             Internal::Confirmed { question, result } => self.on_confirmed(question, result).await,
             Internal::LoginDelivered {
                 id,
@@ -2272,6 +2593,7 @@ impl Daemon {
                 self.gw = None;
                 self.welcomed = false;
                 self.secrets_disconnected();
+                self.away_disconnected();
                 self.glances.clear();
                 self.stats.set_rate(None, Instant::now());
                 self.usage.resend();
@@ -2360,10 +2682,16 @@ impl Daemon {
                 self.flush_events().await;
                 self.send_ui_frames().await;
                 self.needs_resend().await;
+                self.workflow_frames_resend().await;
+                self.sessions_resend();
+                self.sessions_sync().await;
+                self.profile_welcomed().await;
             }
             GatewayFrame::EventsAck { up_to } => self.outbox.ack(up_to),
             GatewayFrame::SecretRes { id, result, error } => self.on_secret_res(id, result, error),
+            GatewayFrame::AwayRes { id, result, error } => self.on_away_res(id, result, error),
             GatewayFrame::Secrets { mask, policy, revoked } => self.on_secrets_frame(mask, policy, revoked),
+            GatewayFrame::Profile { fields } => self.on_profile_frame(fields).await,
             GatewayFrame::Config {
                 claude,
                 plugins,
@@ -2376,7 +2704,11 @@ impl Daemon {
                 history,
                 keep_awake,
                 memory_warn,
+                max_sessions,
             } => {
+                if let Some(v) = max_sessions.as_deref() {
+                    self.set_server_max_sessions(v).await;
+                }
                 if let Some(h) = history {
                     self.history_apply(&h);
                 }
@@ -2416,6 +2748,11 @@ impl Daemon {
                             &self.wire.usage_alert_levels,
                         );
                         log!("usage alerts: {:?}", self.wire.usage_alert_levels);
+                    }
+                    if cp.usage_lazy_pct != self.wire.usage_lazy_pct {
+                        self.wire.usage_lazy_pct = cp.usage_lazy_pct.clone();
+                        crate::plugin_wire::save_usage_lazy_pct(&self.opts.state_dir, &self.wire.usage_lazy_pct);
+                        log!("usage lazy resume: {:?}", self.wire.usage_lazy_pct);
                     }
                     if cp.skill != self.wire.skill_wanted {
                         self.wire.skill_wanted = cp.skill;
@@ -2538,6 +2875,17 @@ impl Daemon {
             }
             GatewayFrame::Glance { pane_ids, hz } => self.set_glances(pane_ids, hz),
             GatewayFrame::Stats { hz } => self.stats.set_rate(Some(hz), Instant::now()),
+            GatewayFrame::LiveViewers { stream, n, who } => {
+                self.live.set_viewers(&stream, n, Instant::now());
+                let was = self.live_notice.watched();
+                if let Some(line) = self.live_notice.update(&stream, &who) {
+                    log!("live: {line}");
+                    if self.live_notify {
+                        crate::live_notice::notify_desktop(&line);
+                    }
+                }
+                self.live_unwatched(was);
+            }
             GatewayFrame::LoginCallback { id, pane_id, url } => {
                 if !self.opts.guardrails.allows_control() {
                     crate::api::respond(
@@ -2608,6 +2956,7 @@ impl Daemon {
             ControlWork::Input { pane_id, bytes } => {
                 self.usage_lazy_wake(&pane_id);
                 self.release_on_input(&pane_id);
+                self.task_typed(&pane_id);
                 if let Some(rt) = self.panes.get(&pane_id) {
                     if rt.alive {
                         self.holder.input(&rt.hid, &bytes);
@@ -2816,6 +3165,9 @@ impl Daemon {
     /// A change of the published view alone (source, kind, session id — e.g.
     /// SessionStart's reported idle over a heuristic idle) is sent too.
     pub(crate) async fn agent_update(&mut self, pane_id: &str, force: bool) {
+        if self.workflows.has_pane(pane_id) {
+            self.workflows.dirty = true;
+        }
         let Some(rt) = self.panes.get_mut(pane_id) else { return };
         // Helpers past their retention leave the list (crate::subagents).
         rt.track.children.prune(Instant::now());
@@ -2848,6 +3200,8 @@ impl Daemon {
             agent,
         })
         .await;
+        // An agent came or went: "2 of 4 running" follows at once.
+        self.sessions_sync().await;
         if let Some((_, new)) = change {
             let ws = self.state.workspace_of(pane_id).map(|w| w.0).unwrap_or_default();
             let data = json!({
@@ -2901,7 +3255,7 @@ impl Daemon {
                         auth_hits.push((id.clone(), rule));
                     }
                 }
-                let job = tmuxedo_detect::platform::foreground_job(rt.pid);
+                let job = tmuxedo_detect::platform::foreground_job_cached(rt.pid, &mut rt.job_cache, now);
                 let fg = job
                     .as_ref()
                     .and_then(tmuxedo_detect::identify)
@@ -3003,7 +3357,45 @@ impl Daemon {
         }
     }
 
+    /// When [`Daemon::on_tick`] next has something to do: the earliest
+    /// pending flush, snapshot gate, held (masked) bytes, timer, prompt or
+    /// waiter deadline, glance or stats sample, and the detection round; at
+    /// once (one coalescing period) while queued work wants every tick.
+    /// Idle, the loop sleeps until the next detection instead of waking
+    /// every 10 ms.
+    fn next_tick(&self, now: Instant) -> Instant {
+        let soon = now + COALESCE;
+        let hot =
+            self.workflows.dirty || self.usage_lazy_flush || !self.gw_overflow.is_empty() || self.live.has_streams();
+        if hot {
+            return soon;
+        }
+        let mut at = self.last_detect + DETECT_EVERY;
+        let mut min = |t: Option<Instant>| {
+            if let Some(t) = t {
+                at = at.min(t);
+            }
+        };
+        for rt in self.panes.values() {
+            min(rt.pending_since.map(|t| t + COALESCE));
+            min(rt.gate.next_deadline());
+            min(rt.mask.due_at());
+        }
+        min(self.timers.iter().map(|(t, _)| *t).min());
+        min(self.prompts.values().map(|p| p.deadline).min());
+        min(self.waiters.iter().filter_map(|w| w.deadline).min());
+        min(self.glances.values().map(|g| g.next_check).min());
+        min(self.stats.next_due());
+        min(self.needs.poll_due());
+        // Never a busy loop on a deadline that on_tick leaves in place.
+        at.max(soon)
+    }
+
     async fn on_tick(&mut self) {
+        crate::perf::add(&crate::perf::c::ticks, 1);
+        if self.workflows.dirty {
+            self.workflow_tick().await;
+        }
         if std::mem::take(&mut self.usage_lazy_flush) {
             self.flush_events().await;
         }
@@ -3018,6 +3410,7 @@ impl Daemon {
             rt.release_held(now, &self.holder, &mut out);
         }
         self.send_out(out).await;
+        self.live_tick(now);
         let due: Vec<Timer> = {
             let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.timers)
                 .into_iter()
@@ -3034,12 +3427,12 @@ impl Daemon {
                 }
                 Timer::KillHard(id, hid) => {
                     if self.panes.get(&id).is_some_and(|p| p.hid == hid) {
-                        self.holder.kill_nowait(&hid, libc::SIGKILL);
+                        self.holder.kill_nowait(&hid, crate::platform::sig::SIGKILL);
                     }
                 }
                 Timer::KillGroupHard(pgid) => {
                     // SAFETY: plain syscall; ESRCH (already gone) is the usual outcome.
-                    unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+                    crate::platform::signal(-(pgid as i32), crate::platform::sig::SIGKILL);
                 }
             }
         }
@@ -3074,6 +3467,7 @@ impl Daemon {
                 self.send_frame(RunnerFrame::Stats(s)).await;
             }
         }
+        self.usage.flush_spent(now, false);
         if self.welcomed && self.usage.has_dirty() {
             for r in self.usage.due(now) {
                 self.send_frame(RunnerFrame::Usage(r)).await;
@@ -3083,6 +3477,7 @@ impl Daemon {
         self.needs_tick(now).await;
         if now.duration_since(self.last_detect) >= DETECT_EVERY {
             self.last_detect = now;
+            crate::perf::add(&crate::perf::c::detects, 1);
             self.detect().await;
             self.needs_gc().await;
             self.check_output_waiters();
@@ -3136,7 +3531,9 @@ impl Daemon {
     async fn on_slow(&mut self) {
         self.chat_tick().await;
         self.task_tick().await;
+        self.workflow_tick().await;
         self.secrets_tick();
+        self.away_tick();
         self.ssh_tick();
         self.files_tick();
         self.replay_tick();
@@ -3153,8 +3550,11 @@ impl Daemon {
         };
         self.auth_changed(c).await;
         self.plugin_slow_tick().await;
+        self.profile_drift_tick().await;
         self.reprobe_tick().await;
+        self.devices_tick().await;
         self.awake_tick();
+        self.sessions_sync().await;
         let moved = self
             .state
             .panes
@@ -3162,6 +3562,64 @@ impl Daemon {
             .any(|p| self.panes.get(&p.pane.id).is_some_and(|rt| rt.end() > p.high_water));
         if moved || self.dirty {
             self.persist();
+        }
+    }
+
+    /// `preview.ask {pane, port, name?}` (local only): hand the ask to the
+    /// preview worker; the receiver hears whether the port is offered now.
+    fn preview_ask(&mut self, p: &Value) -> Result<tokio::sync::oneshot::Receiver<bool>, crate::api::ApiErr> {
+        let Some(w) = &self.preview else {
+            return Err(crate::api::err("not_supported", "previews are off on this machine"));
+        };
+        let pane = p["pane"].as_str().unwrap_or("");
+        let port = p["port"].as_u64().filter(|n| (1..=65535).contains(n));
+        let name = match &p["name"] {
+            Value::Null => None,
+            Value::String(n) if !n.trim().is_empty() && n.chars().count() <= 40 => Some(n.clone()),
+            _ => return Err(crate::api::err("invalid_params", "name: at most 40 characters")),
+        };
+        let Some(port) = port else {
+            return Err(crate::api::err("invalid_params", "port: 1 to 65535"));
+        };
+        if !tmuxedo_protocol::preview::valid_session(pane) || !self.panes.get(pane).is_some_and(|rt| rt.alive) {
+            return Err(crate::api::err(
+                "pane_not_found",
+                format!("no live pane {}", pane.chars().take(64).collect::<String>()),
+            ));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        w.try_send(crate::preview::Msg::Ask {
+            session: pane.to_string(),
+            port: port as u16,
+            name,
+            reply: Some(tx),
+        })
+        .map_err(|_| crate::api::err("busy", "the preview worker is busy; try again"))?;
+        Ok(rx)
+    }
+
+    /// Hand the preview worker the live panes' own pids when they change.
+    fn preview_panes(&mut self) {
+        let Some(p) = &self.preview else { return };
+        let panes: Vec<(String, u32)> = self
+            .panes
+            .values()
+            .filter(|p| p.alive && p.pid > 0)
+            .map(|p| (p.id.clone(), p.pid))
+            .collect();
+        let places: HashMap<String, String> = panes
+            .iter()
+            .filter_map(|(id, _)| {
+                let cwd = self.state.pane(id).map(|p| p.pane.cwd.clone())?;
+                Some((id.clone(), tmuxedo_protocol::preview::clean_place(&cwd)?))
+            })
+            .collect();
+        // Places first: a port found by the scan the panes start is offered with its place.
+        if places != self.preview_places && p.try_send(crate::preview::Msg::Places(places.clone())).is_ok() {
+            self.preview_places = places;
+        }
+        if panes != self.preview_panes && p.try_send(crate::preview::Msg::Panes(panes.clone())).is_ok() {
+            self.preview_panes = panes;
         }
     }
 
@@ -3175,7 +3633,10 @@ impl Daemon {
             .map(|p| (p.id.clone(), p.pid))
             .collect();
         let a = watchdog::assess(
-            std::path::Path::new("/sys/fs/cgroup"),
+            self.opts
+                .cgroup_root
+                .as_deref()
+                .unwrap_or(std::path::Path::new("/sys/fs/cgroup")),
             std::path::Path::new("/proc"),
             self.holder.pid,
             &panes,
@@ -3206,12 +3667,12 @@ impl Daemon {
         let deadline = Instant::now() + Duration::from_secs(5);
         if v.pgid == shell_pid {
             // The shell's own group is the biggest: stop the pane as before.
-            self.holder.kill_nowait(&hid, libc::SIGTERM);
+            self.holder.kill_nowait(&hid, crate::platform::sig::SIGTERM);
             self.timers.push((deadline, Timer::KillHard(v.pane.clone(), hid)));
         } else {
             // A job inside the pane: stop only it; the shell and the pane live on.
             // SAFETY: plain syscall with integer arguments.
-            unsafe { libc::kill(-(v.pgid as libc::pid_t), libc::SIGTERM) };
+            crate::platform::signal(-(v.pgid as i32), crate::platform::sig::SIGTERM);
             self.timers.push((deadline, Timer::KillGroupHard(v.pgid)));
         }
         self.watchdog_stopping.push((v.pgid, deadline + Duration::from_secs(1)));
@@ -3236,14 +3697,47 @@ impl Daemon {
                 log!("updated runner to {v}; restarting the runner (the holder keeps running)");
                 let _ = tx.send(Internal::UpdateReady);
             }
-            Ok(crate::update::Outcome::Current) => {}
+            Ok(crate::update::Outcome::Current | crate::update::Outcome::NpmManaged) => {}
             Err(e) => log!("update check: {e}"),
         });
     }
 
     // ── local socket (runner API + hook shim) ──────────────────────────────
 
+    /// Whether a caller on the local socket runs inside one of this runner's
+    /// panes or chats. Unknown counts as inside.
+    fn local_caller_in_a_pane(&self, req: &LocalReq) -> bool {
+        let roots: Vec<u32> = self
+            .panes
+            .values()
+            .map(|rt| rt.pid)
+            .chain(self.chats.sessions.values().map(|s| s.pid))
+            .filter(|p| *p > 0)
+            .collect();
+        crate::ancestry::descends_from(req.procs(), req.peer_pid(), &roots)
+    }
+
     async fn on_local(&mut self, req: LocalReq) {
+        // A person's word. An agent in a pane can reach this socket, and must not
+        // approve what it reads from a repository (crate::workflow::approval).
+        if req.method == "workflow.approve" && self.local_caller_in_a_pane(&req) {
+            let e = crate::api::err(
+                "not_supported",
+                "Approving a team is for people: use tmuxedo on the web or the app, or a terminal outside tmuxedo's panes.",
+            );
+            crate::api::respond(ReplyTo::Local(req.reply), Err(e), self);
+            return;
+        }
+        // The owner's away summary, for the app's menu line; not for an agent in a pane.
+        if req.method == crate::away_summary::METHOD {
+            if self.local_caller_in_a_pane(&req) {
+                let e = crate::api::err("forbidden", "The away summary is for the tmuxedo app, not a pane.");
+                crate::api::respond(ReplyTo::Local(req.reply), Err(e), self);
+                return;
+            }
+            self.away_summary_local(ReplyTo::Local(req.reply));
+            return;
+        }
         if req.method == "project.env" {
             let r = self.project_env(&req.params);
             crate::api::respond(ReplyTo::Local(req.reply), r, self);
@@ -3318,12 +3812,112 @@ impl Daemon {
             crate::api::respond(ReplyTo::Local(req.reply), r, self);
             return;
         }
+        // Which machine this is and where its web lives (`tmuxedo live open`):
+        // empty until the gateway welcomed this runner.
+        if req.method == "runner.machine" {
+            let v = json!({ "machine_id": self.delivery.machine, "web": self.opts.http_base });
+            crate::api::respond(ReplyTo::Local(req.reply), Ok(v), self);
+            return;
+        }
+        // The machine's own session limit: set by someone at the machine, never over the gateway.
+        if req.method == crate::session_limit::METHOD_SET {
+            let r = self.set_local_max_sessions(&req.params).await;
+            crate::api::respond(ReplyTo::Local(req.reply), r, self);
+            return;
+        }
         if req.method == "runner.config" {
             let v = self.config_view();
             crate::api::respond(ReplyTo::Local(req.reply), Ok(v), self);
             return;
         }
-        self.request(&req.method, req.params, ReplyTo::Local(req.reply)).await;
+        // An agent asks the person to look at a port (D-PS4 (b)); offered, never opened.
+        if req.method == "preview.ask" {
+            match self.preview_ask(&req.params) {
+                Ok(rx) => {
+                    let reply = req.reply;
+                    tokio::spawn(async move {
+                        let offered = rx.await.unwrap_or(false);
+                        let body = json!({ "result": { "asked": true, "offered": offered } });
+                        let _ = reply.send(crate::api::LocalReply { body, stream: None });
+                    });
+                }
+                Err(e) => crate::api::respond(ReplyTo::Local(req.reply), Err(e), self),
+            }
+            return;
+        }
+        // The Live tools (crate::live_tools): an agent's MCP server.
+        if req.method == "live.tool" {
+            let r = self.live_tool(&req);
+            crate::api::respond(ReplyTo::Local(req.reply), r, self);
+            return;
+        }
+        // Control of a live stream comes through the gateway only (owner and
+        // step-up checked there): an agent on this machine cannot grant
+        // itself control or send input around the switch.
+        if matches!(
+            req.method.as_str(),
+            "live.input" | "live.control" | "live.agents" | "live.action"
+        ) && !self.opts.live.local_control
+        {
+            let r = Err(crate::api::err(
+                "forbidden",
+                "live control comes through the gateway only",
+            ));
+            crate::api::respond(ReplyTo::Local(req.reply), r, self);
+            return;
+        }
+        let mut params = req.params;
+        if !self.opts.local_answers {
+            if person_only(&req.method) {
+                // As `needs.respond` (crate::needs): anything in a pane can reach this socket.
+                let r = Err(crate::api::err(
+                    "not_supported",
+                    "chat.respond is answered from tmuxedo (web, app, TUI), not the local socket",
+                ));
+                crate::api::respond(ReplyTo::Local(req.reply), r, self);
+                return;
+            }
+            // Typing into a pane whose agent is waiting on the person (an approval or a
+            // question on its screen) would answer for them: keys and text from the local
+            // socket wait until the person has answered from tmuxedo.
+            if let Some(id) = self.local_typing_target(&req.method, &params) {
+                if self.pane_awaits_person(&id) {
+                    let r = Err(crate::api::err(
+                        "awaiting_person",
+                        format!(
+                            "pane {id} is waiting on the person (an approval or a question): it is answered from tmuxedo (web, app, TUI), not typed by another agent"
+                        ),
+                    ));
+                    crate::api::respond(ReplyTo::Local(req.reply), r, self);
+                    return;
+                }
+            }
+            // A step-up is the person's, confirmed on web: a local caller never has one, so
+            // Auto-approve and a high-risk allow cannot be had from here.
+            if let Some(m) = params.as_object_mut() {
+                m.remove("fresh_stepup");
+            }
+        }
+        self.request(&req.method, params, ReplyTo::Local(req.reply)).await;
+    }
+
+    /// The pane a local typing request would write to, if the method types into one.
+    fn local_typing_target(&self, method: &str, params: &Value) -> Option<String> {
+        match method {
+            "pane.send_text" | "pane.send_keys" | "pane.send_input" => self.pane_target(params, "pane_id").ok(),
+            "agent.prompt" | "agent.send_keys" => self.agent_target(params).ok(),
+            _ => None,
+        }
+    }
+
+    /// Whether a pane's agent is waiting on the person: a held approval, a question the
+    /// agent asked (keys would answer it), or a blocked screen.
+    fn pane_awaits_person(&self, id: &str) -> bool {
+        self.needs.asking.contains(id)
+            || self
+                .panes
+                .get(id)
+                .is_some_and(|rt| rt.track.prompt.is_some() || rt.track.effective == AgentStatus::Blocked)
     }
 
     /// AI usage went on or off for some plugin (web's `config.plugins`): keep
@@ -3341,6 +3935,9 @@ impl Daemon {
         self.wire.usage_wanted = wanted;
         crate::plugin_wire::save_usage_wishes(&self.opts.state_dir, &self.wire.usage_wanted);
         log!("ai usage: {:?}", self.wire.usage_wanted);
+        // Whether the person has telemetry of their own can change too (their settings file).
+        self.plugins.otlp_theirs =
+            crate::usage::otlp_daemon::theirs(&self.plugins, &self.launch.effective_shell().env, &self.opts.home);
         if self.shim_dir.is_some() {
             if let Err(e) = self.plugins.write_settings(&self.opts.state_dir) {
                 log!("config: usage settings: {e}");
@@ -3432,6 +4029,14 @@ impl Daemon {
         }
         let pane = req.params["paneId"].as_str().unwrap_or("");
         let rt = self.panes.get(pane)?;
+        // Windows: the holder's job answer first, which is exact (§4.3); then the chain.
+        if let Some(r) = req
+            .chain
+            .as_ref()
+            .and_then(|s| crate::ancestry::job_verdict(s.pane_answer(), &rt.hid))
+        {
+            return Some(r.code());
+        }
         let plugin = self.plugins.for_hook(req.params["plugin"].as_str())?;
         let labels = plugin.manifest().agent.labels.clone();
         crate::ancestry::check(procs, req.peer_pid(), rt.pid, &labels)
@@ -3513,7 +4118,13 @@ impl Daemon {
                 }
             }
         }
+        for e in &out.events {
+            if let AgentEvent::TurnFailed { error } = e {
+                self.workflow_turn_failed(&pane_id, error);
+            }
+        }
         if out.events.contains(&AgentEvent::SessionEnded) {
+            self.workflow_agent_ended(&pane_id);
             if let Some(rt) = self.panes.get_mut(&pane_id) {
                 rt.track.reported = None;
                 rt.track.children.clear();
@@ -3790,4 +4401,11 @@ impl Daemon {
     fn remove_history(&self, pane_id: &str) {
         let _ = std::fs::remove_file(self.history_path(pane_id));
     }
+}
+
+/// Methods only the person may call (Phase 18c access model): agents on this
+/// machine read and drive each other, but never answer for the person.
+/// (`needs.respond` is refused on the local socket by crate::needs itself.)
+pub(crate) fn person_only(method: &str) -> bool {
+    method == "chat.respond"
 }

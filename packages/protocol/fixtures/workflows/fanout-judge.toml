@@ -1,0 +1,48 @@
+# Fan-out, then judge. This header comment belongs to the person who wrote it.
+schema = 1
+name   = "Fan-out x3 then judge"   # aligned by hand, on purpose
+inputs = { task = { type = "text" }, n = { type = "int", default = 3 } }
+owner_note = "a top-level key tmuxedo does not know"
+
+# The builders.
+[[step]]
+id        = "build"
+role      = "builder"                     # role@version pins; bare id = latest at run start
+fanout    = "{inputs.n}"
+alternate = ["claude", "codex", "cursor"] # allowed only if the role's cli is "any"
+worktree  = "wf-{run}-{i}"
+prompt    = "{inputs.task}"
+subagents = ["tester", "explorer"]        # what each branch may call in-process
+experiment = { retries = 2 }              # unknown to the schema
+
+[step.notes]
+# A sub-table nobody told tmuxedo about.
+reason = "kept"
+
+# The judge reads every diff.
+[[step]]
+id        = "judge"
+role      = "judge"
+after     = ["build"]
+prompt    = """
+Compare {build.*.diff_path} and pick one.
+Say why.
+"""   # a multi-line prompt, with a comment after it
+color = "teal"
+
+[[step]]
+id        = "ship"
+kind      = "gate"                        # a needs-you item; the run waits here
+after     = ["judge"]
+needs_you = "approve"
+title     = "Merge the judge's pick?"
+
+# Canvas positions only; the runner ignores them.
+[layout]
+build = [80, 140]
+judge = [380, 140]   # moved by hand
+ship  = [640, 140]
+
+[future_table]
+# A whole table from a later version.
+answer = 42

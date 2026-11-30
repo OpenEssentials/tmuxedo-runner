@@ -17,7 +17,11 @@ pub fn prefer_migrated(new: PathBuf, legacy: &Path) -> PathBuf {
     new
 }
 
+/// `~/.local/state/tmuxedo`; `%LOCALAPPDATA%\tmuxedo\state` on Windows.
 pub fn default_state_dir() -> PathBuf {
+    if let Some(d) = crate::platform::known_dirs() {
+        return d.state();
+    }
     home_dir().join(".local/state").join(NAME)
 }
 
@@ -39,6 +43,9 @@ pub fn recordings_dir() -> PathBuf {
     if let Some(d) = env_os("RECORDINGS_DIR") {
         return PathBuf::from(d);
     }
+    if let Some(d) = crate::platform::known_dirs() {
+        return d.recordings();
+    }
     let data = match std::env::var_os("XDG_DATA_HOME") {
         Some(d) if !d.is_empty() && Path::new(&d).is_absolute() => PathBuf::from(d),
         _ => home_dir().join(".local/share"),
@@ -46,8 +53,12 @@ pub fn recordings_dir() -> PathBuf {
     data.join(NAME).join("recordings")
 }
 
-/// `$XDG_CONFIG_HOME/tmuxedo` or `~/.config/tmuxedo`.
+/// `$XDG_CONFIG_HOME/tmuxedo` or `~/.config/tmuxedo`; `%LOCALAPPDATA%\tmuxedo\config`
+/// on Windows (not roaming: the token must not follow the profile).
 pub fn config_dir() -> PathBuf {
+    if let Some(d) = crate::platform::known_dirs() {
+        return d.config();
+    }
     prefer_migrated(config_home().join(NAME), &legacy_config_dir())
 }
 
@@ -80,10 +91,12 @@ pub fn holder_socket() -> PathBuf {
 }
 
 /// The runner's local NDJSON socket (runner API + hook shim):
-/// `$TMUXEDO_RUNNER_SOCKET` or `<runtime_dir>/runner.sock`.
+/// `$TMUXEDO_RUNNER_SOCKET` or `<runtime_dir>/runner.sock`; on Windows the pipe
+/// `\\.\pipe\tmuxedo-<user SID>-runner`.
 pub fn runner_socket() -> PathBuf {
     env_os("RUNNER_SOCKET")
         .map(PathBuf::from)
+        .or_else(crate::platform::default_runner_endpoint)
         .unwrap_or_else(|| tmuxedo_holder::runtime_dir().join("runner.sock"))
 }
 

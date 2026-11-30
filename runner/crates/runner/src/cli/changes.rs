@@ -25,7 +25,7 @@ const HELP: &str = "tmuxedo changes <machine>[:<pane>] [--diff PATH] [--json]
 /// The most files listed (the runner caps its own list too).
 pub const FILES_MAX: usize = 1_000;
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {

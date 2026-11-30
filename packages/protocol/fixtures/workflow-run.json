@@ -1,0 +1,48 @@
+{
+  "note": "The `run` frame on the wire (docs/protocol.md \"Workflow runs\"). Hand-written; checked by packages/protocol/test/workflow-run.test.ts, runner/crates/protocol/tests/runs.rs and gateway/test/relay.test.ts.",
+  "frames": {
+    "valid": {
+      "at_a_gate": {
+        "t": "run", "id": "12", "name": "Fan-out then judge", "status": "waiting",
+        "startedAt": "2026-11-03T14:02:00.000Z", "source": "library",
+        "layout": { "build": [40.5, 60.5], "ship": [720.5, 60.5] },
+        "nodes": [
+          {
+            "stepId": "build", "kind": "agent", "status": "done", "after": [], "title": "Build it", "role": "builder",
+            "branches": [
+              { "i": 1, "plugin": "claude", "worktree": "wf-12-1", "paneId": "w3:p7", "status": "done", "since": "2026-11-03T14:08:00.000Z", "diffPath": "/data/outbox/wf-12-build-1.diff", "usage": { "tokens": 412000, "costUsd": 1.84, "metered": true } },
+              { "i": 2, "plugin": "codex", "worktree": "wf-12-2", "paneId": "w3:p8", "status": "failed", "since": "2026-11-03T14:09:00.000Z", "reason": "agent_exited" }
+            ]
+          },
+          { "stepId": "ship", "kind": "gate", "status": "blocked", "after": ["build"], "title": "Ship?", "gateItemId": "wf-12-ship", "branches": [] }
+        ],
+        "usage": { "tokens": 412000, "costUsd": 1.84, "metered": true },
+        "spendCapUsd": 5.5
+      },
+      "ended": {
+        "t": "run", "id": "13", "name": "One step", "status": "failed", "reason": "step_failed:build",
+        "startedAt": "2026-11-03T14:02:00.000Z", "endedAt": "2026-11-03T14:03:00.000Z", "source": "repo",
+        "layout": {},
+        "nodes": [
+          { "stepId": "build", "kind": "agent", "status": "failed", "after": [], "branches": [
+            { "i": 1, "plugin": null, "worktree": null, "paneId": null, "status": "failed", "since": "2026-11-03T14:03:00.000Z", "reason": "worktree_create_failed" }
+          ] }
+        ]
+      }
+    },
+    "junk": [
+      { "why": "an id that is not a number", "frame": { "t": "run", "id": "a/b", "name": "x", "status": "running", "startedAt": "t", "source": "library", "nodes": [] } },
+      { "why": "an unknown run status", "frame": { "t": "run", "id": "1", "name": "x", "status": "paused", "startedAt": "t", "source": "library", "nodes": [] } },
+      { "why": "an unknown source", "frame": { "t": "run", "id": "1", "name": "x", "status": "running", "startedAt": "t", "source": "web", "nodes": [] } },
+      { "why": "no nodes", "frame": { "t": "run", "id": "1", "name": "x", "status": "running", "startedAt": "t", "source": "library" } },
+      { "why": "an unknown node kind", "frame": { "t": "run", "id": "1", "name": "x", "status": "running", "startedAt": "t", "source": "library", "nodes": [{ "stepId": "a", "kind": "wait", "status": "working", "branches": [] }] } },
+      { "why": "an unknown branch status", "frame": { "t": "run", "id": "1", "name": "x", "status": "running", "startedAt": "t", "source": "library", "nodes": [{ "stepId": "a", "kind": "agent", "status": "working", "branches": [{ "i": 1, "status": "sleeping", "since": "t" }] }] } },
+      { "why": "a branch from 0", "frame": { "t": "run", "id": "1", "name": "x", "status": "running", "startedAt": "t", "source": "library", "nodes": [{ "stepId": "a", "kind": "agent", "status": "working", "branches": [{ "i": 0, "status": "working", "since": "t" }] }] } },
+      { "why": "a layout that is not a position", "frame": { "t": "run", "id": "1", "name": "x", "status": "running", "startedAt": "t", "source": "library", "layout": { "a": [1] }, "nodes": [] } }
+    ],
+    "extra_fields_dropped": {
+      "in": { "t": "run", "id": "1", "name": "x", "status": "running", "startedAt": "t", "source": "library", "text": "the team", "inputs": { "task": "secret" }, "nodes": [{ "stepId": "a", "kind": "agent", "status": "working", "prompt": "do it", "branches": [{ "i": 1, "status": "working", "since": "t", "phase": "working", "cwd": "/home/x" }] }] },
+      "out": { "t": "run", "id": "1", "name": "x", "status": "running", "startedAt": "t", "source": "library", "layout": {}, "nodes": [{ "stepId": "a", "kind": "agent", "status": "working", "after": [], "branches": [{ "i": 1, "plugin": null, "worktree": null, "paneId": null, "status": "working", "since": "t" }] }] }
+    }
+  }
+}

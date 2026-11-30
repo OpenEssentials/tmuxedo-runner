@@ -62,7 +62,7 @@ fn label_of(s: &Source) -> String {
 }
 
 fn id_of(real: &std::path::Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
+    use crate::platform::fs::OsStrExt;
     format!("r{}", &hex::encode(Sha256::digest(real.as_os_str().as_bytes()))[..16])
 }
 

@@ -292,3 +292,47 @@ export interface RoleSet {
   machine: string[];
   projects: Record<string, string[]>;
 }
+
+// ── role files: `.tmuxedo/roles/<id>.toml` (runner repo_trust.rs reads them) ──
+
+/** A TOML basic string. A role holds no control characters but newline and tab (parseRole), and both have escapes. */
+function tomlString(s: string): string {
+  return JSON.stringify(s);
+}
+function tomlList(list: string[]): string {
+  return `[${list.map(tomlString).join(', ')}]`;
+}
+/** A bare key where TOML allows one, else quoted. */
+function tomlKey(k: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(k) ? k : tomlString(k);
+}
+
+/**
+ * A role as the TOML of a role file: the fields of its normal form, empty
+ * parts left out, instructions last as a multi-line string. Reading it back
+ * (runner `read_role_file`, or a TOML parser and parseRole) gives the same
+ * role, so the same canonical text and hash; fixtures/role-files.json pins both.
+ */
+export function roleToToml(role: AgentRole): string {
+  const lines = [`schema = ${ROLE_SCHEMA}`, `id = ${tomlString(role.id)}`, `name = ${tomlString(role.name)}`];
+  if (role.avatar) lines.push(`avatar = { glyph = ${tomlString(role.avatar.glyph)}, color = ${tomlString(role.avatar.color)} }`);
+  if (role.purpose) lines.push(`purpose = ${tomlString(role.purpose)}`);
+  lines.push(`cli = ${tomlString(role.cli)}`);
+  const models = Object.keys(role.model).sort();
+  if (models.length) lines.push(`model = { ${models.map((k) => `${tomlKey(k)} = ${tomlString(role.model[k]!)}`).join(', ')} }`);
+  lines.push(`access = ${tomlString(role.access)}`);
+  const tools: string[] = [];
+  if (role.tools.allow.length) tools.push(`allow = ${tomlList(role.tools.allow)}`);
+  if (role.tools.deny.length) tools.push(`deny = ${tomlList(role.tools.deny)}`);
+  if (tools.length) lines.push(`tools = { ${tools.join(', ')} }`);
+  for (const k of ['mcp', 'skills', 'secrets', 'delegates'] as const) if (role[k].length) lines.push(`${k} = ${tomlList(role[k])}`);
+  const limits: string[] = [];
+  if (role.limits.max_subagents !== undefined) limits.push(`max_subagents = ${role.limits.max_subagents}`);
+  if (role.limits.max_depth !== undefined) limits.push(`max_depth = ${role.limits.max_depth}`);
+  if (limits.length) lines.push(`limits = { ${limits.join(', ')} }`);
+  if (role.instructions) {
+    // A multi-line basic string: a newline straight after the quotes is not part of it.
+    lines.push(`instructions = """\n${role.instructions.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"""`);
+  }
+  return `${lines.join('\n')}\n`;
+}

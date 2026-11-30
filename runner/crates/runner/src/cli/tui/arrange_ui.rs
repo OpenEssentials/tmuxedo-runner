@@ -51,6 +51,8 @@ pub enum LayoutReq {
     RestoreArrange,
     /// "Move to new tab" (`t`): the terminal's name.
     Move(String),
+    /// A divider dragged with the mouse (`layout.set_split_ratio`): where it landed.
+    Ratio(String),
 }
 
 /// What the last arrangement made here can be undone with.
@@ -201,9 +203,9 @@ fn cut(s: &str, n: usize) -> String {
 }
 
 impl App {
-    /// A resize key (`prefix Alt/Ctrl+arrow`): not in this TUI yet.
+    /// A resize key (`prefix Alt/Ctrl+arrow`): not in this TUI yet (dividers drag, super::snap).
     pub(super) fn resize_key(&mut self, _a: super::keymap::Action) {
-        self.note = Some("Resize keys work on the web for now.".into());
+        self.note = Some("Resize keys work on the web for now. Here, drag a divider with the mouse.".into());
     }
 
     /// The pane area in cells: what a picture is fitted to and what the runner checks sizes against.
@@ -719,6 +721,14 @@ impl App {
                     Some("pane_not_found" | "not_found") => format!("{} is gone. Nothing was changed.", shown(&name)),
                     Some(code @ ("machine_offline" | "forbidden_scope")) => fav::problem(code, false).into(),
                     Some(_) => format!("Could not move {}. Nothing was changed.", shown(&name)),
+                });
+            }
+            LayoutReq::Ratio(what) => {
+                self.note = Some(match error {
+                    None => format!("Resized: {what}"),
+                    Some("forbidden_scope") => super::snap::WATCHING.into(),
+                    Some(code @ "machine_offline") => fav::problem(code, false).into(),
+                    Some(_) => "Could not resize that split. Nothing was changed.".into(),
                 });
             }
             LayoutReq::RestoreArrange => {

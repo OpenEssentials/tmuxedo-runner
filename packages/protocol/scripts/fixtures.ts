@@ -110,6 +110,9 @@ console.log('fixtures written');
     ev(33, 'tool.done', { toolId: 'toolu_16', status: 'denied', summary: 'use printf instead' }),
     ev(34, 'tool.done', { toolId: 'toolu_17', status: 'cancelled' }),
     ev(35, 'tool.done', { toolId: 'toolu_18', status: 'failed', exitCode: -1 }),
+    ev(36, 'agent.ready', { version: '2.1.3', model: 'claude-opus-4-5', permissionMode: 'default', cwd: '/home/u/work', keySource: 'none',
+      mcp: [{ name: 'tracker', status: 'connected' }, { name: 'docs', status: 'needs_auth' }], toolsCount: 18, agents: ['general-purpose'], plugins: ['notes'] }),
+    ev(37, 'agent.ready', {}),
   ];
   const invalidEvents = [
     { name: 'not-json', text: '{"seq":1,' },
@@ -131,6 +134,10 @@ console.log('fixtures written');
   const thought = (rest: Record<string, unknown>) => JSON.stringify(ev(1, 'thought.done', { text: 'x', ...rest }));
   const updated = (rest: Record<string, unknown>) => JSON.stringify(ev(1, 'tool.updated', { toolId: 't', status: 'in_progress', ...rest }));
   const invalidOptional = [
+    { name: 'ready-mcp-a-string', text: JSON.stringify(ev(1, 'agent.ready', { mcp: 'tracker' })) },
+    { name: 'ready-mcp-without-status', text: JSON.stringify(ev(1, 'agent.ready', { mcp: [{ name: 'tracker' }] })) },
+    { name: 'ready-tools-count-negative', text: JSON.stringify(ev(1, 'agent.ready', { toolsCount: -1 })) },
+    { name: 'ready-agents-not-strings', text: JSON.stringify(ev(1, 'agent.ready', { agents: [1] })) },
     { name: 'thought-duration-a-string', text: thought({ durationMs: '6200' }) },
     { name: 'thought-duration-negative', text: thought({ durationMs: -1 }) },
     { name: 'thought-duration-a-fraction', text: thought({ durationMs: 1.5 }) },

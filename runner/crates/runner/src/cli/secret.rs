@@ -24,8 +24,15 @@ pub fn run(args: &[String]) -> i32 {
         Some("list") => list(),
         Some("exec") => return exec(&args[1..]),
         Some("git-credential") => git_credential(args.get(1).map(String::as_str).unwrap_or("")),
-        Some("agent-env") => agent_env(args.get(1).map(String::as_str).unwrap_or("")),
-        Some("addon-env") => addon_env(args.get(1).map(String::as_str).unwrap_or("")),
+        // `--json`: an object of variable → value, for the Windows shim (no `eval` there).
+        Some("agent-env") => {
+            let (json, rest) = json_flag(&args[1..]);
+            agent_env(rest, json)
+        }
+        Some("addon-env") => {
+            let (json, rest) = json_flag(&args[1..]);
+            addon_env(rest, json)
+        }
         _ => Err("secret list | exec NAME… -- cmd | git-credential get | agent-env <plugin> | addon-env <file>".into()),
     };
     match res {
@@ -35,6 +42,20 @@ pub fn run(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `[--json] <arg>`: whether `--json` was given, and the argument.
+fn json_flag(args: &[String]) -> (bool, &str) {
+    let json = args.first().is_some_and(|a| a == "--json");
+    let rest = args.get(usize::from(json)).map(String::as_str).unwrap_or("");
+    (json, rest)
+}
+
+/// Print `vars` as one JSON object (only names the shell form would export).
+fn print_json(vars: impl Iterator<Item = (String, String)>) {
+    let ok = |k: &str| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let m: serde_json::Map<String, Value> = vars.filter(|(k, _)| ok(k)).map(|(k, v)| (k, json!(v))).collect();
+    println!("{}", Value::Object(m));
 }
 
 fn result(v: Value) -> Result<Value, String> {
@@ -202,9 +223,9 @@ pub fn project_env(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn agent_env(plugin: &str) -> Result<(), String> {
+fn agent_env(plugin: &str, json: bool) -> Result<(), String> {
     if plugin.is_empty() {
-        return Err("agent-env <plugin>".into());
+        return Err("agent-env [--json] <plugin>".into());
     }
     let r = match result(call_local("secret.agent_env", json!({"plugin": plugin}))?) {
         Ok(r) => r,
@@ -214,6 +235,15 @@ fn agent_env(plugin: &str) -> Result<(), String> {
             return Ok(());
         }
     };
+    if json {
+        let values = r["values"].as_object().cloned().unwrap_or_default();
+        print_json(
+            values
+                .into_iter()
+                .map(|(k, v)| (k, v.as_str().unwrap_or("").to_string())),
+        );
+        return Ok(());
+    }
     let mut out = std::io::stdout().lock();
     for (k, v) in r["values"].as_object().into_iter().flatten() {
         if !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -224,9 +254,9 @@ fn agent_env(plugin: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn addon_env(file: &str) -> Result<(), String> {
+fn addon_env(file: &str, json: bool) -> Result<(), String> {
     if file.is_empty() {
-        return Err("addon-env <file>".into());
+        return Err("addon-env [--json] <file>".into());
     }
     let doc: Value = std::fs::read_to_string(file)
         .ok()
@@ -247,27 +277,39 @@ fn addon_env(file: &str) -> Result<(), String> {
             return Ok(());
         }
     };
+    if json {
+        print_json(addon_values(&doc, &r["values"]).into_iter());
+        return Ok(());
+    }
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(addon_exports(&doc, &r["values"]).as_bytes());
     let _ = out.flush();
     Ok(())
 }
 
-/// `export VAR='value'` for each variable whose secret came back; a missing
-/// one is named on stderr (the agent starts without it).
-pub fn addon_exports(doc: &Value, values: &Value) -> String {
-    let mut s = String::new();
+/// Each variable whose secret came back, with its value; a missing one is
+/// named on stderr (the agent starts without it).
+pub fn addon_values(doc: &Value, values: &Value) -> Vec<(String, String)> {
+    let mut out = vec![];
     for (var, secret) in doc["env"].as_object().into_iter().flatten() {
         let ok = |c: char| c.is_ascii_alphanumeric() || c == '_';
         if var.is_empty() || !var.chars().all(ok) {
             continue;
         }
         match secret.as_str().and_then(|n| values[n].as_str()) {
-            Some(v) => s.push_str(&format!("export {var}={}\n", crate::plugin::sh_quote(v))),
+            Some(v) => out.push((var.clone(), v.to_string())),
             None => eprintln!("tmuxedo: {var} left out: its secret is not available to this agent"),
         }
     }
-    s
+    out
+}
+
+/// `export VAR='value'` for each variable whose secret came back.
+pub fn addon_exports(doc: &Value, values: &Value) -> String {
+    addon_values(doc, values)
+        .into_iter()
+        .map(|(var, v)| format!("export {var}={}\n", crate::plugin::sh_quote(&v)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -283,6 +325,13 @@ mod tests {
         let doc = json!({ "plugin": "claude", "env": { "A_TOKEN": "S1", "B_TOKEN": "S2", "bad name": "S1" } });
         let out = addon_exports(&doc, &json!({ "S1": "v'1" }));
         assert_eq!(out, "export A_TOKEN='v'\\''1'\n");
+        assert_eq!(
+            addon_values(&doc, &json!({ "S1": "v'1" })),
+            [("A_TOKEN".to_string(), "v'1".to_string())]
+        );
+        assert_eq!(json_flag(&a("--json f")), (true, "f"));
+        assert_eq!(json_flag(&a("f")), (false, "f"));
+        assert_eq!(json_flag(&[]), (false, ""));
     }
 
     #[test]

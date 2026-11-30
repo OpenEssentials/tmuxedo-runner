@@ -2,6 +2,10 @@
 //! byte (content, untracked files, modes, deletions, new files), and the
 //! user's repository (index, HEAD, branches, stash) is never touched.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, FakeGateway, H as LocalH};
@@ -336,6 +340,8 @@ async fn a_turn_is_recorded_and_undone_through_the_gateway() {
     let mut o = options(dir.path(), &gw.url, holder);
     o.probe.claude_argv = Some(vec!["true".into()]);
     o.claude_auth = Some(false);
+    // The pane's shell starts in the repo: its live folder wins over the one the hook names.
+    o.default_work_dir = proj.to_string_lossy().into();
     let sock = o.runner_socket.clone();
     let task = tokio::spawn(tmuxedo_runner::daemon::run(o));
     let s = std::time::Duration::from_secs(10);

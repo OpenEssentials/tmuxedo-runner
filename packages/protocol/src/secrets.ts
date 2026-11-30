@@ -24,7 +24,7 @@ const PKCS8_X25519 = Buffer.from('302e020100300506032b656e04220420', 'hex');
 const SPKI_X25519 = Buffer.from('302a300506032b656e032100', 'hex');
 
 /** What a runner may ask for (`secret_req.purpose.kind`). */
-export const SECRET_PURPOSES = ['exec', 'mcp', 'agent', 'git', 'pane', 'ssh'] as const;
+export const SECRET_PURPOSES = ['exec', 'mcp', 'agent', 'git', 'pane', 'ssh', 'task', 'script'] as const;
 export type SecretPurposeKind = (typeof SECRET_PURPOSES)[number];
 
 export interface SecretPurpose {
@@ -40,6 +40,10 @@ export interface SecretPurpose {
   host?: string;
   /** Project key of the pane's cwd (scope matching). */
   project?: string;
+  /** Setup-profile script id (kind `script`, docs/design/setup-profiles.md §8.2). */
+  scriptId?: string;
+  /** The effective profile hash the runner holds (kind `script`; audited, not a gate). */
+  profileHash?: string;
 }
 
 /** runner → gateway */
@@ -65,7 +69,10 @@ export type SecretBinding =
   | { kind: 'mcp'; plugin: string; server: string }
   | { kind: 'agent'; plugin: string }
   | { kind: 'git'; hosts: string[] }
-  | { kind: 'pane' };
+  | { kind: 'pane' }
+  | { kind: 'task'; accounts: string[] }
+  /** Derived from the machine's effective setup profile, never stored on a secret. */
+  | { kind: 'script'; scriptId: string };
 
 /** Plaintext of an answer: name → value (and the version each came from). */
 export interface SecretAnswer { values: Record<string, string>; versions: Record<string, number> }

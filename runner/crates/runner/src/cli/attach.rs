@@ -17,6 +17,7 @@
 use super::filter::ReplyFilter;
 use super::{api, load_cli_config, machines, resolve_machine, CliConfig};
 use crate::config::http_base;
+use crate::platform::{term_size, RawMode};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -29,50 +30,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub const PREFIX: u8 = 0x02; // ctrl-b
 pub const ACK_EVERY: u64 = 64 * 1024;
-
-/// Raw mode for the life of the value (only when stdin is a terminal).
-struct RawMode(Option<libc::termios>);
-
-impl RawMode {
-    fn enable() -> RawMode {
-        // SAFETY: termios calls on fd 0 with a zeroed struct filled by tcgetattr.
-        unsafe {
-            if libc::isatty(0) != 1 {
-                return RawMode(None);
-            }
-            let mut t: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(0, &mut t) != 0 {
-                return RawMode(None);
-            }
-            let orig = t;
-            libc::cfmakeraw(&mut t);
-            libc::tcsetattr(0, libc::TCSANOW, &t);
-            RawMode(Some(orig))
-        }
-    }
-}
-
-impl Drop for RawMode {
-    fn drop(&mut self) {
-        if let Some(t) = self.0 {
-            // SAFETY: restoring the attributes read in enable().
-            unsafe {
-                libc::tcsetattr(0, libc::TCSANOW, &t);
-            }
-        }
-    }
-}
-
-fn term_size() -> Option<(u16, u16)> {
-    // SAFETY: TIOCGWINSZ fills a winsize struct.
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
-            return Some((ws.ws_col, ws.ws_row));
-        }
-    }
-    None
-}
 
 /// The client socket URL: `$TMUXEDO_GATEWAY_URL`, else `wss://<server>/gw/client`.
 pub fn client_url(server: &str) -> String {
@@ -161,8 +118,7 @@ async fn session(
             }
         }
     });
-    let mut winch =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).map_err(|e| e.to_string())?;
+    let mut winch = crate::platform::Signal::window_change().map_err(|e| e.to_string())?;
     let mut filter = ReplyFilter::default();
     let mut processed: Option<u64> = None;
     let mut backoff = Duration::from_millis(500);

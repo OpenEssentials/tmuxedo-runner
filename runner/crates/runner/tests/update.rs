@@ -11,6 +11,10 @@
 //! renames itself to `tmuxedo-runner` first (`aimux-runner` becomes a
 //! symlink), and the update then replaces `tmuxedo-runner`.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{H, TOKEN};
@@ -109,7 +113,7 @@ async fn runner_swaps_its_binary_and_reexecs_while_the_shell_survives() {
             .spawn()
             .unwrap(),
     );
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while std::os::unix::net::UnixStream::connect(&hsock).is_err() {
         assert!(Instant::now() < until, "holder did not start");
         std::thread::sleep(Duration::from_millis(50));
@@ -139,7 +143,7 @@ async fn runner_swaps_its_binary_and_reexecs_while_the_shell_survives() {
     drop(h);
 
     // The swap, then the same pid starting over and reattaching to the holder.
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     // Each process start logs "… starting; gateway …" once: two = re-exec happened.
     while log_count(&log, "starting; gateway") < 2 || log_count(&log, "restarting the runner") < 1 {
         let text = std::fs::read_to_string(&log).unwrap_or_default();

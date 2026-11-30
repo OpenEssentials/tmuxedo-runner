@@ -4,7 +4,8 @@
 //!
 //! - **Keys** come from the policy web sends (`secrets.policy.ssh`): a
 //!   `machine` key was generated on this machine (Secure Enclave through the
-//!   Mac app when it is there, else sealed on disk to the runner's own key);
+//!   Mac app when it is there, else in the TPM on Linux when there is one
+//!   (`super::tpm`), else sealed on disk to the runner's own key);
 //!   a `vault` key is fetched sealed (`secret_req` kind `ssh`) and held in
 //!   memory for its lifetime (default 15 minutes), its material added to the
 //!   mask set.
@@ -19,14 +20,18 @@
 //!   signature waits for a `decision` with its prompt id; deny or 60 s
 //!   without an answer refuses. Adding, removing and locking keys from a
 //!   pane are refused.
+//! - **Tasks** (headless-tasks.md, `task.start` `ssh_keys`): a command
+//!   task's pane is offered the keys granted to that task and nothing else,
+//!   only while it runs. A key loaded for a task is held for that task alone
+//!   (fetched with its task id, so web checks the task) and dropped, with any
+//!   confirmation still waiting, when the task ends.
 
 use super::sshwire::{self as w, Bind, PrivateKey, Reader};
 use crate::daemon::Daemon;
+use crate::platform::LocalStream;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -42,8 +47,38 @@ pub fn confirm_timeout() -> Duration {
 }
 pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
+/// Where an app-held key lives, as web stores it, from what the app's
+/// `ssh_create` said: the Mac app answers `secure_enclave` or `software`
+/// (its Keychain), the Windows app `tpm` or `windows_software` (its key
+/// storage provider).
+pub fn app_hardware(said: Option<&str>) -> &'static str {
+    match said {
+        Some("tpm") => "tpm",
+        Some("windows_software") => "windows_ksp",
+        Some("software") => "mac_keychain",
+        _ => "secure_enclave",
+    }
+}
+
+/// A key the app holds: signatures go over the signer, never from a file.
+pub fn app_held(hardware: Option<&str>) -> bool {
+    matches!(
+        hardware,
+        Some("secure_enclave" | "mac_keychain" | "tpm" | "windows_ksp")
+    )
+}
+
+/// A key id as web makes them (and `task.start` `ssh_keys` names them).
+pub fn valid_key_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
 pub fn socket_path(runner_socket: &Path) -> PathBuf {
-    runner_socket.with_file_name("ssh-agent.sock")
+    crate::platform::sibling_endpoint(
+        runner_socket,
+        "ssh-agent.sock",
+        crate::platform::pipe::Endpoint::SshAgent,
+    )
 }
 
 /// One key as the policy describes it (never private material).
@@ -92,11 +127,15 @@ impl KeySpec {
     }
 }
 
+/// A key the agent offers: its public blob and comment.
+pub type Identity = (Vec<u8>, String);
+
 /// From the agent socket to the daemon.
 pub enum Ask {
     Identities {
         pid: i32,
-        reply: std::sync::mpsc::Sender<Vec<(Vec<u8>, String)>>,
+        /// `None`: the caller is in no pane the daemon knows (yet).
+        reply: std::sync::mpsc::Sender<Option<Vec<Identity>>>,
     },
     Sign {
         pid: i32,
@@ -108,12 +147,24 @@ pub enum Ask {
 }
 
 struct Loaded {
+    key_id: String,
+    /// Loaded for this task only (`None`: for people's panes).
+    task: Option<String>,
     key: PrivateKey,
     until: Instant,
 }
 
+/// Where a loaded key is kept: by key, and by task for a task's own copy.
+fn loaded_slot(key_id: &str, task: Option<&str>) -> String {
+    match task {
+        Some(t) => format!("{key_id}@{t}"),
+        None => key_id.to_string(),
+    }
+}
+
 struct Pending {
     key_id: String,
+    pane: String,
     data: Vec<u8>,
     deadline: Instant,
     reply: std::sync::mpsc::Sender<Option<Vec<u8>>>,
@@ -181,11 +232,13 @@ pub fn allowed(key: &KeySpec, data: &[u8], bind: Option<&Bind>, known_hosts: &st
 
 // ── the socket ────────────────────────────────────────────────────────────
 
+/// How many times (100 ms apart) a caller in no known pane is asked about again.
+const PANE_WAIT_TRIES: usize = 20;
+
 pub fn serve(path: &Path, ask: tokio::sync::mpsc::UnboundedSender<Ask>) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::remove_file(path);
-    let l = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let l = crate::platform::bind_local(path)?;
+    crate::platform::set_mode(path, 0o600)?;
     std::thread::Builder::new().name("ssh-agent".into()).spawn(move || {
         for s in l.incoming().flatten() {
             let ask = ask.clone();
@@ -197,7 +250,7 @@ pub fn serve(path: &Path, ask: tokio::sync::mpsc::UnboundedSender<Ask>) -> std::
     Ok(())
 }
 
-fn read_msg(s: &mut UnixStream) -> Option<Vec<u8>> {
+fn read_msg(s: &mut LocalStream) -> Option<Vec<u8>> {
     let mut len = [0u8; 4];
     s.read_exact(&mut len).ok()?;
     let n = u32::from_be_bytes(len) as usize;
@@ -209,8 +262,8 @@ fn read_msg(s: &mut UnixStream) -> Option<Vec<u8>> {
     Some(body)
 }
 
-fn connection(mut s: UnixStream, ask: tokio::sync::mpsc::UnboundedSender<Ask>) {
-    let Some(pid) = super::exec::peer_pid(s.as_raw_fd()) else {
+fn connection(mut s: LocalStream, ask: tokio::sync::mpsc::UnboundedSender<Ask>) {
+    let Some(pid) = crate::platform::peer_pid(&s) else {
         return;
     };
     let mut bind: Option<Bind> = None;
@@ -218,9 +271,21 @@ fn connection(mut s: UnixStream, ask: tokio::sync::mpsc::UnboundedSender<Ask>) {
         let mut r = Reader::new(&msg);
         let reply = match r.u8() {
             Some(w::REQUEST_IDENTITIES) => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let _ = ask.send(Ask::Identities { pid, reply: tx });
-                let ids = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
+                // A pane's first command can ask before the daemon has recorded the
+                // pane's process: give an unknown caller a moment before answering none.
+                let mut ids = vec![];
+                for _ in 0..PANE_WAIT_TRIES {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let _ = ask.send(Ask::Identities { pid, reply: tx });
+                    match rx.recv_timeout(Duration::from_secs(10)) {
+                        Ok(Some(found)) => {
+                            ids = found;
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                        Err(_) => break,
+                    }
+                }
                 let mut out = vec![w::IDENTITIES_ANSWER];
                 out.extend_from_slice(&(ids.len() as u32).to_be_bytes());
                 for (blob, comment) in ids {
@@ -279,22 +344,14 @@ fn connection(mut s: UnixStream, ask: tokio::sync::mpsc::UnboundedSender<Ask>) {
 impl Daemon {
     /// Does `k` apply to `pane_id` (scope, and the agent when the key names some)?
     fn ssh_applies(&self, k: &KeySpec, pane_id: &str, check_agent: bool) -> bool {
-        let scope_ok = match k.scope.as_str() {
-            "machine" => k.scope_ref == self.delivery.machine,
-            "project" => self
-                .state
-                .pane(pane_id)
-                .and_then(|p| {
-                    self.projects.project_for(
-                        Path::new(&p.pane.cwd),
-                        &self.delivery.machine,
-                        &std::collections::BTreeMap::from([(k.scope_ref.clone(), Default::default())]),
-                    )
-                })
-                .is_some(),
-            _ => true,
-        };
-        if !scope_ok {
+        // A task's pane: the keys granted to that task, while it runs, and no other.
+        if let Some((_, grant)) = self.task_ssh_grant(pane_id) {
+            if !grant.contains(&k.id) {
+                return false;
+            }
+        }
+        let cwd = self.state.pane(pane_id).map(|p| PathBuf::from(&p.pane.cwd));
+        if !self.ssh_scope_ok(k, cwd.as_deref()) {
             return false;
         }
         if !check_agent || k.plugins.is_empty() {
@@ -314,6 +371,77 @@ impl Daemon {
                         .any(|x| x.id() == p.as_str() && x.agent_label() == kind.as_str())
             })
         })
+    }
+
+    /// The key's scope covers this machine (and, for a project key, `cwd`'s project).
+    fn ssh_scope_ok(&self, k: &KeySpec, cwd: Option<&Path>) -> bool {
+        match k.scope.as_str() {
+            "machine" => k.scope_ref == self.delivery.machine,
+            "project" => cwd
+                .and_then(|cwd| {
+                    self.projects.project_for(
+                        cwd,
+                        &self.delivery.machine,
+                        &std::collections::BTreeMap::from([(k.scope_ref.clone(), Default::default())]),
+                    )
+                })
+                .is_some(),
+            _ => true,
+        }
+    }
+
+    /// `task.start` `ssh_keys`: every key is one this machine has now, its
+    /// scope covers the task's folder, and it is not limited to agents (a
+    /// command task is none). Refused with a sentence naming the key.
+    pub(crate) fn ssh_task_check(&self, ids: &[String], folder: &Path) -> Result<(), crate::api::ApiErr> {
+        use crate::api::err;
+        for id in ids {
+            let Some(k) = self.ssh.keys.iter().find(|k| &k.id == id) else {
+                return Err(err(
+                    "ssh_key_unavailable",
+                    format!("SSH key {id} is not available on this machine (removed, or not shared with it)."),
+                ));
+            };
+            if !self.ssh_scope_ok(k, Some(folder)) {
+                return Err(err(
+                    "ssh_key_unavailable",
+                    format!(
+                        "SSH key {} is limited to another machine or project than this task's folder.",
+                        k.name
+                    ),
+                ));
+            }
+            if !k.plugins.is_empty() {
+                return Err(err(
+                    "ssh_key_unavailable",
+                    format!(
+                        "SSH key {} may only be used by {}, not by a command task.",
+                        k.name,
+                        k.plugins.join(", ")
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A task ended: copies of keys loaded for it go, and confirmations
+    /// still waiting in its pane are refused.
+    pub(crate) fn ssh_task_ended(&mut self, task_id: &str) {
+        self.ssh.loaded.retain(|_, l| l.task.as_deref() != Some(task_id));
+        let pane = self.task_pane_of(task_id);
+        let waiting: Vec<String> = self
+            .ssh
+            .pending
+            .iter()
+            .filter(|(_, p)| pane.as_deref() == Some(p.pane.as_str()))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in waiting {
+            if let Some(p) = self.ssh.pending.remove(&id) {
+                let _ = p.reply.send(None);
+            }
+        }
     }
 
     /// The pane gets `SSH_AUTH_SOCK` (and commit signing) when a key applies.
@@ -360,7 +488,7 @@ impl Daemon {
             .filter_map(KeySpec::parse)
             .collect();
         let ids: Vec<&str> = next.iter().map(|k| k.id.as_str()).collect();
-        self.ssh.loaded.retain(|id, _| ids.contains(&id.as_str()));
+        self.ssh.loaded.retain(|_, l| ids.contains(&l.key_id.as_str()));
         if next != self.ssh.keys {
             crate::log!("ssh agent: {} keys", next.len());
         }
@@ -369,10 +497,11 @@ impl Daemon {
 
     /// `secrets.revoked` names `ssh:<id>`: the key is gone (a machine key's sealed file too).
     pub(crate) fn ssh_revoked(&mut self, id: &str) {
-        self.ssh.loaded.remove(id);
+        self.ssh.loaded.retain(|_, l| l.key_id != id);
         self.ssh.keys.retain(|k| k.id != id);
         if let Some(d) = &self.ssh.dir {
             let _ = std::fs::remove_file(d.join(format!("{id}.sealed")));
+            let _ = std::fs::remove_file(d.join(format!("{id}.tpm")));
         }
         self.secrets.remove(super::Source::SshKey, &format!("ssh:{id}"));
         crate::log!("ssh agent: key {id} revoked");
@@ -381,16 +510,14 @@ impl Daemon {
     pub(crate) fn on_ssh_ask(&mut self, a: Ask) {
         match a {
             Ask::Identities { pid, reply } => {
-                let ids = match self.pane_of_pid(pid) {
-                    Some(pane) => self
-                        .ssh
+                let ids = self.pane_of_pid(pid).map(|pane| {
+                    self.ssh
                         .keys
                         .iter()
                         .filter(|k| self.ssh_applies(k, &pane, true))
                         .map(|k| (k.blob.clone(), format!("{} (tmuxedo)", k.name)))
-                        .collect(),
-                    None => vec![],
-                };
+                        .collect()
+                });
                 let _ = reply.send(ids);
             }
             Ask::Sign {
@@ -437,6 +564,7 @@ impl Daemon {
                         prompt,
                         Pending {
                             key_id: key.id.clone(),
+                            pane: pane.clone(),
                             data,
                             deadline: Instant::now() + confirm_timeout(),
                             reply,
@@ -451,7 +579,7 @@ impl Daemon {
     }
 
     /// A `decision` whose prompt id is an ssh confirmation.
-    pub(crate) fn ssh_decision(&mut self, pane_id: &str, prompt: &str, allow: bool) -> bool {
+    pub(crate) fn ssh_decision(&mut self, _pane_id: &str, prompt: &str, allow: bool) -> bool {
         let Some(p) = self.ssh.pending.remove(prompt) else {
             return prompt.starts_with("ssh-");
         };
@@ -459,7 +587,8 @@ impl Daemon {
         match (allow, key) {
             (true, Some(k)) => {
                 crate::log!("ssh agent: {} approved for one use", k.name);
-                self.ssh_sign(&k, pane_id, p.data, p.reply);
+                // The pane that asked (a task's grant is checked against it again).
+                self.ssh_sign(&k, &p.pane, p.data, p.reply);
             }
             _ => {
                 crate::log!("ssh agent: a confirmation was denied");
@@ -486,26 +615,60 @@ impl Daemon {
             }
         }
         self.ssh.loaded.retain(|_, l| l.until > now);
+        // A task's copy never outlives the task (task_collect drops it at once; this is the backstop).
+        let ended: Vec<String> = self
+            .ssh
+            .loaded
+            .values()
+            .filter_map(|l| l.task.clone())
+            .filter(|t| !self.task_is_running(t))
+            .collect();
+        for t in ended {
+            self.ssh.loaded.retain(|_, l| l.task.as_deref() != Some(t.as_str()));
+        }
     }
 
     fn ssh_sign(&mut self, key: &KeySpec, pane: &str, data: Vec<u8>, reply: std::sync::mpsc::Sender<Option<Vec<u8>>>) {
-        if let Some(l) = self.ssh.loaded.get(&key.id) {
+        // A task's pane uses (and loads) its own copy, fetched under its task id.
+        let task = match self.task_ssh_grant(pane) {
+            Some((id, grant)) if grant.contains(&key.id) => Some(id),
+            Some(_) => {
+                let _ = reply.send(None);
+                return;
+            }
+            None => None,
+        };
+        let slot = loaded_slot(&key.id, task.as_deref());
+        if let Some(l) = self.ssh.loaded.get(&slot) {
             let _ = reply.send(l.key.sign(&data).ok());
             return;
         }
         let lifetime = key.lifetime.unwrap_or(DEFAULT_LIFETIME);
         match key.kind.as_str() {
             "machine" => {
-                if matches!(key.hardware.as_deref(), Some("secure_enclave" | "mac_keychain")) {
+                // "tpm" names both this runner's own TPM key (its sealed seed is here)
+                // and a key the Windows app holds: the seed file decides which.
+                let own_tpm = self.ssh_tpm_salt_path(&key.id).is_some_and(|p| p.exists());
+                if !own_tpm && app_held(key.hardware.as_deref()) {
                     let _ = reply.send(self.ssh_enclave_sign(key, &data));
+                    return;
+                }
+                if own_tpm {
+                    let sig = self.ssh_tpm_sign(key, &data);
+                    if let Err(e) = &sig {
+                        crate::log!("ssh agent: TPM key {} could not sign: {e}", key.name);
+                    }
+                    let _ = reply.send(sig.ok());
                     return;
                 }
                 match self.ssh_machine_key(&key.id) {
                     Some(k) => {
                         let sig = k.sign(&data).ok();
                         self.ssh.loaded.insert(
-                            key.id.clone(),
+                            slot,
                             Loaded {
+                                key_id: key.id.clone(),
+                                task,
                                 key: k,
                                 until: Instant::now() + lifetime,
                             },
@@ -523,6 +686,7 @@ impl Daemon {
                 let purpose = super::delivery::Purpose {
                     kind: "ssh".into(),
                     pane_id: Some(pane.to_string()),
+                    task_id: task.clone(),
                     ..Default::default()
                 };
                 self.secret_want_unchecked(
@@ -547,12 +711,16 @@ impl Daemon {
                             d.mask_changed(grew);
                             Some(k)
                         });
+                        // The task ended while its key was fetched: nothing is kept for it.
+                        let k = k.filter(|_| task.as_deref().is_none_or(|t| d.task_is_running(t)));
                         match k {
                             Some(k) => {
                                 let _ = reply.send(k.sign(&data).ok());
                                 d.ssh.loaded.insert(
-                                    id,
+                                    slot,
                                     Loaded {
+                                        key_id: id,
+                                        task,
                                         key: k,
                                         until: Instant::now() + lifetime,
                                     },
@@ -581,6 +749,36 @@ impl Daemon {
         PrivateKey::from_pkcs8(&der).ok()
     }
 
+    fn ssh_tpm_salt_path(&self, id: &str) -> Option<PathBuf> {
+        Some(self.ssh.dir.as_ref()?.join(format!("{id}.tpm")))
+    }
+
+    /// A TPM key signs: its salt opened with the runner key, the key made
+    /// inside the TPM, checked against the public key web holds, signed with.
+    fn ssh_tpm_sign(&self, key: &KeySpec, data: &[u8]) -> Result<Vec<u8>, String> {
+        let path = self.ssh_tpm_salt_path(&key.id).ok_or("no key folder")?;
+        let sealed = std::fs::read_to_string(path).map_err(|_| "not on this machine".to_string())?;
+        let salt = self
+            .delivery
+            .key
+            .as_ref()
+            .ok_or("no runner key")?
+            .open(sealed.trim(), &format!("ssh-tpm:{}", key.id))?;
+        super::tpm::Tpm::open()?.sign(&salt, &key.blob, data)
+    }
+
+    /// A new key in the TPM: a random salt sealed to the runner key, the
+    /// public blob from the TPM. Nothing else is written.
+    fn ssh_tpm_generate(&self, id: &str, runner_pub: &str, dir: &Path) -> Result<Vec<u8>, String> {
+        let mut salt = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(salt.as_mut_slice()).map_err(|e| e.to_string())?;
+        let blob = super::tpm::Tpm::open()?.public_blob(salt.as_slice())?;
+        let sealed = super::seal::seal(runner_pub, salt.as_slice(), &format!("ssh-tpm:{id}"))?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        crate::config::write_private(&dir.join(format!("{id}.tpm")), sealed.as_bytes())?;
+        Ok(blob)
+    }
+
     fn ssh_enclave_sign(&self, key: &KeySpec, data: &[u8]) -> Option<Vec<u8>> {
         use base64::Engine;
         let s = self.opts.signer.as_ref()?;
@@ -595,8 +793,9 @@ impl Daemon {
 
     /// `ssh.generate {keyId, name}` (web, through the gateway): a new key held
     /// by this machine. The Mac app's Secure Enclave when it is there, else
+    /// an ECDSA P-256 key in the TPM when there is one that works, else
     /// Ed25519 sealed to the runner key in the state directory. Returns the
-    /// public half only.
+    /// public half only, and where the key is held (`hardware`), honestly.
     pub(crate) fn ssh_generate(&mut self, p: &Value) -> crate::api::ApiResult {
         use crate::api::err;
         let id = p["keyId"]
@@ -617,7 +816,7 @@ impl Daemon {
                 if let Some(line) = r["publicKey"].as_str() {
                     if let Some(blob) = w::blob_of_line(line) {
                         return Ok(
-                            json!({"publicKey": w::authorized_line(&blob, &comment), "fingerprint": w::fingerprint(&blob), "hardware": if r["hardware"] == "software" { "mac_keychain" } else { "secure_enclave" }}),
+                            json!({"publicKey": w::authorized_line(&blob, &comment), "fingerprint": w::fingerprint(&blob), "hardware": app_hardware(r["hardware"].as_str())}),
                         );
                     }
                 }
@@ -633,6 +832,25 @@ impl Daemon {
             .dir
             .clone()
             .ok_or_else(|| err("internal_error", "no key folder"))?;
+        let tpm = super::tpm::present();
+        let mut tpm_error = None;
+        if tpm {
+            match self.ssh_tpm_generate(id, &key.public_b64(), &dir) {
+                Ok(blob) => {
+                    crate::log!("ssh agent: generated key {name} in the TPM ({})", w::fingerprint(&blob));
+                    return Ok(json!({
+                        "publicKey": w::authorized_line(&blob, &comment),
+                        "fingerprint": w::fingerprint(&blob),
+                        "hardware": "tpm",
+                        "tpmPresent": true,
+                    }));
+                }
+                Err(e) => {
+                    crate::log!("ssh agent: the TPM could not make a key ({e}); sealing one on disk");
+                    tpm_error = Some(e);
+                }
+            }
+        }
         let (der, k) = PrivateKey::generate_ed25519().map_err(|e| err("internal_error", e))?;
         let sealed = super::seal::seal(&key.public_b64(), &der, &format!("ssh-key:{id}"))
             .map_err(|e| err("internal_error", e))?;
@@ -640,14 +858,17 @@ impl Daemon {
         crate::config::write_private(&dir.join(format!("{id}.sealed")), sealed.as_bytes())
             .map_err(|e| err("internal_error", e))?;
         let blob = k.blob();
-        let tpm = Path::new("/dev/tpmrm0").exists();
         crate::log!("ssh agent: generated key {name} ({})", w::fingerprint(&blob));
-        Ok(json!({
+        let mut r = json!({
             "publicKey": w::authorized_line(&blob, &comment),
             "fingerprint": w::fingerprint(&blob),
             "hardware": "software",
             "tpmPresent": tpm,
-        }))
+        });
+        if let Some(e) = tpm_error {
+            r["tpmError"] = json!(e);
+        }
+        Ok(r)
     }
 }
 
@@ -720,6 +941,18 @@ mod tests {
             allowed(&spec(&[], false), &login(b"s9"), None, &kh).is_ok(),
             "no destinations: any host"
         );
+    }
+
+    #[test]
+    fn app_held_keys_by_platform() {
+        assert_eq!(app_hardware(Some("secure_enclave")), "secure_enclave");
+        assert_eq!(app_hardware(Some("software")), "mac_keychain");
+        assert_eq!(app_hardware(Some("tpm")), "tpm");
+        assert_eq!(app_hardware(Some("windows_software")), "windows_ksp");
+        for h in ["secure_enclave", "mac_keychain", "tpm", "windows_ksp"] {
+            assert!(app_held(Some(h)), "{h}");
+        }
+        assert!(!app_held(Some("software")) && !app_held(None));
     }
 
     #[test]

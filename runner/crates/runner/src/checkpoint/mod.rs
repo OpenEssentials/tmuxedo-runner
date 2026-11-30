@@ -27,12 +27,12 @@ pub mod daemon;
 
 use crate::api::{err, ApiErr};
 use crate::jail;
+use crate::platform::fs::MetadataExt;
 use crate::review::{repo_top, SAFE};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -689,7 +689,7 @@ impl G {
                 format!("The checkpoints folder could not be made: {e}"),
             )
         })?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        let _ = crate::platform::set_mode(parent, 0o700);
         let o = git(
             parent,
             &[],
@@ -1177,9 +1177,7 @@ impl G {
         for s in plan.iter().filter(|s| s.perm_only) {
             let e = &want[&s.path];
             let path = self.top.join(&s.path);
-            if !safe_parents(&self.top, &s.path)
-                || std::fs::set_permissions(&path, std::fs::Permissions::from_mode(e.perm)).is_err()
-            {
+            if !safe_parents(&self.top, &s.path) || crate::platform::set_mode(&path, e.perm).is_err() {
                 conflict(&s.path);
             }
         }
@@ -1204,15 +1202,12 @@ impl G {
         let tmp = dir.join(format!(".{name}.tmuxedo-restore-{}", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         let made = if e.mode == 0o120000 {
-            use std::os::unix::ffi::OsStrExt;
-            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(bytes), &tmp).is_ok()
+            crate::platform::fs::symlink_bytes(bytes, &tmp).is_ok()
         } else {
             use std::io::Write;
             let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp);
             match f {
-                Ok(mut f) => {
-                    f.write_all(bytes).is_ok() && f.set_permissions(std::fs::Permissions::from_mode(e.perm)).is_ok()
-                }
+                Ok(mut f) => f.write_all(bytes).is_ok() && crate::platform::set_file_mode(&f, e.perm).is_ok(),
                 Err(_) => false,
             }
         };

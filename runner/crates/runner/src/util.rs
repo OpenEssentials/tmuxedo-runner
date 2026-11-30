@@ -44,17 +44,7 @@ pub fn iso_now() -> String {
 }
 
 pub fn hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: buf is valid for its length.
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    if rc == 0 {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
-        if !s.is_empty() {
-            return s;
-        }
-    }
-    "unknown".into()
+    crate::platform::hostname().unwrap_or_else(|| "unknown".into())
 }
 
 /// `linux` / `darwin`, as used in download names and the manifest.
@@ -75,23 +65,60 @@ pub fn platform_key() -> String {
 }
 
 /// The user's login shell: `$SHELL`, else the passwd entry, else `/bin/sh`.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn login_shell() -> String {
     if let Ok(s) = std::env::var("SHELL") {
         if !s.is_empty() {
             return s;
         }
     }
-    // SAFETY: getpwuid returns a pointer to static storage or null; read immediately.
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() && !(*pw).pw_shell.is_null() {
-            let s = std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned();
-            if !s.is_empty() {
-                return s;
-            }
-        }
+    crate::platform::passwd_shell().unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// A new pane's shell and its arguments. Unix: the login shell with `-l`.
+/// Windows (docs/design/windows.md §9.2): PowerShell 7 when installed, else
+/// Windows PowerShell 5.1, which is always present; neither takes `-l`.
+pub fn login_shell_argv() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        vec![login_shell(), "-l".into()]
     }
-    "/bin/sh".into()
+    #[cfg(windows)]
+    {
+        let var = |k: &str| std::env::var(k).ok();
+        windows_shell_argv(
+            var("PATH").as_deref(),
+            var("ProgramFiles").as_deref(),
+            var("SystemRoot").as_deref(),
+            |p| std::path::Path::new(p).is_file(),
+        )
+    }
+}
+
+/// The pure half of [`login_shell_argv`] on Windows: `pwsh.exe` on `PATH`,
+/// then in its default install folder, else `powershell.exe` from the system
+/// folder (never one found on `PATH`).
+#[cfg_attr(unix, allow(dead_code))]
+pub fn windows_shell_argv(
+    path_var: Option<&str>,
+    program_files: Option<&str>,
+    system_root: Option<&str>,
+    is_file: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let join = |d: &str, rest: &str| format!("{}\\{rest}", d.trim().trim_matches('"').trim_end_matches(['\\', '/']));
+    let on_path = path_var
+        .unwrap_or("")
+        .split(';')
+        .filter(|d| !d.trim().trim_matches('"').is_empty())
+        .map(|d| join(d, "pwsh.exe"));
+    let installed = program_files.map(|p| join(p, "PowerShell\\7\\pwsh.exe"));
+    let shell = on_path.chain(installed).find(|p| is_file(p)).unwrap_or_else(|| {
+        let root = system_root
+            .filter(|r| r.len() >= 2 && r.as_bytes()[1] == b':')
+            .unwrap_or("C:\\Windows");
+        join(root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    });
+    vec![shell, "-NoLogo".into()]
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -127,5 +154,20 @@ mod tests {
         assert_eq!(iso(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(iso(1_790_000_000_123), "2026-09-21T14:13:20.123Z");
         assert_eq!(iso(951_782_400_000), "2000-02-29T00:00:00.000Z");
+    }
+
+    #[test]
+    fn windows_shell_prefers_pwsh_then_windows_powershell() {
+        let files = ["C:\\tools\\pwsh.exe", "C:\\Program Files\\PowerShell\\7\\pwsh.exe"];
+        let is = |p: &str| files.contains(&p);
+        let a = windows_shell_argv(Some("C:\\x;\"C:\\tools\\\";;"), None, None, is);
+        assert_eq!(a, vec!["C:\\tools\\pwsh.exe".to_string(), "-NoLogo".into()]);
+        let a = windows_shell_argv(Some("C:\\x"), Some("C:\\Program Files"), None, is);
+        assert_eq!(a[0], "C:\\Program Files\\PowerShell\\7\\pwsh.exe");
+        let a = windows_shell_argv(None, None, Some("D:\\WIN\\"), |_| false);
+        assert_eq!(a[0], "D:\\WIN\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let a = windows_shell_argv(Some("C:\\x"), None, Some("relative"), |_| false);
+        assert_eq!(a[0], "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        assert!(!a.contains(&"-l".to_string()));
     }
 }

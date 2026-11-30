@@ -4,7 +4,7 @@
 //! Enter opening a pane (at the line), a chat or a project.
 
 use super::app::{App, Mode, Out};
-use super::search::{self, Answer, Jump, Kind, Request, Target};
+use super::search::{self, Answer, Jump, Kind, Request, Target, When};
 use super::view;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -192,6 +192,118 @@ fn tab_changes_the_kind_with_the_webs_rules() {
     assert_eq!(seen[6].1.len(), 2);
     a.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     assert_eq!(a.search.as_ref().unwrap().kind, Kind::Chats);
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+#[test]
+fn ctrl_t_changes_when_like_the_webs_time_picker() {
+    let mut a = app((140, 40));
+    prefixed(&mut a, KeyCode::Char('/'));
+    typed(&mut a, "x");
+    fire(&mut a);
+    let mut seen = vec![];
+    for _ in 0..4 {
+        a.on_key(ctrl('t'));
+        let w = a.search.as_ref().unwrap().when;
+        let paths: Vec<String> = fire(&mut a).into_iter().map(|r| r.path).collect();
+        seen.push((w, paths));
+    }
+    assert_eq!(
+        seen[0],
+        (
+            When::Day,
+            vec![
+                "/api/search?q=x&time=day".to_string(),
+                "/api/search/machines/m1?q=x&time=day".to_string()
+            ]
+        )
+    );
+    assert_eq!(seen[1].0, When::Week);
+    assert_eq!(seen[2].0, When::Month);
+    assert_eq!(seen[2].1[1], "/api/search/machines/m1?q=x&time=month");
+    assert_eq!(
+        seen[3],
+        (
+            When::Any,
+            vec!["/api/search?q=x".to_string(), "/api/search/machines/m1?q=x".to_string()]
+        )
+    );
+    // With a kind: both filters go together; nothing was typed into the query.
+    a.on_key(key(KeyCode::Tab));
+    a.on_key(ctrl('t'));
+    let r = fire(&mut a);
+    assert_eq!(r[0].path, "/api/search?q=x&kind=session&time=day");
+    assert_eq!(a.search.as_ref().unwrap().query, "x");
+    assert!(screen(&a)
+        .iter()
+        .any(|l| l.contains("Sessions · Last 24 hours · All machines")));
+}
+
+#[test]
+fn ctrl_o_keeps_one_machine_like_the_webs_machine_picker() {
+    let mut a = app((140, 40));
+    prefixed(&mut a, KeyCode::Char('/'));
+    typed(&mut a, "deploy");
+    fire(&mut a);
+    // box: the server's hits about it, and only its history.
+    a.on_key(ctrl('o'));
+    assert_eq!(a.search.as_ref().unwrap().machine.as_deref(), Some("m1"));
+    let r = fire(&mut a);
+    assert_eq!(
+        r.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        vec!["/api/search?q=deploy&machine=m1", "/api/search/machines/m1?q=deploy"]
+    );
+    assert_eq!(a.search.as_ref().unwrap().machines.len(), 1);
+    assert!(screen(&a).iter().any(|l| l.contains("All · Any time · box")));
+    assert!(
+        !screen(&a).iter().any(|l| l.contains("lab is offline")),
+        "the other machine is not listed"
+    );
+    // lab (offline): nothing asked of it yet; it is searched when it comes back.
+    a.on_key(ctrl('o'));
+    let r = fire(&mut a);
+    assert_eq!(
+        r.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        vec!["/api/search?q=deploy&machine=m2"]
+    );
+    assert!(screen(&a)
+        .iter()
+        .any(|l| l.contains("lab is offline; will search when it's back")));
+    a.on_key(ctrl('t'));
+    fire(&mut a);
+    a.on_machines(&[
+        json!({"id":"m1","name":"box","online":true}),
+        json!({"id":"m2","name":"lab","online":true}),
+    ]);
+    let r = fire(&mut a);
+    assert_eq!(
+        r.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        vec!["/api/search/machines/m2?q=deploy&time=day"],
+        "the machine that came back is asked with the time chosen"
+    );
+    // And back to all machines.
+    a.on_key(ctrl('o'));
+    assert_eq!(a.search.as_ref().unwrap().machine, None);
+    assert_eq!(fire(&mut a).len(), 3);
+}
+
+#[test]
+fn filters_show_on_a_small_screen_only_when_set() {
+    let mut a = app((30, 9));
+    prefixed(&mut a, KeyCode::Char('/'));
+    typed(&mut a, "x");
+    fire(&mut a);
+    assert!(!screen(&a).iter().any(|l| l.contains("Any time")));
+    a.on_key(ctrl('t'));
+    fire(&mut a);
+    assert!(
+        screen(&a).iter().any(|l| l.contains("All · Last 24 hours")),
+        "{:?}",
+        screen(&a)
+    );
 }
 
 #[test]

@@ -3,8 +3,12 @@
 # install.sh and manifest.json, published as a GitHub Release with GitHub
 # artifact attestations (SLSA build provenance).
 #
+# Then the same binaries are staged on npm (@tmuxedo/runner and its four
+# platform packages) for a maintainer to approve on npmjs.com.
+#
 # Only the built-in GITHUB_TOKEN and the workflow's OIDC token (id-token:
-# write, for the attestations) are used; no other secrets. Actions are pinned
+# write, for the attestations and npm trusted publishing) are used; no other
+# secrets and no npm token. Actions are pinned
 # by commit SHA (the tag is in the comment).
 #
 # Verify a release: see "Verifying a release" in the README.
@@ -21,13 +25,7 @@ env:
   CARGO_TERM_COLOR: never
 jobs:
   build-linux:
-    # Both Linux targets are static musl builds through cargo-zigbuild, the
-    # same recipe as runner/Dockerfile.downloads.
-    # hangar-big, NOT hangar: two full musl release builds (x86_64 and
-    # aarch64) through cargo-zigbuild, from a toolchain installed in-job.
-    # The shared pool is 6Gi memory and a 4Gi work volume; this one gets
-    # 16Gi and 80Gi. Nothing here is private either -- see above.
-    runs-on: hangar-big
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -121,3 +119,75 @@ jobs:
           gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" \
             --notes "tmuxedo runner $TAG. Verify with \`sha256sum -c SHA256SUMS\` and \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\` (see the README)."
+
+  npm:
+    # Stage the npm packages from the binaries just released (not a second
+    # build). npm trusted publishing (OIDC) is linked to this workflow with
+    # stage-only rights: nothing goes live until a maintainer approves each
+    # staged version on npmjs.com with a security key. A published version can
+    # never be replaced, so this runs only after the release exists, and a
+    # re-run skips versions already on the registry.
+    needs: [publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+      - name: npm with staged publishing (>= 11.15.0)
+        run: npm install -g npm@11.15.0 && npm --version
+      - name: release binaries, checked against SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p release
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release \
+            --pattern 'tmuxedo-runner-linux-*' --pattern 'tmuxedo-runner-darwin-*' --pattern SHA256SUMS
+          (cd release && sha256sum -c --ignore-missing SHA256SUMS)
+      - name: pack
+        env:
+          TAG: ${{ github.ref_name }}
+        run: sh scripts/npm-pack.sh "$TAG" release npm-out
+      - name: packed install works (packs again in a temp dir, publishes nothing)
+        run: chmod +x release/tmuxedo-runner-linux-x86_64 && sh scripts/npm-packed-test.sh release/tmuxedo-runner-linux-x86_64
+      - name: stage (platform packages first, then the launcher)
+        run: |
+          set -eu
+          staged=""
+          skipped=""
+          while read -r name version file; do
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "$name@$version is already published; skipping"
+              skipped="$skipped $name@$version"
+              continue
+            fi
+            tag_flag=""
+            case "$version" in *-*) tag_flag="--tag next" ;; esac
+            # shellcheck disable=SC2086
+            npm stage publish "./npm-out/$file" --access public $tag_flag
+            staged="$staged $name@$version"
+          done < npm-out/publish-order.txt
+          {
+            echo "## npm: approve on npmjs.com, in this order"
+            echo
+            echo "Each version below is staged, not published. Approve each one on npmjs.com"
+            echo "(staged versions, security key) **in this order**: the four platform packages,"
+            echo "then \`@tmuxedo/runner\`, so the launcher never points at a missing package."
+            echo
+            n=0
+            for p in $staged; do n=$((n + 1)); echo "$n. \`$p\`"; done
+            [ -n "$staged" ] || echo "Nothing staged."
+            if [ -n "$skipped" ]; then
+              echo
+              echo "Already published, skipped:"
+              for p in $skipped; do echo "- \`$p\`"; done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

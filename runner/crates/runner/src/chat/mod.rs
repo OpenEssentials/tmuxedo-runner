@@ -26,12 +26,14 @@ pub mod codex;
 pub mod files;
 pub mod log;
 pub mod mask;
+pub mod mcp;
+pub mod mirror;
 pub mod transcript;
 
 use crate::api::{err, respond, ApiErr, ApiResult, ReplyTo};
 use crate::daemon::Daemon;
 use crate::local::LocalReq;
-use crate::plugin::manifest::AUTO_APPROVE;
+use crate::plugin::manifest::{ChatSection, AUTO_APPROVE};
 use crate::plugin::AgentPlugin;
 use crate::util::iso_now;
 use log::EventLog;
@@ -91,6 +93,13 @@ pub struct Meta {
     pub plugin: String,
     pub cwd: String,
     pub mode: String,
+    /// The model the chat asked for (`chat.start` / `chat.model`), passed to
+    /// the plugin's `model_flag`. Empty: the CLI's default.
+    #[serde(default)]
+    pub model: String,
+    /// The chat's MCP choice (`chat.start {mcp}`), applied at every start of its CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<tmuxedo_protocol::chat::ChatMcp>,
     pub login: String,
     pub title: String,
     pub created_at: String,
@@ -145,6 +154,10 @@ pub struct Meta {
     /// The translator's state for the transcript (a turn read in two parts).
     #[serde(default)]
     pub import_tr: claude::TState,
+    /// The isolation its agent runs under (an agent task's, crate::isolation); empty: none.
+    /// Every start of the agent goes through that wrapper, and it never moves to a terminal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub isolation: String,
 }
 
 pub(crate) struct OpenNeed {
@@ -184,6 +197,8 @@ pub(crate) struct Session {
     pending: Option<ReplyTo>,
     /// Restore `mode` after the current turn (a change asked for mid-turn).
     mode_after_turn: bool,
+    /// Restart on `meta.model` after the current turn (a model change asked for mid-turn).
+    model_after_turn: bool,
     /// Since when nobody watches (None while someone does): unattended after [`UNWATCHED_GRACE`].
     unwatched_since: Option<Instant>,
     /// Hook calls from this chat's agent (diagnostics: the CLI's hooks reach the runner).
@@ -201,6 +216,8 @@ pub(crate) struct Session {
     pub last_reply: String,
     /// The turn [`Self::last_reply`] ended (the digest's turn link; memory only).
     pub last_reply_turn: Option<String>,
+    /// Which agent status events also went to the machine event log, and when (mirror.rs).
+    mirror: mirror::Mirror,
 }
 
 impl Session {
@@ -241,8 +258,13 @@ impl Session {
             "title": m.title, "status": self.status(), "createdAt": m.created_at, "lastAt": m.last_at,
             "preview": m.preview, "firstSeq": self.log.first_seq, "lastSeq": self.log.last_seq,
             "needs": self.needs.len(), "queued": self.queue.len(), "paneId": m.pane_id,
-            "vendorSessionId": m.vendor_session, "model": m.tr.model, "hooksSeen": self.hooks_seen,
+            "vendorSessionId": m.vendor_session,
+            "model": m.tr.model.clone().or_else(|| Some(m.model.clone()).filter(|x| !x.is_empty())),
+            "hooksSeen": self.hooks_seen,
         });
+        if let Some(mcp) = &m.mcp {
+            v["mcp"] = json!(mcp);
+        }
         // Additive: only the two known writers are ever sent; a record from
         // before `preview_by` was kept sends nothing.
         if matches!(m.preview_by.as_str(), "agent" | "you") {
@@ -342,25 +364,6 @@ fn fit(v: &mut Value) {
     }
 }
 
-/// The real agent binary on PATH, never the shim.
-fn find_agent(bin: &str, shim: Option<&Path>) -> Option<PathBuf> {
-    let path = std::env::var("PATH").unwrap_or_default();
-    for d in path.split(':').filter(|d| !d.is_empty()) {
-        let dir = Path::new(d);
-        if shim.is_some_and(|s| dir == s || dir.canonicalize().ok().as_deref() == s.canonicalize().ok().as_deref()) {
-            continue;
-        }
-        let p = dir.join(bin);
-        if let Ok(m) = std::fs::metadata(&p) {
-            use std::os::unix::fs::PermissionsExt;
-            if m.is_file() && m.permissions().mode() & 0o111 != 0 {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
 fn str_param<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
     p.get(k).and_then(Value::as_str)
 }
@@ -425,6 +428,7 @@ impl Session {
             stopping: None,
             pending: None,
             mode_after_turn: false,
+            model_after_turn: false,
             unwatched_since: Some(Instant::now()),
             hooks_seen: 0,
             auto_approved: vec![],
@@ -433,6 +437,7 @@ impl Session {
             rpc_deadline: None,
             last_reply: String::new(),
             last_reply_turn: None,
+            mirror: mirror::Mirror::default(),
         }
     }
 }
@@ -448,6 +453,7 @@ pub const METHODS: &[&str] = &[
     "chat.send",
     "chat.interrupt",
     "chat.mode",
+    "chat.model",
     "chat.respond",
     "chat.handoff",
     "chat.close",
@@ -510,7 +516,7 @@ impl Daemon {
             env.insert(format!("{p}_CHAT_ID"), sid.to_string());
             env.insert(format!("{p}_SOCKET_PATH"), sock.clone());
         }
-        for (k, v) in &self.launch.shell.env {
+        for (k, v) in &self.launch.effective_shell().env {
             env.entry(k.clone()).or_insert_with(|| v.clone());
         }
         env.retain(|k, _| !plugin.scrubs(k));
@@ -643,6 +649,10 @@ impl Daemon {
             list.insert(0, guard);
             v["hooks"]["PreToolUse"] = Value::Array(list);
         }
+        // Tokens and cost through the local OTLP receiver, as for a pane (crate::usage::otlp).
+        if let Some(env) = self.plugins.otlp_env_for(plugin.id()) {
+            v["env"] = Value::Object(env);
+        }
         let path = self.opts.state_dir.join(format!(
             "{}-chat-settings{}.json",
             plugin.id(),
@@ -655,7 +665,7 @@ impl Daemon {
 
     /// Start (or resume) the session's structured child in the holder.
     async fn chat_spawn(&mut self, sid: &str) -> Result<(), ApiErr> {
-        let (plugin_id, resume, vendor, cwd, mode, transcript) = {
+        let (plugin_id, resume, vendor, cwd, mode, model, mcp, transcript) = {
             let s = self
                 .chats
                 .sessions
@@ -674,6 +684,8 @@ impl Daemon {
                 m.vendor_session.clone(),
                 m.cwd.clone(),
                 m.mode.clone(),
+                m.model.clone(),
+                m.mcp.clone(),
                 m.transcript.clone(),
             )
         };
@@ -686,10 +698,27 @@ impl Daemon {
         } else {
             resume
         };
-        let env = self.chat_env(sid, plugin.as_ref());
+        let mut env = self.chat_env(sid, plugin.as_ref());
         let login = self.chat_login(plugin.as_ref(), &env);
         self.chat_login_allowed(plugin.as_ref(), &login)?;
         self.chat_agent_ok(plugin.as_ref())?;
+        // The chat's MCP servers, looked up again at every start (a resume, a wake): one
+        // the machine no longer has is refused, never left out without a word.
+        let mcp_file = match &mcp {
+            Some(m) if Path::new(&cwd).is_dir() => {
+                let servers = mcp::resolve(m, &self.chat_claude_files(), Path::new(&cwd))?;
+                if m.strict {
+                    let dir = self.chats.sessions[sid].dir.clone();
+                    for (k, v) in &c.mcp_strict_env {
+                        env.insert(k.clone(), v.clone());
+                    }
+                    Some(mcp::write(&dir, servers)?)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         let rpc = c.transport == JSON_RPC || c.transport == ACP;
         // A json-rpc agent names its session itself: there is one to reopen once it has.
         let resume = resume && (!rpc || !vendor.is_empty());
@@ -700,15 +729,9 @@ impl Daemon {
             .first()
             .cloned()
             .unwrap_or_else(|| plugin.id().into());
-        let agent = find_agent(&bin, self.shim_dir.as_deref()).ok_or_else(|| {
-            err(
-                "agent_not_installed",
-                format!(
-                    "{} is not installed on this machine ({bin} is not on PATH)",
-                    plugin.manifest().name
-                ),
-            )
-        })?;
+        // The real agent binary, never the shim: PATH, login shell, install folders.
+        let agent = crate::agent_path::find(&bin, self.shim_dir.as_deref())
+            .map_err(|e| err("agent_not_installed", e.message(&plugin.manifest().name)))?;
         if !Path::new(&cwd).is_dir() {
             return Err(err("invalid_cwd", format!("{cwd} is not a directory")));
         }
@@ -744,7 +767,35 @@ impl Daemon {
                 argv.push(native.to_string());
             }
         }
+        // A model the chat picked (checked by chat_model_param when it was set).
+        if !model.is_empty() && !c.model_flag.is_empty() {
+            argv.push(c.model_flag.clone());
+            argv.push(model);
+        }
+        // Strict MCP: only the generated config (checked by mcp::param when it was set).
+        if let Some(f) = mcp_file {
+            argv.push(c.mcp_config_flag.clone());
+            argv.push(f.to_string_lossy().into_owned());
+            argv.push(c.mcp_strict_flag.clone());
+        }
         // Literal secrets the child can see are masked in every event.
+        // An isolated agent (a task's) starts inside its wrapper, with the variables set
+        // for it (and its login's) named to the template's `{secret}` word.
+        let isolation = self.chats.sessions[sid].meta.isolation.clone();
+        let argv = if isolation.is_empty() {
+            argv
+        } else {
+            let mut names: Vec<String> = env.keys().cloned().collect();
+            for n in c.login_env.values().flatten() {
+                if env.contains_key(n) || std::env::var_os(n).is_some() {
+                    names.push(n.clone());
+                }
+            }
+            names.retain(|n| crate::launch_config::valid_env_name(n));
+            names.sort();
+            names.dedup();
+            self.opts.isolation.wrap(&isolation, Path::new(&cwd), &names, argv)?
+        };
         let mut masker = Masker::from_env(
             std::env::vars()
                 .collect::<Vec<_>>()
@@ -785,7 +836,7 @@ impl Daemon {
             Ok(Ok(v)) if v["pipe"] == true => v["pid"].as_u64().unwrap_or(0) as u32,
             Ok(Ok(_)) => {
                 // An older holder ran it in a terminal: stop it.
-                self.holder.kill_nowait(&hid, libc::SIGKILL);
+                self.holder.kill_nowait(&hid, crate::platform::sig::SIGKILL);
                 return Err(err(
                     "holder_outdated",
                     "this machine's holder is too old for chat; restart the tmuxedo service (or the machine) to update it",
@@ -831,7 +882,12 @@ impl Daemon {
             s.meta.tr.msg = None;
             s.meta.tr.tools.clear();
             s.meta.tr.interrupting = false;
-            s.meta.tr.model.clone()
+            // What the CLI last reported, else the model this chat asked for.
+            s.meta
+                .tr
+                .model
+                .clone()
+                .or_else(|| Some(s.meta.model.clone()).filter(|m| !m.is_empty()))
         };
         self.chat_emit(
             sid,
@@ -841,6 +897,7 @@ impl Daemon {
                 mode,
                 login,
                 model,
+                mcp,
                 features,
                 resumed_from: resume.then_some(vendor),
             },
@@ -959,6 +1016,17 @@ impl Daemon {
             };
             self.auth_changed(c).await;
         }
+        // Agent status events also go to the machine event log (mirror.rs), so a client
+        // follows them with `GET /machines/{id}/events?type=agent.limits` and no chat open.
+        let agent = self.chats.sessions[sid].meta.plugin.clone();
+        if let Some(data) = self
+            .chats
+            .sessions
+            .get_mut(sid)
+            .and_then(|s| s.mirror.pick(kind, &v, &agent, Instant::now()))
+        {
+            self.send_event("", kind, data).await;
+        }
         // The machine's needs-you set carries every chat's open items (crate::needs).
         if kind == "needs.opened" || kind == "needs.resolved" {
             self.needs_sync(crate::needs::MACHINE).await;
@@ -1060,10 +1128,10 @@ impl Daemon {
             let data = &bytes[skip..];
             let max = if s.rpc() { codex::MAX_FRAME } else { MAX_LINE };
             let mut pos = s.recv_end - s.buf.len() as u64;
+            let old = s.buf.len();
             s.buf.extend_from_slice(data);
             s.recv_end += data.len() as u64;
-            while let Some(nl) = s.buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = s.buf.drain(..=nl).collect();
+            for line in take_lines(&mut s.buf, old) {
                 pos += line.len() as u64;
                 if std::mem::take(&mut s.resync) {
                     s.meta.offset = pos;
@@ -1236,7 +1304,7 @@ impl Daemon {
         if let Some(why) = fatal {
             crate::log!("chat {sid}: the agent refused the handshake; stopping it");
             self.chat_notice(sid, "agent_failed", why).await;
-            self.holder.kill_nowait(&hid, libc::SIGTERM);
+            self.holder.kill_nowait(&hid, crate::platform::sig::SIGTERM);
         }
         if bound {
             self.chat_offers_changed().await;
@@ -1250,6 +1318,17 @@ impl Daemon {
         };
         let hid = s.hid();
         for w in rpc_eng!(s.meta, answer_one(rpc, decision)) {
+            self.holder.input(&hid, &w);
+        }
+    }
+
+    /// Answer one request an ACP agent made with the person's whole answer (a question's picks).
+    fn chat_rpc_answer_with(&mut self, sid: &str, rpc: &Value, decision: &str, r: &claude::Response) {
+        let Some(s) = self.chats.sessions.get_mut(sid).filter(|s| s.rpc() && s.alive) else {
+            return;
+        };
+        let hid = s.hid();
+        for w in s.meta.acp.answer_with(rpc, decision, Some(r)) {
             self.holder.input(&hid, &w);
         }
     }
@@ -1286,7 +1365,7 @@ impl Daemon {
             s.meta.turn = None;
             s.idle_since = Instant::now();
             s.meta.started = true;
-            let park = std::mem::take(&mut s.mode_after_turn);
+            let park = std::mem::take(&mut s.mode_after_turn) | std::mem::take(&mut s.model_after_turn);
             (if park { None } else { s.queue.pop_front() }, park)
         };
         if park {
@@ -1442,7 +1521,7 @@ impl Daemon {
         }
         s.stopping = Some(why);
         let hid = s.hid();
-        self.holder.kill_nowait(&hid, libc::SIGTERM);
+        self.holder.kill_nowait(&hid, crate::platform::sig::SIGTERM);
     }
 
     // ── gateway ──────────────────────────────────────────────────────────
@@ -1838,7 +1917,7 @@ impl Daemon {
                 "The agent did not stop when asked and was stopped."
             };
             self.chat_notice(&sid, "agent_silent", text.into()).await;
-            self.holder.kill_nowait(&hid, libc::SIGKILL);
+            self.holder.kill_nowait(&hid, crate::platform::sig::SIGKILL);
         }
         for sid in park {
             crate::log!("chat {sid}: idle; parking (it resumes on the next message)");
@@ -1950,7 +2029,7 @@ impl Daemon {
                             .iter()
                             .map(|(k, v)| (k.as_str(), v.as_str())),
                     );
-                    for (k, v) in &self.launch.shell.env {
+                    for (k, v) in &self.launch.effective_shell().env {
                         if mask::is_secret_name(k) {
                             s.masker.add(v);
                         }
@@ -2000,6 +2079,14 @@ impl Daemon {
     // ── methods ──────────────────────────────────────────────────────────
 
     pub(crate) async fn chat_request(&mut self, method: &str, p: &Value, reply: ReplyTo) {
+        // A person acting in a task's chat takes the task over.
+        if matches!(method, "chat.send" | "chat.interrupt" | "chat.mode" | "chat.model") {
+            if let Some(sid) = p["session_id"].as_str() {
+                if self.chats.sessions.contains_key(sid) {
+                    self.task_chat_activity(sid);
+                }
+            }
+        }
         let r = match method {
             "chat.start" => self.chat_start(p).await,
             "chat.list" => Ok(self.chat_list()),
@@ -2011,6 +2098,7 @@ impl Daemon {
             "chat.send" => self.chat_send(p).await,
             "chat.interrupt" => self.chat_interrupt(p).await,
             "chat.mode" => self.chat_mode(p).await,
+            "chat.model" => self.chat_model(p).await,
             "chat.respond" => self.chat_respond(p).await,
             "chat.handoff" => match self.chat_handoff(p, reply).await {
                 Some((reply, r)) => return respond(reply, r, self),
@@ -2044,6 +2132,12 @@ impl Daemon {
     }
 
     pub(crate) async fn chat_start(&mut self, p: &Value) -> ApiResult {
+        self.chat_start_isolated(p, "none").await
+    }
+
+    /// chat.start, with the agent run under an isolation mode (an agent task's; never
+    /// from the API's own params). The mode was checked by the caller.
+    pub(crate) async fn chat_start_isolated(&mut self, p: &Value, isolation: &str) -> ApiResult {
         let plugin_id = str_param(p, "agent")
             .unwrap_or(crate::plugin::DEFAULT_PLUGIN)
             .to_string();
@@ -2059,6 +2153,8 @@ impl Daemon {
         if mode == AUTO_APPROVE {
             self.auto_approve_gate(p)?;
         }
+        let model = chat_model_param(p, &c, plugin.manifest().name.as_str())?.unwrap_or_default();
+        let mcp = mcp::param(p, &c, plugin.manifest().name.as_str())?;
         let cwd = match str_param(p, "cwd") {
             // An existing folder (`~`, `~/…` or absolute): a chat never creates one.
             Some(c) => {
@@ -2094,9 +2190,15 @@ impl Daemon {
         let env = self.chat_env(&sid, plugin.as_ref());
         let login = self.chat_login(plugin.as_ref(), &env);
         self.chat_login_allowed(plugin.as_ref(), &login)?;
+        // The machine's session limit (crate::session_limit): reserved until the agent runs.
+        let key = crate::session_limit::chat_key(&sid);
+        self.session_gate(&key)?;
         let dir = self.chats.session_dir(&sid);
-        std::fs::create_dir_all(&dir).map_err(|e| err("internal", e.to_string()))?;
-        let _ = std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.session_release(&key);
+            return Err(err("internal", e.to_string()));
+        }
+        let _ = crate::platform::set_mode(&dir, 0o700);
         let now = iso_now();
         let title = str_param(p, "title")
             .map(|t| preview(t, 80))
@@ -2107,6 +2209,8 @@ impl Daemon {
             plugin: plugin_id,
             cwd,
             mode,
+            model,
+            mcp,
             login,
             title,
             created_at: now.clone(),
@@ -2118,6 +2222,11 @@ impl Daemon {
                 uuid_v4()
             },
             status: "parked".into(),
+            isolation: if isolation == "none" {
+                String::new()
+            } else {
+                isolation.to_string()
+            },
             ..Meta::default()
         };
         let log = EventLog::open(&dir);
@@ -2131,12 +2240,14 @@ impl Daemon {
             s.meta.title = s.masker.text(&s.meta.title);
         }
         if let Err(e) = self.chat_spawn(&sid).await {
-            // Nothing was started: no session left behind.
+            // Nothing was started: no session left behind, and its slot is free again.
             if let Some(s) = self.chats.sessions.remove(&sid) {
                 let _ = std::fs::remove_dir_all(&s.dir);
             }
+            self.session_release(&key);
             return Err(e);
         }
+        self.sessions_sync().await;
         let mut sent = Value::Null;
         if let Some(t) = text {
             sent = self
@@ -2208,7 +2319,13 @@ impl Daemon {
             }
         }
         if !self.chats.sessions[sid].alive && self.chats.sessions[sid].meta.handoff_from.is_none() {
-            self.chat_spawn(sid).await?;
+            // A parked chat starting again is a session again: it meets the limit.
+            let key = crate::session_limit::chat_key(sid);
+            self.session_gate(&key)?;
+            if let Err(e) = self.chat_spawn(sid).await {
+                self.session_release(&key);
+                return Err(e);
+            }
         }
         let queued = {
             let s = &self.chats.sessions[sid];
@@ -2340,7 +2457,7 @@ impl Daemon {
         // next message resumes the session.
         match asked {
             Some(lines) => lines.iter().for_each(|l| self.holder.input(&hid, l)),
-            None => self.holder.kill_nowait(&hid, libc::SIGINT),
+            None => self.holder.kill_nowait(&hid, crate::platform::sig::SIGINT),
         }
         for (id, reply) in needs {
             if let Some(r) = reply {
@@ -2470,6 +2587,50 @@ impl Daemon {
         busy
     }
 
+    /// Change a chat's model: `session.mode` carrying the new model (every
+    /// client already reads `model` from it), then the CLI restarts with it at
+    /// the next turn boundary, like a mode change.
+    async fn chat_model(&mut self, p: &Value) -> ApiResult {
+        let (sid, plugin) = {
+            let s = self.chat_mut(p)?;
+            (s.meta.id.clone(), s.meta.plugin.clone())
+        };
+        let plugin = self.chat_plugin(&plugin)?;
+        let c = plugin.manifest().chat.clone().expect("checked");
+        let model = chat_model_param(p, &c, plugin.manifest().name.as_str())?
+            .ok_or_else(|| err("invalid_params", "model is required"))?;
+        let (changed, busy, mode) = {
+            let s = self.chats.sessions.get_mut(&sid).expect("checked");
+            let changed = s.meta.model != model;
+            s.meta.model = model.clone();
+            if changed {
+                // The CLI reports the model it runs once it has restarted.
+                s.meta.tr.model = Some(model.clone());
+            }
+            (changed, s.meta.turn.is_some(), s.meta.mode.clone())
+        };
+        if changed {
+            self.chat_emit(
+                &sid,
+                ChatBody::SessionMode {
+                    mode,
+                    model: Some(model.clone()),
+                },
+                None,
+                0,
+            )
+            .await;
+            if busy {
+                self.chats.sessions.get_mut(&sid).expect("checked").model_after_turn = true;
+            } else {
+                self.chat_stop(&sid, Stop::Park);
+            }
+            crate::log!("chat {sid}: model {model}");
+        }
+        self.chat_save(&sid);
+        Ok(json!({ "type": "chat_model", "model": model, "applies": if busy { "after_turn" } else { "next_message" } }))
+    }
+
     pub(crate) async fn chat_respond(&mut self, p: &Value) -> ApiResult {
         let need = str_param(p, "need_id")
             .ok_or_else(|| err("invalid_params", "need_id is required"))?
@@ -2484,7 +2645,10 @@ impl Daemon {
         let Some(open) = s.needs.get(&need) else {
             return Ok(json!({ "type": "chat_respond", "outcome": "stale" }));
         };
-        let out = if rpc {
+        let acp_engine = s.meta.engine == ACP;
+        let out = if rpc && acp_engine {
+            json!(acp::decision(&open.item, &response).map_err(|(c, m)| err(c, m))?)
+        } else if rpc {
             json!(codex::decision(&open.item, &response).map_err(|(c, m)| err(c, m))?)
         } else {
             claude::reply(&open.item, &open.native, &response).map_err(|(c, m)| err(c, m))?
@@ -2500,7 +2664,11 @@ impl Daemon {
             // The call this was about did not run: its result is `denied`, not `failed`.
             s.meta.tr.deny(&open.native);
         }
-        if rpc {
+        if rpc && acp_engine {
+            // An ACP agent's question or plan carries what was picked, not only a word.
+            let said = acp::by_index(&open.item, &response);
+            self.chat_rpc_answer_with(&sid, &open.native["rpc"], out.as_str().unwrap_or("decline"), &said);
+        } else if rpc {
             // The answer goes back on the channel the question came on, by its request id.
             self.chat_rpc_answer(&sid, &open.native["rpc"], out.as_str().unwrap_or("decline"));
         }
@@ -2574,6 +2742,16 @@ impl Daemon {
                     return Some((
                         reply,
                         Err(err("chat_not_active", format!("this chat is {}", s.meta.status))),
+                    ));
+                }
+                if !s.meta.isolation.is_empty() {
+                    // A terminal runs the agent as this machine's user: outside its isolation.
+                    return Some((
+                        reply,
+                        Err(err(
+                            "isolation_unavailable",
+                            format!("this chat runs under {} isolation and stays a chat", s.meta.isolation),
+                        )),
                     ));
                 }
                 if !s.meta.started {
@@ -2856,9 +3034,52 @@ impl Daemon {
 
     // ── the agent's own transcript (chat/transcript.rs) ──────────────────
 
+    /// The folder the agent keeps its transcripts under, as *the agent* sees it: the config
+    /// folder named in the shell env this runner hands it, else the home it launches agents in.
+    /// The runner's own environment is only the last resort — a runner started as a service does
+    /// not share the agent's `$HOME`, and reading its own made every handoff report that the
+    /// terminal's turns were lost when in fact the transcript was simply looked for elsewhere.
+    fn chat_transcript_dir(&self) -> Option<PathBuf> {
+        self.chat_claude_dirs().map(|(d, _)| d)
+    }
+
+    /// Claude Code's config folder and its `.claude.json` as the agent sees them:
+    /// `$CLAUDE_CONFIG_DIR` (and the `.claude.json` in it), else `~/.claude` and `~/.claude.json`.
+    fn chat_claude_dirs(&self) -> Option<(PathBuf, PathBuf)> {
+        let from_agent = |k: &str| {
+            self.launch
+                .effective_shell()
+                .env
+                .get(k)
+                .filter(|v| !v.is_empty())
+                .cloned()
+        };
+        let own = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        if let Some(d) = from_agent("CLAUDE_CONFIG_DIR").or_else(|| own("CLAUDE_CONFIG_DIR")) {
+            let d = PathBuf::from(d);
+            let j = d.join(".claude.json");
+            return Some((d, j));
+        }
+        let home = PathBuf::from(
+            from_agent("HOME")
+                .or_else(|| Some(self.opts.home.clone()).filter(|h| !h.is_empty()))
+                .or_else(|| own("HOME"))?,
+        );
+        Some((home.join(".claude"), home.join(".claude.json")))
+    }
+
+    /// [`Self::chat_claude_dirs`] for [`mcp::resolve`] (an unknown home: names are found nowhere).
+    fn chat_claude_files(&self) -> mcp::ClaudeFiles {
+        let (config_dir, claude_json) = self.chat_claude_dirs().unwrap_or_default();
+        mcp::ClaudeFiles {
+            claude_json,
+            config_dir,
+        }
+    }
+
     /// The transcript of agent session `vendor` of plugin `plugin_id`, if its chat reads one:
     /// the file a hook named (`hint`), else the one where the agent keeps it
-    /// (`claude-jsonl`: `$CLAUDE_CONFIG_DIR` or `~/.claude`, `projects/*/<id>.jsonl`).
+    /// (`claude-jsonl`: [`Self::chat_transcript_dir`], `projects/*/<id>.jsonl`).
     fn chat_transcript_find(&self, plugin_id: &str, vendor: &str, hint: Option<&str>) -> Option<String> {
         let p = self.chat_plugin(plugin_id).ok()?;
         if p.manifest().chat.as_ref()?.transcript != transcript::CLAUDE_JSONL {
@@ -2867,9 +3088,7 @@ impl Daemon {
         if let Some(h) = hint.filter(|h| transcript::valid_path(h, vendor)) {
             return Some(h.to_string());
         }
-        let base = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))?;
+        let base = self.chat_transcript_dir()?;
         std::fs::read_dir(base.join("projects"))
             .ok()?
             .flatten()
@@ -3279,8 +3498,46 @@ impl Daemon {
 }
 
 /// Whether an agent CLI of version `have` is older than the `min` its chat mode needs.
-fn agent_too_old(have: Option<&str>, min: &str) -> bool {
+pub(crate) fn agent_too_old(have: Option<&str>, min: &str) -> bool {
     !min.is_empty() && have.is_some_and(|v| !crate::skill::version_at_least(Some(v), min))
+}
+
+/// The longest model name a chat may ask for.
+pub const MAX_MODEL: usize = 100;
+
+/// A model name the CLI is given as one argument: letters, digits and `._:/@[]-`,
+/// never starting with `-` (it would read as a flag). Aliases (`sonnet`,
+/// `opus[1m]`) and full names (`claude-opus-5-5`, `us.anthropic.…`) pass.
+pub fn valid_model(m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= MAX_MODEL
+        && !m.starts_with('-')
+        && m.chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "._:/@[]-".contains(ch))
+}
+
+/// `model` from a `chat.start` / `chat.model`: absent or empty is None; a bad
+/// name is `invalid_model`; a plugin with no `model_flag` is `model_unsupported`.
+fn chat_model_param(p: &Value, c: &ChatSection, name: &str) -> Result<Option<String>, ApiErr> {
+    let Some(m) = str_param(p, "model").map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    if !valid_model(m) {
+        return Err(err(
+            "invalid_model",
+            format!(
+                "{} is not a model name (letters, digits and ._:/@[]-, at most {MAX_MODEL})",
+                claude::cut(m, 40)
+            ),
+        ));
+    }
+    if c.model_flag.is_empty() {
+        return Err(err(
+            "model_unsupported",
+            format!("{name} chats run on the CLI's default model"),
+        ));
+    }
+    Ok(Some(m.to_string()))
 }
 
 fn check_text(t: &str) -> Result<(), ApiErr> {
@@ -3343,6 +3600,22 @@ fn log_hook_shape(native: &Value, guard: bool) {
     }
 }
 
+/// The complete lines in `buf` (each with its newline), leaving the unfinished rest. The first
+/// `old` bytes were there before the last read and hold no newline: they are not searched again,
+/// so a long line arriving in many reads costs its length once (not once per read), and the
+/// rest is moved once per read (not once per line).
+fn take_lines(buf: &mut Vec<u8>, old: usize) -> Vec<Vec<u8>> {
+    let mut lines = vec![];
+    let (mut start, mut from) = (0, old.min(buf.len()));
+    while let Some(i) = buf[from..].iter().position(|b| *b == b'\n') {
+        from += i + 1;
+        lines.push(buf[start..from].to_vec());
+        start = from;
+    }
+    buf.drain(..start);
+    lines
+}
+
 #[cfg(test)]
 mod hook_shape_tests {
     use super::hook_shape;
@@ -3376,5 +3649,46 @@ mod hook_shape_tests {
         );
         assert!(hook_shape(&json!({"hook_event_name":"Stop","tool_name":"Bash"})).is_none());
         assert!(hook_shape(&json!("junk")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod take_lines_tests {
+    use super::take_lines;
+
+    /// Feed `data` in `step`-byte reads, as `chat_data` does.
+    fn feed(data: &[u8], step: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let (mut buf, mut all) = (vec![], vec![]);
+        for chunk in data.chunks(step) {
+            let old = buf.len();
+            buf.extend_from_slice(chunk);
+            all.extend(take_lines(&mut buf, old));
+        }
+        (all, buf)
+    }
+
+    #[test]
+    fn lines_split_across_reads_and_many_in_one_read() {
+        let data = b"one\ntwo\n\nthree is longer\nrest";
+        for step in [1, 2, 3, 5, 7, 64] {
+            let (lines, rest) = feed(data, step);
+            assert_eq!(
+                lines,
+                [&b"one\n"[..], b"two\n", b"\n", b"three is longer\n"],
+                "step {step}"
+            );
+            assert_eq!(rest, b"rest", "step {step}");
+        }
+    }
+
+    #[test]
+    fn a_long_line_in_many_reads_then_a_short_one() {
+        let mut data = vec![b'x'; 5 * 1024 * 1024];
+        data.extend_from_slice(b"\n{\"after\":1}\n");
+        let (lines, rest) = feed(&data, 64 * 1024);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), 5 * 1024 * 1024 + 1);
+        assert_eq!(lines[1], b"{\"after\":1}\n");
+        assert!(rest.is_empty());
     }
 }

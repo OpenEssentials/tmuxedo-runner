@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { parseClientFrame, parseRunnerFrame } from '../src/frames.js';
 import {
   configPlugins, helloAgentAuth, USAGE_ALERT_LEVELS, parseConfigPlugins, parsePluginInfos, parseUiFrame, pluginActionRequest,
-  uiSlot, visibleItems, type UiItem,
+  uiSlot, usageLinkOk, visibleItems, type UiItem,
 } from '../src/plugins.js';
 
 const fx = JSON.parse(readFileSync(new URL('../fixtures/plugins.json', import.meta.url), 'utf8'));
@@ -72,6 +72,20 @@ describe('config: plugins[] beside claude.args', () => {
     expect(sent.find((p) => p.id === 'claude')?.settings?.usage).toEqual({ enabled: true, alerts: [95, 100] });
     expect(sent.find((p) => p.id === 'codex')?.settings?.usage).toEqual({ enabled: true, alerts: [95, 100] });
     expect(JSON.stringify(configPlugins([], { usage: true }))).not.toContain('alerts');
+  });
+
+  it('lazy resume threshold and usage links: checked as the Rust side does', () => {
+    for (const c of fx.usage_lazy_pct as { lazyPct: unknown; want: number | null }[]) {
+      const p = parseConfigPlugins([{ id: 'claude', settings: { usage: { enabled: true, lazyPct: c.lazyPct } } }])!;
+      expect(p[0].settings?.usage?.lazyPct, JSON.stringify(c)).toEqual(c.want ?? undefined);
+    }
+    const sent = configPlugins([], { usage: true, usageLazyPct: 90 });
+    expect(sent.find((p) => p.id === 'claude')?.settings?.usage).toEqual({ enabled: true, lazyPct: 90 });
+    expect(JSON.stringify(configPlugins([], { usage: true, usageLazyPct: 20 }))).not.toContain('lazyPct');
+    for (const c of fx.usage_links as { link: string; ok: boolean }[]) expect(usageLinkOk(c.link), c.link).toBe(c.ok);
+    const infos = parsePluginInfos(fx.hello.plugins_only.runner.plugins)!;
+    expect(infos.find((p) => p.id === 'cursor')?.usageLink).toBe('https://cursor.com/dashboard');
+    expect(parsePluginInfos([{ id: 'cursor', state: 'enabled', usageLink: 'javascript:alert(1)' }])![0].usageLink).toBeUndefined();
   });
 
   it('AI usage: on only when the config says so, and never for a plugin with no source', () => {

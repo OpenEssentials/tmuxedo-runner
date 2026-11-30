@@ -1,0 +1,42 @@
+# Runner perf gate budgets (docs/design/runner-perf-gate.md). The `perf` check runs
+# `cargo run -p tmuxedo-perf --profile perf -- --check` and fails when a metric
+# with `gate = true` is over its `max`. Only counts that held still across
+# repeated runs are gated; wall time, CPU % and context switches swing with
+# the machine and are reported only (`gate = false`).
+#
+# Measured 2026-11-26 (3 runs each, 12-core workstation at load ~30; the
+# numbers are counts, so CI's 4-core VM gives the same): the value after `#`
+# is the mean, then the run-to-run spread. Headroom is ~50%; a deliberate
+# increase is a reviewed edit to this file with the reason in the PR.
+
+[idle]                      # 11 shells at their prompt, nobody watching
+loop_wakeups_per_s  = { max = 8,    gate = true }   # 4.7, 0%   (was 6-27 while /proc scans pinned the loop)
+ticks_per_s         = { max = 4,    gate = true }   # 2.5, 0%   (a 10 ms interval is 100)
+detects_per_s       = { max = 3,    gate = true }   # 2.5, 0%   (400 ms cadence)
+read_syscalls_per_s = { max = 700,  gate = true }   # 449, 0%   (was 123k-141k: every pane scanned all of /proc)
+allocs_per_s        = { max = 4000, gate = true }   # 2620, 0%  (was 420k-482k)
+cpu_pct             = { max = 5,    gate = false }  # 0.6       (was 77)
+ctx_switches_per_s  = { max = 20,   gate = false }  # 3.9, 30%
+preempted_per_s     = { max = 50,   gate = false }  # 0.8, 190%
+
+[spinners]                  # 4 working Claudes (spinner 10x/s), 2 idle, 5 shells; one watched
+loop_wakeups_per_s  = { max = 110,  gate = true }   # 58.8, 7% (72 seen once)
+ticks_per_s         = { max = 25,   gate = true }   # 12.0, 13%
+read_syscalls_per_s = { max = 750,  gate = true }   # 479, 0%   (was 135k-142k)
+allocs_per_kib      = { max = 4300, gate = true }   # 2859, 1%  (was 17.9k-19.2k)
+cpu_pct             = { max = 15,   gate = false }  # 3.8       (was 76-79)
+output_kib_per_s    = { max = 60,   gate = false }  # 29.0: the load itself, for reading the rest
+ctx_switches_per_s  = { max = 120,  gate = false }  # 49.6, 23%
+preempted_per_s     = { max = 200,  gate = false }  # 22, 150%
+
+[burst]                     # one watched pane prints 8 MiB flat out
+allocs_per_kib       = { max = 130,  gate = true }  # 82.2, 7%
+loop_wakeups_per_mib = { max = 4000, gate = false } # 1816, 74% (holder chunking follows timing)
+cpu_ms_per_mib       = { max = 250,  gate = false } # 103, 31%
+drain_s              = { max = 5,    gate = false } # 1.27, 28%
+
+[snapshot]                  # a pane with 3000 lines of history, attached 10 times (a tab switch)
+snapshot_kib           = { max = 130,  gate = true }  # 104.5, 0%
+allocs_per_snapshot    = { max = 2500, gate = false } # 699-1806, 82% (detection rounds land in the window)
+alloc_kib_per_snapshot = { max = 900,  gate = false } # 410-573, 32%
+snapshot_ms            = { max = 20,   gate = false } # 1.9, 83%

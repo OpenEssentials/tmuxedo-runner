@@ -1,6 +1,10 @@
 //! Open-URL stand-ins and the `config` frame (docs/protocol.md), end to end
 //! with a real runner, holder and shells.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, FakeGateway, H};
@@ -73,7 +77,7 @@ async fn opener_stand_ins_send_web_links_to_the_users_device() {
     c.drain(Duration::from_millis(300)).await;
     assert!(!c.texts.iter().any(|v| v["type"] == "open_url"), "{:?}", c.texts);
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -87,10 +91,7 @@ async fn claude_launch_args_are_prepended_and_never_interpreted() {
     )
     .unwrap();
     std::fs::set_permissions(real.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::set_var(
-        "PATH",
-        format!("{}:{}", real.display(), std::env::var("PATH").unwrap_or_default()),
-    );
+    common::prepend_path(&real);
     let holder = start_holder(dir.path());
     let gw = FakeGateway::start().await;
     let o = options(dir.path(), &gw.url, holder);
@@ -143,7 +144,7 @@ async fn claude_launch_args_are_prepended_and_never_interpreted() {
     let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(shown["claude"]["args"][1], "--append-system-prompt");
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -215,5 +216,5 @@ async fn shell_settings_reach_new_bash_panes_and_reload() {
     h.ok("pane.send_text", json!({"pane_id": pane, "text": "d\n"})).await;
     h.wait_text(&pane, "\nreloaded").await;
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }

@@ -7,10 +7,24 @@ use std::path::Path;
 /// Endings dropped from a name before matching (launchers and shims keep them).
 const NAME_ENDINGS: &[&str] = &[".js", ".exe", ".cmd", ".bat", ".ps1"];
 
+/// A path's components. A Windows path (`C:\…`, `\\server\…`, as a
+/// command line names them, windows.md §9.4) also splits on backslashes; a
+/// Unix path splits on `/` only, as before.
+fn components(path: &str) -> Vec<&str> {
+    let b = path.as_bytes();
+    let windows = (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || path.starts_with("\\\\");
+    if windows {
+        path.split(['/', '\\']).filter(|c| !c.is_empty()).collect()
+    } else {
+        path.split('/').filter(|c| !c.is_empty()).collect()
+    }
+}
+
 /// Lower-cased base name without one launcher ending (§8.1 steps 1–2).
 pub fn normalise(name: &str) -> String {
     let lower = name.trim().to_lowercase();
-    let base = lower.rsplit('/').find(|c| !c.is_empty()).unwrap_or("");
+    let base = components(&lower).last().copied().unwrap_or("");
     NAME_ENDINGS
         .iter()
         .find_map(|e| base.strip_suffix(e))
@@ -113,7 +127,7 @@ fn script_operand(rt: Runtime, argv: &[String]) -> Option<usize> {
 
 /// Whether `path` ends with `suffix` (lower-cased components, script ending ignored, `*` = any one).
 fn ends_with_script(path: &str, suffix: &[String]) -> bool {
-    let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    let parts = components(path);
     if parts.len() < suffix.len() {
         return false;
     }
@@ -276,6 +290,52 @@ mod tests {
     }
 
     #[test]
+    fn windows_command_lines_name_their_agent() {
+        // docs/design/windows.md §9.4: node.exe running an agent's script.
+        let c = cat();
+        let win = |name: &str, line: &str| {
+            let argv = crate::platform::parse_command_line(line);
+            id(
+                &c,
+                process_any(&c, &p(1, name, &argv.iter().map(String::as_str).collect::<Vec<_>>())),
+            )
+            .map(str::to_owned)
+        };
+        assert_eq!(
+            win(
+                "node.exe",
+                r#""C:\Program Files\nodejs\node.exe" C:\Users\u\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js --resume x"#
+            )
+            .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            win(
+                "node.exe",
+                r#"C:\Users\u\AppData\Local\cursor-agent\versions\2026.10.1\node.exe C:\Users\u\AppData\Local\cursor-agent\versions\2026.10.1\index.js"#
+            )
+            .as_deref(),
+            Some("cursor")
+        );
+        assert_eq!(
+            win("node.exe", r#"node C:\npm\node_modules\@openai\codex\bin\codex.js"#).as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            win("claude.exe", r#""C:\Users\u\.local\bin\claude.exe""#).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(win("node.exe", r#"node.exe C:\work\build.js"#), None);
+        assert_eq!(win("cmd.exe", r#"C:\Windows\system32\cmd.exe /c claude.cmd"#), None);
+        // A Unix path keeps its backslashes as part of a name.
+        assert_eq!(normalise(r"/home/u/a\claude"), r"a\claude");
+        assert_eq!(normalise(r"C:\bin\Claude.EXE"), "claude");
+        assert_eq!(normalise(r"\\host\share\codex.cmd"), "codex");
+        // A drive-relative name (`C:x`) is no Windows path: no backslash split.
+        assert_eq!(normalise(r"C:a\claude"), r"c:a\claude");
+    }
+
+    #[test]
     fn lookup_ids_names_paths_and_versions() {
         let c = cat();
         for (name, want) in [
@@ -402,27 +462,31 @@ mod tests {
             None,
             "bare names are not resolved as files"
         );
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("versions").join("claude");
-        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
-        std::fs::write(&real, "").unwrap();
-        let link = dir.path().join("agent");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert_eq!(id(&c, names_agent(&c, link.to_str().unwrap())), Some("claude"));
-        let other = dir.path().join("tool");
-        std::os::unix::fs::symlink(dir.path().join("versions"), &other).unwrap();
-        assert_eq!(names_agent(&c, other.to_str().unwrap()), None, "target is not an agent");
-        assert_eq!(
-            names_agent(&c, dir.path().join("gone").to_str().unwrap()),
-            None,
-            "missing file"
-        );
-        assert_eq!(names_agent(&c, "/"), None, "no file name");
-        // A file name that is not UTF-8 names no agent. Built in memory: APFS (macOS)
-        // refuses to create such a file (EILSEQ), so it cannot come from the disk there.
-        use std::os::unix::ffi::OsStrExt;
-        let nonutf8 = Path::new(std::ffi::OsStr::from_bytes(b"/opt/x\xff"));
-        assert_eq!(named_by_file(&c, nonutf8), None, "file name is not UTF-8");
+        // Symlinks and non-UTF-8 names: Unix (Windows links need a privilege).
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("versions").join("claude");
+            std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+            std::fs::write(&real, "").unwrap();
+            let link = dir.path().join("agent");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(id(&c, names_agent(&c, link.to_str().unwrap())), Some("claude"));
+            let other = dir.path().join("tool");
+            std::os::unix::fs::symlink(dir.path().join("versions"), &other).unwrap();
+            assert_eq!(names_agent(&c, other.to_str().unwrap()), None, "target is not an agent");
+            assert_eq!(
+                names_agent(&c, dir.path().join("gone").to_str().unwrap()),
+                None,
+                "missing file"
+            );
+            assert_eq!(names_agent(&c, "/"), None, "no file name");
+            // A file name that is not UTF-8 names no agent. Built in memory: APFS (macOS)
+            // refuses to create such a file (EILSEQ), so it cannot come from the disk there.
+            use std::os::unix::ffi::OsStrExt;
+            let nonutf8 = Path::new(std::ffi::OsStr::from_bytes(b"/opt/x\xff"));
+            assert_eq!(named_by_file(&c, nonutf8), None, "file name is not UTF-8");
+        }
         assert_eq!(id(&c, named_by_file(&c, Path::new("/opt/v/claude"))), Some("claude"));
     }
 

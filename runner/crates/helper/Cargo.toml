@@ -1,0 +1,43 @@
+[package]
+name = "tmuxedo-helper"
+description = "The Windows helper service for separate-user isolation: creates the hidden tmuxedo account, starts the runner as it, ends its processes; grants folders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tmuxedo-helper"
+path = "src/main.rs"
+
+[dependencies]
+tmuxedo-holder.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+getrandom.workspace = true
+zeroize = "1"
+
+# The service, accounts, LSA secrets and rights, logons, job objects, ACLs.
+# MIT OR Apache-2.0.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

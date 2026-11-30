@@ -18,7 +18,7 @@
         "features": ["glance", "login_callback", "names", "chat"],
         "plugins": [
           { "id": "claude", "version": "1.0.0", "contract": ">=1.0, <2", "state": "enabled", "agent": "claude", "agentVersion": "2.1.289",
-            "auth": { "state": "expired", "reason": "login expired", "since": "2026-10-07T10:00:00.000Z" } }
+            "auth": { "state": "expired", "reason": "login expired", "since": "2026-10-07T10:00:00.000Z" }, "multiAgent": { "subagents": "native", "role_fields": ["purpose", "instructions", "model", "tools", "access", "mcp?", "skills?"], "hosts": ["claude"], "limits": {} }, "chat": true }
         ] }
     },
     "plugins_only": {
@@ -27,7 +27,8 @@
         "plugins": [
           { "id": "claude", "version": "1.1.0", "contract": ">=1.0, <2", "state": "enabled", "agent": "claude",
             "auth": { "state": "ok", "reason": "keychain (not inspected)", "since": "2026-10-07T10:00:00.000Z" } },
-          { "id": "codex", "version": "1.0.0", "contract": ">=1.1, <2", "state": "incompatible", "agent": "codex", "reason": "needs contract 1.1" }
+          { "id": "codex", "version": "1.0.0", "contract": ">=1.1, <2", "state": "incompatible", "agent": "codex", "reason": "needs contract 1.1" },
+          { "id": "cursor", "version": "1.0.0", "contract": ">=1.0, <2", "state": "enabled", "agent": "cursor", "usageLink": "https://cursor.com/dashboard" }
         ] }
     },
     "disabled": {
@@ -38,7 +39,7 @@
     },
     "junk_plugins": {
       "in": [
-        { "id": "claude", "version": "1.0.0", "contract": ">=1.0, <2", "state": "enabled", "auth": { "state": "sleepy" }, "extra": 1 },
+        { "id": "claude", "version": "1.0.0", "contract": ">=1.0, <2", "state": "enabled", "auth": { "state": "sleepy" }, "extra": 1, "chat": "yes" },
         { "id": "Bad Id", "state": "enabled" },
         { "id": "claude", "state": "disabled" },
         { "id": "codex", "state": "on" },
@@ -148,6 +149,24 @@
       { "t": "plugin_action", "id": "r", "pluginId": "claude", "actionId": "login", "paneId": "" }
     ]
   },
+  "usage_lazy_pct": [
+    { "lazyPct": null, "want": null },
+    { "lazyPct": 90, "want": 90 },
+    { "lazyPct": 100, "want": 100 },
+    { "lazyPct": 50, "want": 50 },
+    { "lazyPct": 49, "want": null },
+    { "lazyPct": 101, "want": null },
+    { "lazyPct": 85.5, "want": null },
+    { "lazyPct": "90", "want": null }
+  ],
+  "usage_links": [
+    { "link": "https://cursor.com/dashboard", "ok": true },
+    { "link": "http://cursor.com/dashboard", "ok": false },
+    { "link": "https://", "ok": false },
+    { "link": "https://example.com/a b", "ok": false },
+    { "link": "https://example.com/\"><script>", "ok": false },
+    { "link": "javascript:alert(1)", "ok": false }
+  ],
   "usage_alerts": [
     { "alerts": null, "want": null },
     { "alerts": [], "want": [] },

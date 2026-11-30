@@ -24,6 +24,14 @@
       }
     },
     {
+      "name": "an API-key login: today's tokens and cost from the agent's telemetry",
+      "frame": {
+        "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "metered", "windows": [],
+        "metered": { "tokens": 184220, "costUsd": 3.1207, "estimate": true, "period": "today" },
+        "source": "otlp", "observedAt": 1791890000002
+      }
+    },
+    {
       "name": "nothing reported yet",
       "frame": { "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "plan", "windows": [], "source": "statusline", "observedAt": 1 }
     }
@@ -36,11 +44,15 @@
     { "name": "an unknown mode", "frame": { "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "free", "windows": [], "source": "statusline", "observedAt": 1 } },
     { "name": "a plugin id with a slash", "frame": { "t": "usage", "plugin": "cl/aude", "accountKey": "m:0123456789abcdef", "mode": "plan", "windows": [], "source": "statusline", "observedAt": 1 } },
     { "name": "nine windows", "frame": { "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "plan", "windows": [{ "id": "a", "usedPct": 1.0 }, { "id": "b", "usedPct": 1.0 }, { "id": "c", "usedPct": 1.0 }, { "id": "d", "usedPct": 1.0 }, { "id": "e", "usedPct": 1.0 }, { "id": "f", "usedPct": 1.0 }, { "id": "g", "usedPct": 1.0 }, { "id": "h", "usedPct": 1.0 }, { "id": "i", "usedPct": 1.0 }], "source": "statusline", "observedAt": 1 } },
+    { "name": "a metered total that is not an estimate", "frame": { "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "metered", "windows": [], "metered": { "tokens": 1, "costUsd": 0.01, "estimate": false, "period": "today" }, "source": "otlp", "observedAt": 1 } },
+    { "name": "a metered total over an unknown period", "frame": { "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "metered", "windows": [], "metered": { "tokens": 1, "costUsd": 0.01, "estimate": true, "period": "forever" }, "source": "otlp", "observedAt": 1 } },
+    { "name": "a negative cost", "frame": { "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "metered", "windows": [], "metered": { "tokens": 1, "costUsd": -1.0, "estimate": true, "period": "today" }, "source": "otlp", "observedAt": 1 } },
+    { "name": "fractional tokens", "frame": { "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "metered", "windows": [], "metered": { "tokens": 1.5, "costUsd": 0.0, "estimate": true, "period": "today" }, "source": "otlp", "observedAt": 1 } },
     { "name": "a pane id that is a path", "frame": { "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "plan", "windows": [], "context": { "paneId": "../x", "usedPct": 1.0 }, "source": "statusline", "observedAt": 1 } }
   ],
   "stripped": {
     "name": "fields the record does not have are not passed on",
-    "frame": { "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "plan", "windows": [{ "id": "5h", "usedPct": 1.0, "label": "x" }], "source": "statusline", "observedAt": 1, "email": "x", "raw": { "a": 1 } },
-    "clean": { "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "plan", "windows": [{ "id": "5h", "usedPct": 1.0 }], "source": "statusline", "observedAt": 1 }
+    "frame": { "t": "usage", "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "plan", "windows": [{ "id": "5h", "usedPct": 1.0, "label": "x" }], "metered": { "tokens": 2, "costUsd": 0.5, "estimate": true, "period": "today", "key": "x" }, "source": "statusline", "observedAt": 1, "email": "x", "raw": { "a": 1 } },
+    "clean": { "plugin": "claude", "accountKey": "m:0123456789abcdef", "mode": "plan", "windows": [{ "id": "5h", "usedPct": 1.0 }], "metered": { "tokens": 2, "costUsd": 0.5, "estimate": true, "period": "today" }, "source": "statusline", "observedAt": 1 }
   }
 }

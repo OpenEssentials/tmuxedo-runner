@@ -6,6 +6,10 @@
 //! Stop, and the runner reports working → blocked → done with prompt ids
 //! and durable, monotonic events.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, FakeGateway, H};
@@ -53,10 +57,7 @@ async fn fake_claude_full_cycle_through_hooks() {
     std::fs::write(real.join("claude"), FAKE_CLAUDE).unwrap();
     std::fs::set_permissions(real.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
     // Panes inherit the runner's PATH behind the shim.
-    std::env::set_var(
-        "PATH",
-        format!("{}:{}", real.display(), std::env::var("PATH").unwrap_or_default()),
-    );
+    common::prepend_path(&real);
 
     let holder = start_holder(dir.path());
     let gw = FakeGateway::start().await;
@@ -151,5 +152,5 @@ async fn fake_claude_full_cycle_through_hooks() {
     assert_eq!(p["pane"]["agent_session"]["value"], "fake-session-1");
 
     c.close(4003).await;
-    let _ = tokio::time::timeout(S, task).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
 }

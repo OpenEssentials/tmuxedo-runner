@@ -25,7 +25,7 @@
 //! to each CLI whose `[multi_agent]` says it writes helpers: Claude Code
 //! gets `agents/<name>.md` in the generated plugin, Codex gets
 //! `-c agents.<name>.description` and, with a model, a role config file;
-//! Cursor gets none. A role's text is never put into a shell line or a flag
+//! Cursor gets `agents/<name>.md` in a `--plugin-dir` of its own. A role's text is never put into a shell line or a flag
 //! position; names are cut to `a-z 0-9 -` (crate::role_launch); a role and
 //! a sub-agent item with the same name: the role wins. Built-in roles
 //! nobody copied are not offered.
@@ -34,8 +34,8 @@
 //! one is started through `tmuxedo secret exec --mcp <plugin>/<server>`, so
 //! the value goes from the runner to that process and into no file.
 
+use crate::platform::fs::{DirBuilderExt, OpenOptionsExt};
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -49,14 +49,22 @@ use crate::log;
 pub use crate::mcp_pin::{package_pin, PackagePin};
 use crate::plugin::manifest::{MultiAgentSection, RoleFieldSupport};
 use crate::plugin::{sh_quote, toml_str};
-use crate::role_launch::{claude_tools_for_access, helper_name, model_for, safe_model};
+use crate::role_launch::{
+    claude_tools_for_access, helper_name, model_for, safe_model, CLAUDE_PLUGIN, ROLE_LAYER_PLUGIN,
+};
 
 /// Part of every hash: raise it when a builder's output changes.
-pub const BUILDER: u32 = 4;
+pub const BUILDER: u32 = 5;
 pub const INDEX: &str = "index.json";
 /// Where `secret exec` finds the runner; a pane has it set.
 pub const SOCKET_ENV: &str = "TMUXEDO_SOCKET_PATH";
+/// The scope's launch arguments: `argv.sh` (sourced by the `sh` shim) on
+/// Unix, `argv.json` (read by `tmuxedo-shim.exe`) on Windows
+/// (docs/design/windows.md §9.3).
+#[cfg(not(windows))]
 pub const ARGV: &str = "argv.sh";
+#[cfg(windows)]
+pub const ARGV: &str = "argv.json";
 pub const REPORT: &str = "report.json";
 /// Instruction text per launch: Codex reads 32 KiB; ours for the others.
 pub const CODEX_INSTRUCTIONS_MAX: usize = 32 * 1024;
@@ -517,6 +525,34 @@ pub fn launch_values_report(plugin: &str, values: &Map<String, Value>) -> (Vec<S
     (out, problem, dropped)
 }
 
+/// The Live tools add-on's server name (crate::live_mcp).
+pub const LIVE_SERVER: &str = "tmuxedo-live";
+
+fn live_on(ctx: &Ctx) -> bool {
+    ctx.host.is_some_and(|h| h.live_tools)
+}
+
+/// The Live tools' MCP server: the runner itself (`cli live-mcp`).
+fn live_server(b: &mut Built, plugin: &str, ctx: &Ctx) -> Option<(String, Vec<String>)> {
+    if !live_on(ctx) {
+        return None;
+    }
+    let row = |status: &str, reason: &str| json!({ "kind": "addon", "name": "live-tools", "status": status, "reason": reason });
+    match plugin {
+        "claude" | "codex" => {
+            b.report.push(row("built", ""));
+            Some((
+                ctx.exe.to_string_lossy().into_owned(),
+                vec!["cli".into(), "live-mcp".into()],
+            ))
+        }
+        _ => {
+            b.report.push(row("skipped", "Not available for this agent yet"));
+            None
+        }
+    }
+}
+
 fn build_claude(b: &mut Built, items: &[&PluginSetItem], helpers: &Helpers, ctx: &Ctx, dir: &Path) {
     let of = |kind: &'static str| items.iter().copied().filter(move |i| i.kind == kind);
     let at = |rel: &str| dir.join(rel).to_string_lossy().into_owned();
@@ -535,6 +571,11 @@ fn build_claude(b: &mut Built, items: &[&PluginSetItem], helpers: &Helpers, ctx:
             }
             Err(e) => b.skipped(i, &e),
         }
+    }
+    if let Some((command, args)) = live_server(b, "claude", ctx) {
+        servers
+            .entry(LIVE_SERVER)
+            .or_insert_with(|| json!({ "command": command, "args": args }));
     }
     if !servers.is_empty() {
         let doc = json!({ "mcpServers": servers });
@@ -572,14 +613,7 @@ fn build_claude(b: &mut Built, items: &[&PluginSetItem], helpers: &Helpers, ctx:
         b.built(i);
     }
     if b.files.len() > before {
-        let manifest = json!({
-            "name": "tmuxedo-items",
-            "version": "1.0.0",
-            "description": "Skills, sub-agents and commands from your tmuxedo settings.",
-        });
-        let body = serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n";
-        b.files.insert("plugin/.claude-plugin/plugin.json".into(), body);
-        b.flag("--plugin-dir", at("plugin"));
+        helpers_plugin(b, ".claude-plugin", helpers, dir);
     }
     let mut doc = String::new();
     for i in of("instructions") {
@@ -644,6 +678,14 @@ fn build_codex(b: &mut Built, items: &[&PluginSetItem], helpers: &Helpers, ctx: 
         }
         b.built(i);
     }
+    if let Some((command, args)) = live_server(b, "codex", ctx) {
+        let key = format!("mcp_servers.{LIVE_SERVER}");
+        b.flag("-c", format!("{key}.command={}", toml_str(&command)));
+        b.flag("-c", format!("{key}.args={}", toml_list(&args)));
+        // Codex passes a server only a few variables: the socket, and the pane for the audit.
+        let vars = [SOCKET_ENV.to_string(), "TMUXEDO_PANE_ID".to_string()];
+        b.flag("-c", format!("{key}.env_vars={}", toml_list(&vars)));
+    }
     let own = ctx.skill_text.unwrap_or_default().trim_end();
     let mut doc = own.to_string();
     for i in of("instructions") {
@@ -684,11 +726,31 @@ fn build_codex(b: &mut Built, items: &[&PluginSetItem], helpers: &Helpers, ctx: 
 pub struct Helpers<'a> {
     pub roles: &'a [&'a RoleSetEntry],
     pub multi_agent: Option<&'a MultiAgentSection>,
+    /// A pane started as a role: its delegates are written even when they
+    /// are built-ins, into a plugin of their own beside the scope's.
+    pub role_layer: bool,
+}
+
+/// The generated plugin's manifest and the argument that loads it.
+fn helpers_plugin(b: &mut Built, manifest_dir: &str, helpers: &Helpers, dir: &Path) {
+    let name = if helpers.role_layer {
+        ROLE_LAYER_PLUGIN
+    } else {
+        CLAUDE_PLUGIN
+    };
+    let manifest = json!({
+        "name": name,
+        "version": "1.0.0",
+        "description": "Skills, sub-agents and commands from your tmuxedo settings.",
+    });
+    let body = serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n";
+    b.files.insert(format!("plugin/{manifest_dir}/plugin.json"), body);
+    b.flag("--plugin-dir", dir.join("plugin").to_string_lossy().into_owned());
 }
 
 /// Which of the role's parts the plugin's helper format does not carry
 /// (they are the parent pane's), by field name.
-fn not_carried(plugin: &str, e: &RoleSetEntry, ma: &MultiAgentSection) -> Vec<&'static str> {
+fn not_carried(plugin: &str, e: &RoleSetEntry, ma: &MultiAgentSection, offered: &[&RoleSetEntry]) -> Vec<&'static str> {
     let r = &e.role;
     let has = |f: &str| match f {
         "instructions" => !r.instructions.trim().is_empty(),
@@ -714,6 +776,18 @@ fn not_carried(plugin: &str, e: &RoleSetEntry, ma: &MultiAgentSection) -> Vec<&'
         // Helpers share the parent's process: secrets only through MCP servers (D-28).
         out.push("secrets");
     }
+    // Only Codex's helpers may start helpers, and only those it was told of.
+    let reachable = plugin == "codex"
+        && r.delegates
+            .iter()
+            .all(|d| offered.iter().any(|o| !o.builtin && &o.role.id == d));
+    if !r.delegates.is_empty() && !reachable {
+        out.push("delegates");
+    }
+    // Caps belong to the agent that starts helpers: a pane started as this role.
+    if r.max_subagents.is_some() || r.max_depth.is_some() {
+        out.push("limits");
+    }
     out
 }
 
@@ -732,7 +806,7 @@ fn role_note(b: &mut Built, e: &RoleSetEntry, name: &str, status: &str, reason: 
 /// names written. Roles go in id order and the first keeps a name.
 fn build_roles(b: &mut Built, plugin: &str, h: &Helpers, dir: &Path) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = BTreeSet::new();
-    let mut roles: Vec<&RoleSetEntry> = h.roles.iter().copied().filter(|e| !e.builtin).collect();
+    let mut roles: Vec<&RoleSetEntry> = h.roles.iter().copied().filter(|e| h.role_layer || !e.builtin).collect();
     roles.sort_by(|a, b| a.role.id.cmp(&b.role.id));
     for e in roles {
         let r = &e.role;
@@ -764,7 +838,7 @@ fn build_roles(b: &mut Built, plugin: &str, h: &Helpers, dir: &Path) -> BTreeSet
             r.purpose.clone()
         };
         let model = model_for(r, plugin).and_then(safe_model).map(str::to_string);
-        let missing = not_carried(plugin, e, ma);
+        let missing = not_carried(plugin, e, ma, h.roles);
         match plugin {
             "claude" => {
                 let tools = if r.tools_allow.is_empty() {
@@ -790,6 +864,16 @@ fn build_roles(b: &mut Built, plugin: &str, h: &Helpers, dir: &Path) -> BTreeSet
                     let at = dir.join(&rel).to_string_lossy().into_owned();
                     b.flag("-c", format!("{key}.config_file={}", toml_str(&at)));
                 }
+            }
+            "cursor" => {
+                let head = front_matter(&[("name", Some(name.clone())), ("description", Some(description))]);
+                // A boolean, so not through front_matter, which writes strings.
+                let head = match (r.access == "read-only", head.strip_suffix("---\n\n")) {
+                    (true, Some(open)) => format!("{open}readonly: true\n---\n\n"),
+                    _ => head,
+                };
+                let body = format!("{head}{}", r.instructions);
+                b.files.insert(format!("plugin/agents/{name}.md"), body);
             }
             _ => {
                 role_note(b, e, &name, "skipped", "this agent has no builder for helpers yet", &[]);
@@ -825,7 +909,11 @@ pub fn build_scope(
             for i in items.iter().filter(|i| i.kind != tmuxedo_protocol::addon::KIND) {
                 b.skipped(i, "this agent has no layer for it yet");
             }
-            build_roles(&mut b, plugin, helpers, dir);
+            live_server(&mut b, plugin, ctx);
+            let names = build_roles(&mut b, plugin, helpers, dir);
+            if plugin == "cursor" && !names.is_empty() {
+                helpers_plugin(&mut b, ".cursor-plugin", helpers, dir);
+            }
         }
     }
     let (args, problem, dropped) = launch_values_report(plugin, &entry.values);
@@ -855,7 +943,7 @@ pub fn scope_hash_with(plugin: &str, set: &PluginSet, entry: &PluginSetEntry, he
     let mut roles: Vec<String> = helpers
         .roles
         .iter()
-        .filter(|e| !e.builtin)
+        .filter(|e| helpers.role_layer || !e.builtin)
         .map(|e| e.role.canonical())
         .collect();
     roles.sort();
@@ -870,6 +958,12 @@ pub fn scope_hash_with(plugin: &str, set: &PluginSet, entry: &PluginSetEntry, he
     if !roles.is_empty() {
         doc["roles"] = json!(roles);
         doc["multiAgent"] = json!(helpers.multi_agent);
+    }
+    if helpers.role_layer {
+        doc["roleLayer"] = json!(true);
+    }
+    if live_on(ctx) {
+        doc["liveTools"] = json!(true);
     }
     hex::encode(&Sha256::digest(doc.to_string().as_bytes())[..12])
 }
@@ -908,9 +1002,34 @@ pub fn argv_script(b: &Built, exe: &Path, dir: &Path) -> String {
     crate::addon_gen::prelude(b, exe, dir) + &argv_line(&b.argv)
 }
 
+/// `argv.json` (Windows): what `argv.sh` says, as data. Secrets stay names:
+/// the shim asks for them at launch through `addon-env.json`.
+pub fn argv_json(b: &Built, dir: &Path) -> String {
+    let doc = tmuxedo_shim::ArgvFile {
+        v: tmuxedo_shim::VERSION,
+        env: b.env.clone(),
+        addon_env: (!b.secret_env.is_empty()).then(|| dir.join(crate::addon_gen::ADDON_ENV)),
+        hook_settings: b
+            .hook_settings
+            .as_ref()
+            .map(|f| dir.join(f).to_string_lossy().into_owned()),
+        argv: b.argv.clone(),
+    };
+    serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n"
+}
+
+/// The scope's [`ARGV`] file.
+fn argv_file(b: &Built, exe: &Path, dir: &Path) -> String {
+    if cfg!(windows) {
+        argv_json(b, dir)
+    } else {
+        argv_script(b, exe, dir)
+    }
+}
+
 /// Write one scope under `root`; returns its directory name, or None when
 /// the scope gives the plugin nothing.
-fn write_scope(
+pub(crate) fn write_scope(
     root: &Path,
     plugin: &str,
     set: &PluginSet,
@@ -936,7 +1055,7 @@ fn write_scope(
     if let Some(body) = crate::addon_gen::addon_env_file(plugin, &built) {
         write_file(&tmp.join(crate::addon_gen::ADDON_ENV), &body)?;
     }
-    write_file(&tmp.join(ARGV), &argv_script(&built, ctx.exe, &dir))?;
+    write_file(&tmp.join(ARGV), &argv_file(&built, ctx.exe, &dir))?;
     let report = json!({ "v": 1, "plugin": plugin, "items": built.report });
     let report = serde_json::to_string_pretty(&report).unwrap_or_default() + "\n";
     write_file(&tmp.join(REPORT), &report)?;
@@ -985,8 +1104,9 @@ pub fn rebuild_with(
         let helpers = Helpers {
             roles: &offered,
             multi_agent,
+            role_layer: false,
         };
-        let hash = match (scope.get(plugin), offered.is_empty()) {
+        let hash = match (scope.get(plugin), offered.is_empty() && !live_on(ctx)) {
             (Some(entry), _) => write_scope(&root, plugin, set, entry, &helpers, ctx)?,
             (None, false) => write_scope(&root, plugin, set, &empty, &helpers, ctx)?,
             (None, true) => None,
@@ -1012,8 +1132,69 @@ pub fn rebuild_with(
     Ok(true)
 }
 
+/// What [`rebuild_with`] writes for one plugin in one project, without writing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopePreview {
+    pub hash: String,
+    pub dir: PathBuf,
+    /// Relative to `dir`, sorted.
+    pub files: Vec<String>,
+}
+
+/// The directory an agent of `plugin` would start from in `project`, with the
+/// files in it; `None` when the plugin has nothing generated there. The same
+/// decisions as [`rebuild_with`] and [`write_scope`], and no write.
+pub fn preview_scope(
+    state_dir: &Path,
+    plugin: &str,
+    set: &PluginSet,
+    roles: Option<&RoleSet>,
+    multi_agent: Option<&MultiAgentSection>,
+    project: Option<&str>,
+    ctx: &Ctx,
+) -> Option<ScopePreview> {
+    // A project neither lists gets the machine's directory.
+    let project =
+        project.filter(|k| set.projects.contains_key(*k) || roles.is_some_and(|r| r.projects.contains_key(*k)));
+    let scope = project.and_then(|k| set.projects.get(k)).unwrap_or(&set.machine);
+    let offered: Vec<&RoleSetEntry> = roles
+        .map(|r| r.effective(project))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| !e.builtin)
+        .collect();
+    let helpers = Helpers {
+        roles: &offered,
+        multi_agent,
+        role_layer: false,
+    };
+    let empty = PluginSetEntry::default();
+    let entry = match (scope.get(plugin), offered.is_empty() && !live_on(ctx)) {
+        (Some(entry), _) => entry,
+        (None, false) => &empty,
+        (None, true) => return None,
+    };
+    let hash = scope_hash_with(plugin, set, entry, &helpers, ctx);
+    let dir = root(state_dir, plugin).join(&hash);
+    let built = build_scope(plugin, set, entry, &helpers, ctx, &dir);
+    if built.argv.is_empty() && built.report.is_empty() {
+        return None;
+    }
+    let mut files: BTreeSet<String> = built.files.keys().cloned().collect();
+    files.insert(ARGV.to_string());
+    files.insert(REPORT.to_string());
+    if crate::addon_gen::addon_env_file(plugin, &built).is_some() {
+        files.insert(crate::addon_gen::ADDON_ENV.to_string());
+    }
+    Some(ScopePreview {
+        hash,
+        dir,
+        files: files.into_iter().collect(),
+    })
+}
+
 /// Remove directories no scope names that are older than [`KEEP_STALE`].
-fn prune(root: &Path, live: &BTreeSet<String>) {
+pub(crate) fn prune(root: &Path, live: &BTreeSet<String>) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -1091,7 +1272,26 @@ pub fn addon_report(state_dir: &Path) -> Value {
     json!({ "items": items })
 }
 
+/// The line a shim runs before it starts the agent. On Windows there is no
+/// line: the "line" is the [`tmuxedo_shim::SetSource`] the shim's
+/// `<name>.shim.json` carries, as JSON ([`set_source`] reads it back).
+#[cfg(windows)]
+pub fn shim_line(exe: &Path, root: &Path) -> String {
+    let src = tmuxedo_shim::SetSource {
+        exe: exe.to_path_buf(),
+        root: root.to_path_buf(),
+    };
+    serde_json::to_string(&src).unwrap_or_default()
+}
+
+/// The plugin set's source in a Windows "line" ([`shim_line`]); None for a
+/// Unix line.
+pub fn set_source(line: &str) -> Option<tmuxedo_shim::SetSource> {
+    serde_json::from_str(line).ok()
+}
+
 /// The line a shim runs before it starts the agent.
+#[cfg(not(windows))]
 pub fn shim_line(exe: &Path, root: &Path) -> String {
     format!(
         "    tmuxedo_set=$({} cli plugin-gen {} 2>/dev/null) && [ -r \"$tmuxedo_set\" ] && . \"$tmuxedo_set\"\n",
@@ -1132,11 +1332,30 @@ pub fn rebuild_all_with(
     skill_text: impl Fn(&str) -> Option<String>,
     multi_agent: impl Fn(&str) -> Option<MultiAgentSection>,
 ) -> BTreeMap<String, String> {
+    rebuild_all_live(state_dir, set, roles, machine, exe, skill_text, multi_agent, false)
+}
+
+/// As [`rebuild_all_with`]; `live_tools` gives every agent the Live tools
+/// add-on's MCP server (crate::live_mcp).
+#[allow(clippy::too_many_arguments)]
+pub fn rebuild_all_live(
+    state_dir: &Path,
+    set: &PluginSet,
+    roles: Option<&RoleSet>,
+    machine: &str,
+    exe: &Path,
+    skill_text: impl Fn(&str) -> Option<String>,
+    multi_agent: impl Fn(&str) -> Option<MultiAgentSection>,
+    live_tools: bool,
+) -> BTreeMap<String, String> {
     let mut lines = BTreeMap::new();
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
     for plugin in PLUGINS {
         let skill = skill_text(plugin);
-        let host = crate::addon_gen::AgentHost::of(plugin, state_dir, exe, home.as_deref());
+        let host = crate::addon_gen::AgentHost {
+            live_tools,
+            ..crate::addon_gen::AgentHost::of(plugin, state_dir, exe, home.as_deref())
+        };
         let ctx = Ctx {
             exe,
             skill_text: skill.as_deref(),
@@ -1257,5 +1476,62 @@ mod tests {
             (Some("--permission-mode"), Some("skipped"))
         );
         assert!(!r.to_string().contains("bypass"));
+    }
+
+    #[test]
+    fn the_live_tools_add_on_gives_claude_and_codex_the_runner_s_mcp_server() {
+        let set = tmuxedo_protocol::plugin_set::parse_plugin_set(&json!({
+            "v": 1, "items": [], "machine": {}, "projects": {}
+        }))
+        .unwrap();
+        let entry = PluginSetEntry::default();
+        let host = crate::addon_gen::AgentHost {
+            live_tools: true,
+            ..Default::default()
+        };
+        let on = Ctx {
+            exe: Path::new("/x/tmuxedo-runner"),
+            skill_text: None,
+            host: Some(&host),
+        };
+        let off = Ctx { host: None, ..on };
+        let b = build("claude", &set, &entry, &on, Path::new("/g"));
+        let mcp: Value = serde_json::from_str(&b.files["mcp.json"]).unwrap();
+        assert_eq!(
+            mcp["mcpServers"][LIVE_SERVER],
+            json!({"command": "/x/tmuxedo-runner", "args": ["cli", "live-mcp"]})
+        );
+        assert_eq!(b.argv, ["--mcp-config", "/g/mcp.json"]);
+        assert!(b
+            .report
+            .iter()
+            .any(|r| r["name"] == "live-tools" && r["status"] == "built"));
+        let b = build("codex", &set, &entry, &on, Path::new("/g"));
+        assert!(
+            b.argv
+                .contains(&"mcp_servers.tmuxedo-live.command=\"/x/tmuxedo-runner\"".to_string()),
+            "{:?}",
+            b.argv
+        );
+        assert!(b
+            .argv
+            .iter()
+            .any(|a| a.starts_with("mcp_servers.tmuxedo-live.env_vars=")));
+        let b = build("cursor", &set, &entry, &on, Path::new("/g"));
+        assert!(b.argv.is_empty());
+        assert!(b
+            .report
+            .iter()
+            .any(|r| r["name"] == "live-tools" && r["status"] == "skipped"));
+        // Off: nothing, and the scope keeps its directory name.
+        assert!(build("claude", &set, &entry, &off, Path::new("/g")).files.is_empty());
+        assert_ne!(
+            scope_hash("claude", &set, &entry, &on),
+            scope_hash("claude", &set, &entry, &off)
+        );
+        // An empty set still writes a scope while the add-on is on.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(rebuild(dir.path(), "claude", &set, "m", &on).unwrap());
+        assert!(!rebuild(dir.path(), "claude", &set, "m", &off).unwrap());
     }
 }

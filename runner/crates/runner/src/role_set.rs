@@ -69,7 +69,7 @@ mod tests {
         assert!(apply(dir.path(), Some(&Value::Null)).is_none());
         let kept = apply(dir.path(), Some(&set())).unwrap();
         assert_eq!(load(dir.path()).unwrap(), kept);
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::fs::PermissionsExt;
         let mode = std::fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         // Junk keeps the previous set.

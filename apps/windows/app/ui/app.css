@@ -1,0 +1,89 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fafafa; --panel: #fff; --ink: #111; --muted: #666; --line: #ddd; --accent: #111;
+  --warn: #a15c00; --ok: #16a34a; --amber: #f59e0b; --blue: #2563eb; --red: #dc2626;
+  --thumb: #18181b; --thumb-ink: #e4e4e7;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #18181b; --panel: #232327; --ink: #f4f4f5; --muted: #a1a1aa; --line: #3f3f46; --accent: #f4f4f5; --warn: #fbbf24; --thumb: #0b0b0d; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
+h1 { font-size: 16px; margin: 0; }
+h2 { font-size: 20px; margin: 0; }
+.label { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 16px 0 8px; }
+.muted { color: var(--muted); margin: 0; }
+.small { font-size: 12px; }
+.note { margin: 8px 0 0; font-size: 13px; }
+.warn { color: var(--warn); }
+
+.top { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+.who { flex: 1; min-width: 0; }
+.who p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.banner { margin: 0; padding: 8px 20px; font-size: 13px; background: color-mix(in srgb, var(--blue) 10%, transparent); }
+main { padding: 4px 20px 24px; }
+.center { display: grid; gap: 12px; justify-items: center; text-align: center; padding-top: 24px; }
+
+button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+button.ghost { border-color: transparent; }
+button.danger { color: var(--red); }
+button.icon { border: none; font-size: 18px; padding: 6px 8px; }
+button.icon[aria-pressed="true"]#gear { background: color-mix(in srgb, var(--ink) 10%, transparent); }
+.row { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+.dot.connected, .dot.working { background: var(--ok); }
+.dot.connecting { background: var(--amber); }
+.dot.needsYou, .dot.blocked { background: var(--blue); }
+.dot.refused { background: var(--red); }
+.dot.done { background: var(--muted); }
+.top .dot { width: 14px; height: 14px; }
+
+.qr { width: 220px; height: 220px; background: #fff; border-radius: 12px; padding: 8px; }
+.qr svg { width: 100%; height: 100%; }
+.code { font: 600 30px/1 ui-monospace, "Cascadia Mono", monospace; letter-spacing: .2em; margin: 4px 0; }
+
+/* Session cards: a picture of the screen, then status, name and workspace. */
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.card { display: flex; flex-direction: column; padding: 0; overflow: hidden; text-align: left; background: var(--panel); min-height: 136px; }
+.card:hover { border-color: color-mix(in srgb, var(--blue) 60%, var(--line)); }
+.card.blocked { border-color: var(--blue); box-shadow: 0 0 0 1px var(--blue); }
+.thumb { margin: 0; flex: 1; padding: 8px 10px; background: var(--thumb); color: var(--thumb-ink); font: 11px/1.35 "Cascadia Mono", ui-monospace, monospace; white-space: pre; overflow: hidden; min-height: 96px; }
+.foot { display: flex; align-items: center; gap: 6px; padding: 8px 10px; font-size: 12px; }
+.foot .state { font-weight: 600; white-space: nowrap; }
+.foot .where { margin-left: auto; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card.plus { align-items: center; justify-content: center; gap: 4px; border-style: dashed; background: transparent; }
+.card.plus .big { font-size: 32px; line-height: 1; }
+
+/* Settings */
+.tabs { display: flex; gap: 4px; margin: 12px 0 16px; padding: 3px; border-radius: 10px; background: color-mix(in srgb, var(--ink) 6%, transparent); }
+.tabs button { flex: 1; border: none; padding: 6px 8px; }
+.tabs button.on { background: var(--panel); box-shadow: 0 1px 2px rgba(0,0,0,.15); }
+.pane { display: grid; gap: 8px; max-width: 560px; }
+.choice { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: var(--panel); }
+.choice.on { border-color: var(--ok); }
+.choice.off { opacity: .6; }
+.choice button { margin-top: 8px; }
+.grants { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.grants li { display: flex; align-items: center; gap: 8px; font: 12px/1.4 "Cascadia Mono", ui-monospace, monospace; }
+.grants li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.grants li button { font-family: inherit; padding: 2px 8px; }
+.chip { display: inline-block; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--amber) 25%, transparent); color: var(--warn); vertical-align: middle; }
+.switch { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-top: 8px; }
+select { font: inherit; margin-left: 6px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+hr { border: none; border-top: 1px solid var(--line); margin: 12px 0; width: 100%; }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; font-size: 13px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.log { max-height: 240px; overflow: auto; font: 11px/1.35 "Cascadia Mono", ui-monospace, monospace; background: var(--thumb); color: var(--thumb-ink); padding: 8px; border-radius: 8px; white-space: pre-wrap; }
+
+/* The + sheet and the confirm question */
+.overlay { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: grid; place-items: center; padding: 16px; }
+.overlay[hidden] { display: none; }
+.sheet { width: min(380px, 100%); max-height: 90vh; overflow: auto; background: var(--panel); border-radius: 12px; padding: 18px; display: grid; gap: 8px; box-shadow: 0 10px 30px rgba(0,0,0,.3); }
+.sheet .label { margin: 8px 0 0; }
+button.shell { text-align: left; width: 100%; }
+#shells { display: grid; gap: 6px; }

@@ -158,5 +158,10 @@ pub fn secret_reason(rel: &str) -> Option<&'static str> {
     if name.starts_with('.') && name.ends_with("_history") {
         return Some("command history");
     }
+    // Windows adds its own names (docs/design/windows.md §7); the Unix list is unchanged.
+    #[cfg(windows)]
+    if let Some(why) = super::winrules::windows_secret_reason(rel) {
+        return Some(why);
+    }
     None
 }

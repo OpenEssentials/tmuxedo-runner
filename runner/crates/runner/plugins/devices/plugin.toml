@@ -1,0 +1,18 @@
+# The devices live source (docs/design/live-view.md §5), local slice. Built
+# in: embedded in the runner binary, offered when TMUXEDO_LIVE_DEVICES=1.
+# Android emulators and USB phones through adb (pictures, taps, swipes,
+# typing), booted iOS Simulators through simctl (pictures only: on a Mac,
+# window share drives the Simulator's window), and device actions (Home,
+# Back, Open URL, Appearance, Location, Reset permissions, Rotate).
+schema = 1
+id = "devices"
+name = "Devices"
+version = "1.0.0"
+contract = ">=1.0, <2"
+publisher = "tmuxedo"
+kind = "live-source"
+description = "Watch and drive Android emulators, USB phones and iOS Simulators on this machine."
+capabilities = ["live.capture", "live.input", "live.devices"]
+
+[live]
+kinds = ["emulator", "usb", "simulator"]

@@ -34,6 +34,9 @@ pub struct Wire {
     /// The usage alert levels on per plugin (`settings.usage.alerts`); a
     /// plugin not here has all of them. Kept in `<state>/usage-alert-levels.json`.
     pub usage_alert_levels: BTreeMap<String, Vec<u8>>,
+    /// The restart-time lazy resume threshold per plugin (`settings.usage.lazyPct`);
+    /// a plugin not here has the default. Kept in `<state>/usage-lazy-pct.json`.
+    pub usage_lazy_pct: BTreeMap<String, u8>,
     /// A hosted machine (the provisioner sets TMUXEDO_CONFIG_SOURCE).
     pub hosted: bool,
 }
@@ -62,6 +65,8 @@ pub struct ConfigPlugins {
     pub usage: BTreeMap<String, bool>,
     /// Usage alert levels per plugin, only where web said (absent = all on).
     pub usage_alerts: BTreeMap<String, Vec<u8>>,
+    /// Lazy resume thresholds per plugin, only where web said (absent = the default).
+    pub usage_lazy_pct: BTreeMap<String, u8>,
 }
 
 pub fn read_config_plugins(plugins: Option<&Value>) -> Option<ConfigPlugins> {
@@ -72,6 +77,7 @@ pub fn read_config_plugins(plugins: Option<&Value>) -> Option<ConfigPlugins> {
         keystroke: BTreeMap::new(),
         usage: BTreeMap::new(),
         usage_alerts: BTreeMap::new(),
+        usage_lazy_pct: BTreeMap::new(),
     };
     for (id, c) in list {
         if id == LEGACY_PLUGIN {
@@ -82,6 +88,9 @@ pub fn read_config_plugins(plugins: Option<&Value>) -> Option<ConfigPlugins> {
         }
         if let Some(l) = c.usage_alerts.clone() {
             out.usage_alerts.insert(id.clone(), l);
+        }
+        if let Some(p) = c.usage_lazy_pct {
+            out.usage_lazy_pct.insert(id.clone(), p);
         }
         if let Some(on) = c.keystroke {
             out.keystroke.insert(id.clone(), on);
@@ -138,6 +147,33 @@ pub fn save_usage_alert_levels(state_dir: &std::path::Path, l: &BTreeMap<String,
     }
 }
 
+/// Web's last lazy resume thresholds (`<state>/usage-lazy-pct.json`, `{"claude": 90}`);
+/// a value out of range is dropped (the default applies).
+pub fn load_usage_lazy_pct(state_dir: &std::path::Path) -> BTreeMap<String, u8> {
+    let raw: BTreeMap<String, Value> = std::fs::read(state_dir.join("usage-lazy-pct.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    raw.into_iter()
+        .filter_map(|(k, v)| Some((k, tmuxedo_protocol::usage::parse_lazy_pct(&v)?)))
+        .collect()
+}
+
+pub fn save_usage_lazy_pct(state_dir: &std::path::Path, l: &BTreeMap<String, u8>) {
+    if let Ok(b) = serde_json::to_vec_pretty(l) {
+        let _ = crate::config::write_private(&state_dir.join("usage-lazy-pct.json"), &b);
+    }
+}
+
+/// The lazy resume threshold for `plugin`, in percent.
+pub fn lazy_pct(l: &BTreeMap<String, u8>, plugin: &str) -> f64 {
+    f64::from(
+        l.get(plugin)
+            .copied()
+            .unwrap_or(tmuxedo_protocol::usage::USAGE_LAZY_PCT_DEFAULT),
+    )
+}
+
 /// The usage alert levels on for `plugin`.
 pub fn alert_levels(l: &BTreeMap<String, Vec<u8>>, plugin: &str) -> Vec<u8> {
     l.get(plugin)
@@ -171,6 +207,20 @@ impl Daemon {
                     agent_version: self.wire.agent_versions.get(&m.id).cloned().flatten(),
                     auth,
                     reason: None,
+                    multi_agent: m.multi_agent.as_ref().map(|s| s.wire()),
+                    chat: m
+                        .chat
+                        .as_ref()
+                        .filter(|c| {
+                            let have = self.wire.agent_versions.get(&m.id).cloned().flatten();
+                            !crate::chat::agent_too_old(have.as_deref(), &c.min_agent)
+                        })
+                        .map(|_| true),
+                    usage_link: m
+                        .usage
+                        .as_ref()
+                        .and_then(|u| u.link.clone())
+                        .filter(|l| tmuxedo_protocol::plugins::usage_link_ok(l)),
                 }
             })
             .collect()

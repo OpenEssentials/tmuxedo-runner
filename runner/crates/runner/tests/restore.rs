@@ -8,6 +8,10 @@
 //!    allows, a `resumed` event is sent; a pane whose cwd is gone gets a shell
 //!    and a `resume_refused` event; opt-in pane history is replayed.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{FakeGateway, H, TOKEN};
@@ -36,7 +40,7 @@ fn holder(sock: &Path, log: &Path) -> Killer {
         .stderr(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap();
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while std::os::unix::net::UnixStream::connect(sock).is_err() {
         assert!(Instant::now() < until, "holder did not start");
         std::thread::sleep(Duration::from_millis(50));
@@ -64,7 +68,7 @@ async fn runner_and_holder_restarts_restore_topology_resume_and_history() {
     std::fs::create_dir_all(a.join(".git")).unwrap();
     std::fs::write(
         real.join("claude"),
-        "#!/bin/sh\necho \"RESUMED-ARGS: $*\"\nexec sleep 600\n",
+        "#!/bin/sh\necho \"RESUMED-ARGS: $* :END-ARGS\"\nexec sleep 600\n",
     )
     .unwrap();
     std::fs::set_permissions(real.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -175,7 +179,9 @@ async fn runner_and_holder_restarts_restore_topology_resume_and_history() {
     assert!(refused["data"]["reason"].as_str().unwrap().contains("no longer exists"));
     assert!(refused["seq"].as_u64().unwrap() != resumed["seq"].as_u64().unwrap());
     let h = H::attach_to(&rsock).await;
-    let text = h.wait_text("w2:p1", "RESUMED-ARGS").await;
+    // The end of the echoed line: its multi-line --append-system-prompt comes before
+    // --resume, so "RESUMED-ARGS" can be on screen before the rest is.
+    let text = h.wait_text("w2:p1", ":END-ARGS").await;
     assert!(text.contains("--resume S1"), "{text}");
     assert!(text.contains("--settings"), "resumed through the hook shim: {text}");
     h.wait_alive("w3:p1").await;

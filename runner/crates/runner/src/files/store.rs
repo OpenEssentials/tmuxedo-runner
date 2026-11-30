@@ -17,12 +17,12 @@
 use super::{set_mode, statvfs, valid_project_key, Limits};
 use crate::api::{err, ApiErr};
 use crate::jail;
+use crate::platform::fs::{FileExt, OpenOptionsExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tmuxedo_protocol::files::{
@@ -126,7 +126,7 @@ fn now_ms() -> u64 {
 }
 
 fn io(e: std::io::Error) -> ApiErr {
-    if e.raw_os_error() == Some(libc::ENOSPC) || e.raw_os_error() == Some(libc::EDQUOT) {
+    if e.raw_os_error() == Some(libc::ENOSPC) || e.raw_os_error() == Some(crate::platform::fs::EDQUOT) {
         return err("insufficient_storage", "The machine's disk is full.");
     }
     err("io_error", e.to_string())
@@ -336,7 +336,7 @@ impl Store {
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(crate::platform::fs::O_NOFOLLOW)
             .open(&tmp)
             .map_err(io)?;
         f.write_all(&serde_json::to_vec(st).expect("serialisable"))
@@ -417,7 +417,7 @@ impl Store {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(crate::platform::fs::O_NOFOLLOW)
             .open(dir.join("data"))
             .map_err(io)?;
         data.set_len(size).map_err(io)?;
@@ -582,7 +582,7 @@ impl Store {
             match std::fs::OpenOptions::new()
                 .write(true)
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(crate::platform::fs::O_NOFOLLOW)
                 .open(dir.join("data"))
             {
                 Ok(file) => u.file = Some(file),
@@ -731,7 +731,7 @@ impl Store {
         let data_path = dir.join("data");
         let mut f = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(crate::platform::fs::O_NOFOLLOW)
             .open(&data_path)
             .map_err(io)?;
         let mut h = Sha256::new();
@@ -925,7 +925,7 @@ impl Store {
         let (d, _, name) = self.target(p)?;
         let f = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .custom_flags(crate::platform::fs::O_NOFOLLOW | crate::platform::fs::O_NONBLOCK)
             .open(d.join(&name))
             .map_err(|e| match e.raw_os_error() {
                 Some(libc::ELOOP) => err("file_refused", "That is a link; files never follow links."),
@@ -973,7 +973,9 @@ impl Store {
     /// `files.share {path, project, note?, allowed: [dirs], pane_id?}`: copy a
     /// file into the outbox for the person to download. `allowed` (set by the
     /// daemon, never the caller) are the folders a file may come from: the
-    /// pane's work folder (its repository) and the files root.
+    /// pane's work folder (its repository) and the files root (left out with
+    /// `no_files_root: true`). `max_size` lowers the size limit (a task's
+    /// artifacts: what is left of `max_artifact_bytes`).
     pub fn share(&mut self, p: &Value) -> R {
         let project = p["project"]
             .as_str()
@@ -997,10 +999,15 @@ impl Store {
             })
             .unwrap_or_default();
         let files_root = roots.len();
-        roots.extend(jail::Root::open_trusted(&self.root).ok());
-        let limits = jail::Limits {
-            max_size: Some(self.limits.max_file),
+        // A task's artifacts come from its folder only (`no_files_root`), and up to what is left of its cap (`max_size`).
+        if p["no_files_root"].as_bool() != Some(true) {
+            roots.extend(jail::Root::open_trusted(&self.root).ok());
+        }
+        let cap = match p["max_size"].as_u64() {
+            Some(m) => m.min(self.limits.max_file),
+            None => self.limits.max_file,
         };
+        let limits = jail::Limits { max_size: Some(cap) };
         let (which, opened) = jail::open_absolute(&roots, src, limits).map_err(|r| match r {
             jail::Refusal::Secret(why) => err(
                 "file_refused",
@@ -1048,15 +1055,25 @@ impl Store {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(crate::platform::fs::O_NOFOLLOW)
             .open(&dest)
             .map_err(io)?;
         let mut h = Sha256::new();
         let mut buf = vec![0u8; 1024 * 1024];
+        let mut copied: u64 = 0;
         loop {
             let k = f.read(&mut buf).map_err(io)?;
             if k == 0 {
                 break;
+            }
+            // A file that grew past the limit while being copied is refused, not cut.
+            copied += k as u64;
+            if copied > cap {
+                let _ = std::fs::remove_file(&dest);
+                return Err(err(
+                    "file_too_large",
+                    "The file grew past the size limit while it was copied.",
+                ));
             }
             h.update(&buf[..k]);
             if let Err(e) = out.write_all(&buf[..k]) {
@@ -1070,7 +1087,7 @@ impl Store {
             .as_str()
             .map(|s| s.chars().filter(|c| !c.is_control()).take(500).collect());
         let side = json!({
-            "source": "agent", "at": crate::util::iso(now_ms()), "sha256": sha, "size": m.len(), "pinned": false,
+            "source": "agent", "at": crate::util::iso(now_ms()), "sha256": sha, "size": copied, "pinned": false,
             "note": note, "from": real.display().to_string(), "paneId": p["pane_id"],
         });
         let _ = write_sidecar(&outbox, &name, &side);
@@ -1078,10 +1095,10 @@ impl Store {
         self.notes.push(Note {
             pane_id: p["pane_id"].as_str().unwrap_or("").to_string(),
             kind: "file_shared",
-            data: json!({ "project": project, "name": name, "path": dest.display().to_string(), "size": m.len(), "sha256": sha, "note": note }),
+            data: json!({ "project": project, "name": name, "path": dest.display().to_string(), "size": copied, "sha256": sha, "note": note }),
         });
         Ok(
-            json!({ "type": "files_shared", "project": project, "name": name, "path": dest.display().to_string(), "size": m.len(), "sha256": sha }),
+            json!({ "type": "files_shared", "project": project, "name": name, "path": dest.display().to_string(), "size": copied, "sha256": sha }),
         )
     }
 
@@ -1224,7 +1241,7 @@ fn write_sidecar(dir: &Path, name: &str, v: &Value) -> std::io::Result<()> {
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(crate::platform::fs::O_NOFOLLOW)
         .open(&tmp)?;
     f.write_all(&serde_json::to_vec_pretty(v).expect("json"))?;
     std::fs::rename(tmp, meta.join(format!("{name}.json")))
@@ -1234,7 +1251,7 @@ fn write_sidecar(dir: &Path, name: &str, v: &Value) -> std::io::Result<()> {
 fn set_provenance_xattr(path: &Path, side: &Value) {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::fs::OsStrExt;
         let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return;
         };

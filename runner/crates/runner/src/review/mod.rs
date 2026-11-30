@@ -252,6 +252,27 @@ pub(crate) async fn repo_top(cwd: &Path, guard: &jail::Guard) -> Result<PathBuf,
                 "This folder's repository belongs to another user, so git won't read it.",
             ));
         }
+        // Only git saying so means there is no repository here. A git that never got to answer
+        // — killed by a signal, so with no exit code, which is what the out-of-memory killer
+        // leaves behind on a loaded machine — used to be reported as "not a git repository",
+        // which sends the reader to look at the folder instead of at the machine.
+        if o.code.is_none() {
+            return Err(err(
+                "git_failed",
+                "git was stopped before it could answer: this machine may be out of memory.",
+            ));
+        }
+        if !o.stderr.contains("not a git repository") {
+            let why = o.stderr.lines().next().unwrap_or_default().trim();
+            return Err(err(
+                "git_failed",
+                if why.is_empty() {
+                    "git could not read this folder.".to_string()
+                } else {
+                    format!("git could not read this folder: {why}")
+                },
+            ));
+        }
         return Err(err(
             "not_a_repo",
             "This folder isn't a git repository: changes need git.",

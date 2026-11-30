@@ -1,0 +1,44 @@
+# The Tauri 2 shell of the Windows app (docs/design/windows.md §11, §20): tray, pairing,
+# dashboard, settings, toasts. Outside the core's workspace: Tauri's Windows build needs a Windows host (its
+# resource compiler), so the core is what Linux CI checks. See windows.md §20.
+[package]
+name = "tmuxedo-windows"
+description = "tmuxedo for Windows"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+rust-version = "1.85"
+
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tmuxedo-windows-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+[target.'cfg(windows)'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# Toasts, Windows Hello (WinRT) and the folder picker: the same `windows` version Tauri already builds with.
+windows = { version = "0.62", features = [
+  "Foundation",
+  "Data_Xml_Dom",
+  "UI_Notifications",
+  "Security_Credentials_UI",
+  "Win32_Foundation",
+  "Win32_System_WinRT",
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+] }
+windows-future = "0.3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true

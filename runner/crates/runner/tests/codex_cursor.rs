@@ -14,6 +14,10 @@
 //!   user opts in, then a stale decision is refused and a fresh one sends
 //!   exactly `y`.
 
+// Unix: this suite drives the runner through Unix sockets, `sh` scripts and
+// file modes; the Windows runner is checked by the unit tests that build there.
+#![cfg(unix)]
+
 mod common;
 
 use common::{options, start_holder, Conn, FakeGateway, H};
@@ -134,10 +138,7 @@ fn real_bin() -> &'static Path {
                 }
             }
         }
-        std::env::set_var(
-            "PATH",
-            format!("{}:{}", d.display(), std::env::var("PATH").unwrap_or_default()),
-        );
+        common::prepend_path(&d);
         d
     })
 }
@@ -191,6 +192,8 @@ async fn codex_through_hooks_release_on_typing_login_health_and_device_code() {
     let codex = plugin(&r.hello, "codex");
     assert_eq!(codex["state"], "enabled");
     assert_eq!(codex["agentVersion"], "0.160.0");
+    // Its CLI is new enough for chat (`chat.min_agent`), so "New session" offers it.
+    assert_eq!(codex["chat"], true, "{codex}");
     assert_eq!(codex["auth"]["state"], "missing", "{codex}");
     assert_eq!(plugin(&r.hello, "cursor")["agentVersion"], "2026.10.01-e373342");
 
@@ -389,7 +392,7 @@ fn holder(sock: &Path, log: &Path) -> Killer {
         .stderr(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap();
-    let until = Instant::now() + S;
+    let until = Instant::now() + common::patience(S);
     while std::os::unix::net::UnixStream::connect(sock).is_err() {
         assert!(Instant::now() < until, "holder did not start");
         std::thread::sleep(Duration::from_millis(50));

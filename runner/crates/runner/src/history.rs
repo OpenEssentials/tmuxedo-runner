@@ -151,8 +151,7 @@ impl Store {
         let _ = std::fs::create_dir_all(dir);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            let _ = crate::platform::set_mode(dir, 0o700);
         }
         let path = dir.join(file_name(&policy.key));
         if !path.exists() {
@@ -161,7 +160,7 @@ impl Store {
             o.write(true).create(true).truncate(false);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::OpenOptionsExt;
+                use crate::platform::fs::OpenOptionsExt;
                 o.mode(0o600);
             }
             let _ = o.open(&path);

@@ -339,6 +339,8 @@ pub enum Data {
     Machine(MachineData),
     Agents(Vec<AgentRow>),
     Needs(Vec<NeedRow>),
+    /// A plugin's widget (`widget.v1`).
+    Plugin(PluginView),
     /// The local socket did not answer.
     NoRunner,
 }
@@ -406,7 +408,14 @@ fn strip(items: &[Vec<String>], cols: usize) -> String {
         if placed.pop().is_none() {
             return fit(&[mark], cols).unwrap_or_default();
         }
-        dropped += 1;
+        // The last item again, in a shorter form that leaves room for the mark;
+        // dropped only when none is short enough.
+        let i = placed.len();
+        let used = placed.iter().map(|p| w(p) + w(SEP)).sum::<usize>();
+        match fit(&items[i], cols.saturating_sub(used + w(&mark) + 1)) {
+            Some(s) => placed.push(s),
+            None => dropped += 1,
+        }
     }
 }
 
@@ -700,6 +709,21 @@ pub fn lines(data: &Data, cols: u16, rows: u16, o: &Opts) -> Vec<L> {
         Data::Machine(m) => machine(m, t, port, c, r, o),
         Data::Agents(a) => agents(a, t, c, r, o),
         Data::Needs(n) => needs(n, t, c, r, o),
+        Data::Plugin(v) if v.off => note(
+            &[
+                "AI usage is off · turn it on in tmuxedo settings",
+                "AI usage is off",
+                "usage off",
+                "off",
+                "-",
+            ],
+            &v.title,
+            t,
+            c,
+            r,
+            o,
+        ),
+        Data::Plugin(v) => plugin(v, t, port, c, r, o),
     }
 }
 
@@ -1247,28 +1271,74 @@ pub fn text(buf: &Buffer) -> String {
 
 // ---- the live loop ---------------------------------------------------------------------------
 
-/// Read the kind's data once (local only).
-fn fetch(kind: &str, sampler: &mut crate::stats::Sampler, machine: &mut MachineData) -> Data {
-    match kind {
-        "usage" => match super::call_local("usage.list", serde_json::json!({})) {
-            Ok(v) if v.get("result").is_some() => Data::Usage(usage_from(&v["result"], crate::util::now_ms())),
-            _ => Data::NoRunner,
-        },
-        "machine" => {
+/// A channel's answer, read once (local only); none when the runner did not answer.
+fn channel(kind: &str, sampler: &mut crate::stats::Sampler, machine: &mut MachineData) -> Option<Value> {
+    let method = match kind {
+        "usage" => "usage.list",
+        "agents" => "agent.list",
+        "needs" => "needs.list",
+        _ => {
             if let Some(s) = sampler.tick(Instant::now(), crate::util::now_ms()) {
                 machine.push(&s);
             }
+            return Some(machine_json(machine));
+        }
+    };
+    match super::call_local(method, serde_json::json!({})) {
+        Ok(mut v) if v.get("result").is_some() => Some(v["result"].take()),
+        _ => None,
+    }
+}
+
+/// What is drawn: a built-in kind, or a plugin's widget.
+enum Shown {
+    Kind(&'static str),
+    /// `(plugin id, declaration)`.
+    Plugin(String, Box<WidgetDecl>),
+}
+
+/// Read the widget's data once (local only).
+fn fetch(what: &Shown, sampler: &mut crate::stats::Sampler, machine: &mut MachineData) -> Data {
+    let now = crate::util::now_ms();
+    match what {
+        Shown::Plugin(id, d) if d.data == crate::plugin_helper::CUSTOM => {
+            let params = serde_json::json!({ "plugin_id": id, "widget": d.name });
+            match super::call_local("plugin.widget_read", params) {
+                Err(_) => Data::NoRunner,
+                Ok(v) => match v.get("result") {
+                    Some(r) => Data::Plugin(custom_view(d, Ok(r), now)),
+                    None => Data::Plugin(custom_view(d, Err(v["error"]["message"].as_str().unwrap_or("")), now)),
+                },
+            }
+        }
+        Shown::Plugin(_, d) => match channel(&d.data, sampler, machine) {
+            Some(v) => Data::Plugin(plugin_view(d, &v, now)),
+            None => Data::NoRunner,
+        },
+        Shown::Kind("machine") => {
+            let _ = channel("machine", sampler, machine);
             Data::Machine(machine.clone())
         }
-        "agents" => match super::call_local("agent.list", serde_json::json!({})) {
-            Ok(v) if v.get("result").is_some() => Data::Agents(agents_from(&v["result"])),
-            _ => Data::NoRunner,
-        },
-        _ => match super::call_local("needs.list", serde_json::json!({})) {
-            Ok(v) if v.get("result").is_some() => Data::Needs(needs_from(&v["result"], crate::util::now_ms())),
-            _ => Data::NoRunner,
+        Shown::Kind(k) => match channel(k, sampler, machine) {
+            None => Data::NoRunner,
+            Some(v) => match *k {
+                "usage" => Data::Usage(usage_from(&v, now)),
+                "agents" => Data::Agents(agents_from(&v)),
+                _ => Data::Needs(needs_from(&v, now)),
+            },
         },
     }
+}
+
+/// `tmuxedo widget <plugin>:<name>`: the plugin id and the declaration, from the
+/// runner's plugin list.
+fn find_plugin_widget(arg: &str) -> Result<(String, WidgetDecl), String> {
+    let list = super::call_local("plugin.list", serde_json::json!({}))?;
+    plugin_widgets(&list["result"])
+        .into_iter()
+        .find(|(n, _, _)| n == arg)
+        .and_then(|(n, _, d)| Some((plugin_ref(&n)?.0.to_string(), d)))
+        .ok_or_else(|| format!("no plugin widget named {arg}; see tmuxedo widget"))
 }
 
 /// `widget` with no name, a picker number or a kind.
@@ -1288,9 +1358,28 @@ pub fn kind_of(arg: Option<&str>) -> Result<Option<&'static str>, String> {
 pub fn run(rest: &[String]) -> Result<(), String> {
     use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
     let p = super::parse_args(rest);
-    let Some(kind) = kind_of(p.pos.first().map(String::as_str))? else {
-        print!("{LIST}");
-        return Ok(());
+    let arg = p.pos.first().map(String::as_str);
+    let what = match arg.filter(|a| plugin_ref(a).is_some()) {
+        Some(a) => {
+            let (id, d) = find_plugin_widget(a)?;
+            Shown::Plugin(id, Box::new(d))
+        }
+        None => match kind_of(arg)? {
+            Some(k) => Shown::Kind(k),
+            None => {
+                print!("{LIST}");
+                if let Ok(v) = super::call_local("plugin.list", serde_json::json!({})) {
+                    let more = plugin_widgets(&v["result"]);
+                    if !more.is_empty() {
+                        println!("From plugins:");
+                        for (n, title, _) in more {
+                            println!("  {n}  {title}");
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        },
     };
     let env = |k: &str| std::env::var(k).ok();
     let mut o = Opts {
@@ -1316,7 +1405,7 @@ pub fn run(rest: &[String]) -> Result<(), String> {
         let size = term.size().map(|s| (s.width, s.height)).unwrap_or((80, 24));
         o.paused = !keep_alive && now.duration_since(last_input) >= IDLE_STOP;
         if !o.paused && now >= next {
-            data = fetch(kind, &mut sampler, &mut machine);
+            data = fetch(&what, &mut sampler, &mut machine);
             next = now + tier(size.0, size.1).interval();
         }
         // Redraw only when what is shown would change (data, size or the paused note).
@@ -1356,4 +1445,533 @@ pub fn run(rest: &[String]) -> Result<(), String> {
     };
     ratatui::restore();
     r
+}
+
+// ---- plugin widgets (widget.v1) --------------------------------------------------------------
+//
+// A plugin's `[[widget]]` (crate::plugin::manifest::WidgetDecl) names a standard channel and
+// items bound to its fields. Here the channel's answer becomes rows of the same primitives the
+// built-ins draw with, at the same tiers, under the same rules: values whole or dropped, nothing
+// past the pane's edge, no control characters, and a bounded number of rows and characters.
+
+use crate::plugin::manifest::{WidgetDecl, WidgetItem};
+
+/// Instances one item may produce.
+pub const PLUGIN_MAX_ROWS: usize = 40;
+/// Longest value a template may produce; a longer one is dropped whole.
+pub const PLUGIN_MAX_VALUE: usize = 200;
+/// Points a sparkline keeps.
+const PLUGIN_MAX_POINTS: usize = 300;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PluginEntry {
+    Gauge {
+        label: Option<String>,
+        short: Option<String>,
+        /// 0–100 of the gauge's full mark.
+        frac: f64,
+        shown: String,
+        resets_in_ms: Option<u64>,
+    },
+    Value {
+        label: Option<String>,
+        short: Option<String>,
+        value: String,
+    },
+    Spark {
+        label: Option<String>,
+        short: Option<String>,
+        /// 0–100.
+        points: Vec<f64>,
+        last: String,
+    },
+    Text(String),
+    /// A table row (one cell per column).
+    Row(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginRow {
+    /// The item it came from (rows of one item are kept and dropped together in a frame).
+    pub item: usize,
+    pub priority: u8,
+    pub entry: PluginEntry,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginView {
+    pub title: String,
+    /// The usage channel with AI usage off.
+    pub off: bool,
+    pub rows: Vec<PluginRow>,
+    /// Shown instead of "Nothing to show yet" while there are no rows (a custom
+    /// widget waiting for its helper, or a helper that stopped).
+    pub note: Option<String>,
+}
+
+/// `<plugin>:<name>` → the two parts.
+pub fn plugin_ref(arg: &str) -> Option<(&str, &str)> {
+    let (p, n) = arg.split_once(':')?;
+    (!p.is_empty() && !n.is_empty()).then_some((p, n))
+}
+
+/// The machine channel's answer for a plugin widget (numbers only).
+pub fn machine_json(m: &MachineData) -> Value {
+    let mut o = serde_json::Map::new();
+    if let Some(c) = m.cpu {
+        o.insert("cpu".into(), serde_json::json!({ "pct": c, "cores": m.cores }));
+    }
+    if let (Some((u, l, lim)), Some(p)) = (m.mem, m.mem_pct()) {
+        o.insert(
+            "mem".into(),
+            serde_json::json!({ "used": u, "limit": l, "limited": lim, "pct": p }),
+        );
+    }
+    if let Some((f, t)) = m.disk {
+        let used = 100.0 - f as f64 * 100.0 / t as f64;
+        o.insert(
+            "disk".into(),
+            serde_json::json!({ "free": f, "total": t, "usedPct": used }),
+        );
+    }
+    o.insert("cpuHist".into(), serde_json::json!(m.cpu_hist));
+    o.insert("memHist".into(), serde_json::json!(m.mem_hist));
+    Value::Object(o)
+}
+
+/// The values a `bind` path picks (at most [`PLUGIN_MAX_ROWS`]).
+pub fn select<'a>(root: &'a Value, path: &str) -> Vec<&'a Value> {
+    let mut cur = vec![root];
+    if path.is_empty() {
+        return cur;
+    }
+    for part in path.split('.') {
+        let (key, sel) = match part.find('[') {
+            Some(i) => (&part[..i], Some(&part[i + 1..part.len().saturating_sub(1)])),
+            None => (part, None),
+        };
+        let mut next = vec![];
+        for v in cur {
+            let Some(x) = v.get(key) else { continue };
+            match sel {
+                None => next.push(x),
+                Some("*") => next.extend(x.as_array().map(Vec::as_slice).unwrap_or_default()),
+                Some(s) => {
+                    let Some((k, want)) = s.split_once('=') else { continue };
+                    next.extend(
+                        x.as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or_default()
+                            .iter()
+                            .filter(|e| scalar(&e[k]).as_deref() == Some(want)),
+                    );
+                }
+            }
+        }
+        next.truncate(PLUGIN_MAX_ROWS);
+        cur = next;
+    }
+    cur
+}
+
+fn field<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(v, |v, k| v.get(k))
+}
+
+fn num_text(n: f64) -> String {
+    if (n - n.round()).abs() < 1e-9 && n.abs() < 1e15 {
+        format!("{}", n.round() as i64)
+    } else {
+        format!("{n:.1}")
+    }
+}
+
+fn scalar(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(clean(s).trim().to_string()),
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).map(num_text),
+        Value::Bool(b) => Some(if *b { "yes" } else { "no" }.into()),
+        _ => None,
+    }
+}
+
+/// A template filled from `v`; none when a field is missing or the text is too long.
+pub fn fill(t: &str, v: &Value) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let j = after.find('}')?;
+        out.push_str(&scalar(field(v, &after[..j])?)?);
+        rest = &after[j + 1..];
+    }
+    out.push_str(rest);
+    let out = clean(&out).trim().to_string();
+    (!out.is_empty() && out.chars().count() <= PLUGIN_MAX_VALUE).then_some(out)
+}
+
+fn number(t: &str, v: &Value) -> Option<f64> {
+    fill(t, v)?.parse::<f64>().ok().filter(|f| f.is_finite())
+}
+
+fn entry(it: &WidgetItem, v: &Value, now_ms: u64) -> Option<PluginEntry> {
+    let label = it.label.as_deref().and_then(|t| fill(t, v));
+    let short = it.short.as_deref().and_then(|t| fill(t, v));
+    let unit = it.unit.as_deref().map(clean).unwrap_or_default();
+    let fallback = || it.text.as_deref().and_then(|t| fill(t, v)).map(PluginEntry::Text);
+    match it.kind.as_str() {
+        "gauge" => {
+            let raw = number(it.value.as_deref()?, v)?;
+            let max = it.max.unwrap_or(100.0);
+            let shown = if it.unit.is_none() && max == 100.0 {
+                pct(raw)
+            } else {
+                format!("{}{unit}", num_text(raw))
+            };
+            let resets_in_ms = it.reset.as_deref().and_then(|t| number(t, v)).map(|r| {
+                let ms = if r > 1e12 {
+                    r as u64
+                } else {
+                    (r.max(0.0) as u64).saturating_mul(1000)
+                };
+                ms.saturating_sub(now_ms)
+            });
+            Some(PluginEntry::Gauge {
+                label,
+                short,
+                frac: (raw / max * 100.0).clamp(0.0, 100.0),
+                shown,
+                resets_in_ms,
+            })
+        }
+        "value" => Some(PluginEntry::Value {
+            label,
+            short,
+            value: format!("{}{unit}", fill(it.value.as_deref()?, v)?),
+        }),
+        "sparkline" => {
+            let t = it.value.as_deref()?;
+            let path = t.strip_prefix('{').and_then(|t| t.strip_suffix('}'))?;
+            let max = it.max.unwrap_or(100.0);
+            let pts: Vec<f64> = field(v, path)?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_f64)
+                .filter(|f| f.is_finite())
+                .map(|f| (f / max * 100.0).clamp(0.0, 100.0))
+                .collect();
+            let tail = pts[pts.len().saturating_sub(PLUGIN_MAX_POINTS)..].to_vec();
+            let raw = field(v, path)?.as_array()?.iter().rev().find_map(Value::as_f64)?;
+            Some(PluginEntry::Spark {
+                label,
+                short,
+                points: tail,
+                last: format!(
+                    "{}{}",
+                    num_text(raw),
+                    if it.unit.is_none() && max == 100.0 { "%" } else { &unit }
+                ),
+            })
+        }
+        "text" | "list" => fallback(),
+        "table" => {
+            let cells: Vec<String> = it
+                .columns
+                .iter()
+                .map(|c| fill(c, v).unwrap_or_else(|| "-".into()))
+                .collect();
+            cells.iter().any(|c| c != "-").then_some(PluginEntry::Row(cells))
+        }
+        _ => fallback(),
+    }
+}
+
+/// A plugin widget's rows from its channel's answer.
+pub fn plugin_view(decl: &WidgetDecl, data: &Value, now_ms: u64) -> PluginView {
+    let mut rows = vec![];
+    for (i, it) in decl.items.iter().enumerate() {
+        for v in select(data, &it.bind) {
+            if let Some(entry) = entry(it, v, now_ms) {
+                rows.push(PluginRow {
+                    item: i,
+                    priority: it.priority(),
+                    entry,
+                });
+            }
+        }
+    }
+    PluginView {
+        title: clean(&decl.title).trim().to_string(),
+        off: decl.data == "usage" && data.get("enabled").and_then(Value::as_bool) == Some(false),
+        rows,
+        note: None,
+    }
+}
+
+/// A `custom` widget's rows from `plugin.widget_read` (crate::plugin_helper): the
+/// helper's newest `widget_data`, or a plain note while there is none.
+pub fn custom_view(decl: &WidgetDecl, read: Result<&Value, &str>, now_ms: u64) -> PluginView {
+    let empty = Value::Object(Default::default());
+    let (data, note) = match read {
+        Err(_) => (&empty, Some("This plugin has no helper on this machine")),
+        Ok(r) if r["data"].is_object() => (&r["data"], None),
+        Ok(r) if r["helper"] == "failed" => (&empty, Some("The plugin's helper stopped")),
+        Ok(_) => (&empty, Some("Waiting for the plugin's helper")),
+    };
+    let mut v = plugin_view(decl, data, now_ms);
+    v.note = note.map(str::to_string);
+    v
+}
+
+fn reset_mark(g: Glyphs) -> &'static str {
+    if g == Glyphs::Blocks {
+        "↻"
+    } else {
+        "in "
+    }
+}
+
+/// One line each, widest first.
+fn one_line(e: &PluginEntry, g: Glyphs) -> Vec<String> {
+    let named = |label: &Option<String>, short: &Option<String>, v: &str, mid: &str| -> Vec<String> {
+        let mut out = vec![];
+        if let Some(l) = label {
+            out.push(format!("{l} {mid}{v}"));
+            out.push(format!("{l} {v}"));
+        }
+        if let Some(s) = short {
+            out.push(format!("{s} {v}"));
+        }
+        out.push(v.to_string());
+        out
+    };
+    match e {
+        PluginEntry::Gauge {
+            label,
+            short,
+            frac,
+            shown,
+            resets_in_ms,
+        } => {
+            let mut out = vec![];
+            let lv = level(*frac, 80.0, 95.0);
+            let r = resets_in_ms
+                .map(|ms| format!(" {}{}", reset_mark(g), until(ms)))
+                .unwrap_or_default();
+            if let Some(l) = label {
+                out.push(format!("{l} {} {shown}{r}", bar(frac / 100.0, 8, g)));
+                out.push(format!("{l} {shown}{r}"));
+            }
+            out.extend(named(label, short, shown, ""));
+            out.push(lv.glyph(g).to_string());
+            out
+        }
+        PluginEntry::Value { label, short, value } => named(label, short, value, ""),
+        PluginEntry::Spark {
+            label,
+            short,
+            points,
+            last,
+        } => named(label, short, last, &format!("{} ", spark(points, 12, g))),
+        PluginEntry::Text(t) => vec![t.clone()],
+        PluginEntry::Row(cells) => (1..=cells.len()).rev().map(|n| cells[..n].join("  ")).collect(),
+    }
+}
+
+fn entry_level(e: &PluginEntry) -> Option<Level> {
+    match e {
+        PluginEntry::Gauge { frac, .. } => Some(level(*frac, 80.0, 95.0)),
+        _ => None,
+    }
+}
+
+/// The rows of a frame (small and up), as blocks per item so an item is dropped whole.
+#[allow(clippy::too_many_arguments)]
+fn plugin_body(v: &PluginView, t: Tier, port: bool, c: usize, o: &Opts) -> Vec<(u8, Vec<L>)> {
+    let g = o.glyphs;
+    let label_of = |e: &PluginEntry| -> Option<String> {
+        match e {
+            PluginEntry::Gauge { label, .. } | PluginEntry::Value { label, .. } | PluginEntry::Spark { label, .. } => {
+                label.clone()
+            }
+            _ => None,
+        }
+    };
+    let lw = v
+        .rows
+        .iter()
+        .filter_map(|r| label_of(&r.entry))
+        .map(|l| w(&l))
+        .max()
+        .unwrap_or(0)
+        .min(c / 2)
+        + 1;
+    let cap = if t == Tier::Large { 60 } else { 30 };
+    let label_cell = |e: &PluginEntry| -> String {
+        let (label, short) = match e {
+            PluginEntry::Gauge { label, short, .. }
+            | PluginEntry::Value { label, short, .. }
+            | PluginEntry::Spark { label, short, .. } => (label.clone(), short.clone()),
+            _ => (None, None),
+        };
+        let cands: Vec<String> = label.into_iter().chain(short).collect();
+        let s = fit(&cands, lw.saturating_sub(1)).unwrap_or_default();
+        format!("{s:<lw$}")
+    };
+    // Table columns: each item's widest cell per column.
+    let mut widths: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    for r in &v.rows {
+        if let PluginEntry::Row(cells) = &r.entry {
+            let ws = widths.entry(r.item).or_default();
+            for (i, cell) in cells.iter().enumerate() {
+                if ws.len() <= i {
+                    ws.push(0);
+                }
+                ws[i] = ws[i].max(w(cell));
+            }
+        }
+    }
+    let mut blocks: Vec<(usize, u8, Vec<L>)> = vec![];
+    for r in &v.rows {
+        let lines: Vec<L> = match &r.entry {
+            PluginEntry::Gauge {
+                frac,
+                shown,
+                resets_in_ms,
+                ..
+            } => {
+                let lv = level(*frac, 80.0, 95.0);
+                let head = format!(" {}{shown:>5}  ", label_cell(&r.entry));
+                let long = resets_in_ms.map(|ms| format!("resets in {}", until(ms)));
+                let room = c.saturating_sub(w(&head) + 1);
+                let mut out = vec![];
+                let (n, tail) = match &long {
+                    Some(d) if !port && room >= w(d) + 2 + 6 => ((room - w(d) - 2).min(cap), format!("  {d}")),
+                    _ => (room.min(cap), String::new()),
+                };
+                let n = if n < 4 { 0 } else { n };
+                out.push(Line::from(Span::styled(
+                    format!("{head}{}{tail}", bar(frac / 100.0, n, g))
+                        .trim_end()
+                        .to_string(),
+                    tone(o, lv.color()),
+                )));
+                if port || (tail.is_empty() && long.is_some()) {
+                    if let Some(d) = long.and_then(|d| fit(&[d], c.saturating_sub(lw + 2))) {
+                        out.push(plain(format!(" {}{d}", " ".repeat(lw))));
+                    }
+                }
+                out
+            }
+            PluginEntry::Value { value, .. } => {
+                let s = format!(" {}{value}", label_cell(&r.entry));
+                vec![plain(fit(&[s, format!(" {value}")], c).unwrap_or_default())]
+            }
+            PluginEntry::Spark { points, last, .. } => {
+                let head = format!(" {}{last:>5}  ", label_cell(&r.entry));
+                let n = c.saturating_sub(w(&head) + 1).min(cap);
+                vec![plain(
+                    fit(&[format!("{head}{}", spark(points, n, g)), head], c).unwrap_or_default(),
+                )]
+            }
+            PluginEntry::Text(text) => clipped(text, c.saturating_sub(2), 3)
+                .into_iter()
+                .map(|l| plain(format!(" {l}")))
+                .collect(),
+            PluginEntry::Row(cells) => {
+                let ws = widths.get(&r.item).cloned().unwrap_or_default();
+                let mut n = cells.len();
+                loop {
+                    let line: String = cells[..n]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, cell)| {
+                            if i + 1 == n {
+                                cell.clone()
+                            } else {
+                                format!("{cell}{}", " ".repeat(ws[i] - w(cell) + 2))
+                            }
+                        })
+                        .collect();
+                    let line = format!(" {line}");
+                    if w(&line) <= c || n == 1 {
+                        break vec![plain(fit(&[line], c).unwrap_or_default())];
+                    }
+                    n -= 1;
+                }
+            }
+        };
+        match blocks.last_mut() {
+            Some((item, _, ls)) if *item == r.item => ls.extend(lines),
+            _ => blocks.push((r.item, r.priority, lines)),
+        }
+    }
+    blocks.into_iter().map(|(_, p, ls)| (p, ls)).collect()
+}
+
+fn plugin(v: &PluginView, t: Tier, port: bool, c: usize, r: usize, o: &Opts) -> Vec<L> {
+    let g = o.glyphs;
+    if v.rows.is_empty() {
+        let said = v.note.as_deref().unwrap_or("Nothing to show yet");
+        return note(&[said, "nothing yet", "-"], &v.title, t, c, r, o);
+    }
+    let mut by_priority: Vec<&PluginRow> = v.rows.iter().collect();
+    by_priority.sort_by_key(|x| x.priority);
+    let worst = v.rows.iter().filter_map(|x| entry_level(&x.entry)).max();
+    let styled = |s: String, l: Option<Level>| match l {
+        Some(l) => Line::from(Span::styled(s, tone(o, l.color()))),
+        None => plain(s),
+    };
+    match t {
+        Tier::Micro | Tier::Strip => {
+            let items: Vec<Vec<String>> = by_priority.iter().map(|x| one_line(&x.entry, g)).collect();
+            if t == Tier::Micro {
+                let last = worst.map_or("-", |l| l.glyph(g));
+                let mut out = stacked(&items, last, c, r);
+                if let Some(l) = out.first_mut() {
+                    *l = styled(l.to_string(), worst);
+                }
+                return out;
+            }
+            vec![styled(strip(&items, c).trim_end().to_string(), worst)]
+        }
+        Tier::Tiny => by_priority
+            .iter()
+            .filter_map(|x| fit(&one_line(&x.entry, g), c).map(|s| styled(s, entry_level(&x.entry))))
+            .take(r)
+            .collect(),
+        _ => {
+            let mut blocks = plugin_body(v, t, port, c, o);
+            let room = r.saturating_sub(3);
+            // Too many rows: the least important item goes first (its last one when tied).
+            while blocks.iter().map(|b| b.1.len()).sum::<usize>() > room && blocks.len() > 1 {
+                let worst_i = (0..blocks.len()).rev().max_by_key(|&i| blocks[i].0).unwrap_or(0);
+                blocks.remove(worst_i);
+            }
+            let body: Vec<L> = blocks.into_iter().flat_map(|b| b.1).collect();
+            framed(&v.title, "", body, c, r, o, &[])
+        }
+    }
+}
+
+/// `plugin.list`'s result → the enabled plugins' widgets, `(<plugin>:<name>, title, decl)`;
+/// a widget this host would not draw (its lint fails) is left out.
+pub fn plugin_widgets(result: &Value) -> Vec<(String, String, WidgetDecl)> {
+    let mut out = vec![];
+    for p in result["plugins"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        if p["enabled"].as_bool() != Some(true) {
+            continue;
+        }
+        let Some(id) = p["plugin_id"].as_str() else { continue };
+        for wv in p["widgets"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            let Ok(d) = serde_json::from_value::<WidgetDecl>(wv.clone()) else {
+                continue;
+            };
+            if d.problems().is_empty() {
+                out.push((format!("{}:{}", clean(id), d.name), clean(&d.title), d));
+            }
+        }
+    }
+    out
 }

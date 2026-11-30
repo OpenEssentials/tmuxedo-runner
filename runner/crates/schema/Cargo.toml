@@ -1,10 +1,14 @@
 [package]
 name = "tmuxedo-schema"
-description = "tmuxedo plugin settings: the restricted JSON Schema dialect and its validator (docs/protocol.md \"Plugin settings\")"
+description = "tmuxedo's shared validators: plugin settings (the restricted JSON Schema dialect, docs/protocol.md \"Plugin settings\") and workflow files (docs/design/agent-team-builder.md §3.4)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+hex.workspace = true
 regex = "1"
 serde_json.workspace = true
+sha2.workspace = true
+tmuxedo-protocol.workspace = true
+toml_edit = "0.22"

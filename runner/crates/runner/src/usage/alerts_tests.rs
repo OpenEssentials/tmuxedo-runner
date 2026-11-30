@@ -22,6 +22,7 @@ fn rec(plugin: &str, pct: f64, resets_at: Option<u64>) -> UsageRecord {
         }],
         context: None,
         reached: (pct >= 100.0).then(|| "5h".into()),
+        metered: None,
         source: "statusline".into(),
         observed_at: NOW * 1000,
     }

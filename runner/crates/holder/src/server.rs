@@ -9,14 +9,12 @@
 //! streams the ring from an offset and then live. A slow or dead client only
 //! ever blocks its own sender threads.
 
+use crate::platform::{self, ChildSpec, Control, Listener, Spawned, Stream};
 use crate::queries::QueryAnswerer;
 use crate::wire::{self, Event, ExitInfo, Msg, PaneInfo, Request, SpawnSpec, HOLDER_PROTO};
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -66,8 +64,9 @@ struct Pane {
     ring: Mutex<Ring>,
     cv: Condvar,
     input: Mutex<mpsc::Sender<Vec<u8>>>,
-    /// None for a pipe child.
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    /// The child's terminal (or pipes) and process group (or job object).
+    control: Box<dyn Control>,
+    pipe: bool,
     exited: Mutex<Option<ExitInfo>>,
 }
 
@@ -88,26 +87,17 @@ impl Pane {
             start,
             end,
             exited: self.exited.lock().unwrap().clone(),
-            pipe: self.master.lock().unwrap().is_none(),
+            pipe: self.pipe,
         }
     }
 
     fn signal(&self, sig: i32) -> io::Result<()> {
-        let pid = self.pid as libc::pid_t;
-        // The child is a session (and so process-group) leader: signal the group.
-        // SAFETY: plain syscall with integer arguments.
-        if unsafe { libc::kill(-pid, sig) } == 0 {
-            return Ok(());
-        }
-        if unsafe { libc::kill(pid, sig) } == 0 {
-            return Ok(());
-        }
-        Err(io::Error::last_os_error())
+        self.control.signal(sig)
     }
 }
 
 struct Conn {
-    out: Mutex<UnixStream>,
+    out: Mutex<Stream>,
     attachments: Mutex<HashMap<String, Arc<AtomicBool>>>,
     dead: AtomicBool,
 }
@@ -120,7 +110,7 @@ impl Conn {
         let mut s = self.out.lock().unwrap();
         if wire::write_all(&mut *s, bytes).is_err() {
             self.dead.store(true, Ordering::Relaxed);
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            platform::shutdown(&s);
             return false;
         }
         true
@@ -147,50 +137,16 @@ struct Shared {
     ring_capacity: usize,
 }
 
-/// Socket directory: created 0700.
-fn prepare_dir(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-}
-
-/// Take an exclusive lock so two holders never share a socket path. The
-/// returned file must stay open for the life of the process.
-fn lock_file(path: &Path) -> io::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
-    // SAFETY: flock on a valid fd.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            format!("another holder holds {}", path.display()),
-        ));
-    }
-    Ok(f)
-}
-
 pub struct Bound {
-    listener: UnixListener,
-    _lock: std::fs::File,
+    listener: Listener,
+    _lock: platform::BindGuard,
     shared: Arc<Shared>,
 }
 
 /// Bind the socket (0600) under an exclusive lock. Separate from [`run`] so a
 /// caller can report readiness only once the socket exists.
 pub fn bind(cfg: &Config) -> io::Result<Bound> {
-    let dir = cfg
-        .socket
-        .parent()
-        .ok_or_else(|| io::Error::other("socket path has no parent"))?;
-    prepare_dir(dir)?;
-    let lock = lock_file(&cfg.socket.with_extension("lock"))?;
-    // We hold the lock, so any socket file left behind is stale.
-    let _ = std::fs::remove_file(&cfg.socket);
-    let listener = UnixListener::bind(&cfg.socket)?;
-    std::fs::set_permissions(&cfg.socket, std::fs::Permissions::from_mode(0o600))?;
+    let (listener, lock) = platform::bind_holder(&cfg.socket)?;
     Ok(Bound {
         listener,
         _lock: lock,
@@ -217,7 +173,7 @@ pub fn run(bound: Bound) -> io::Result<()> {
     Ok(())
 }
 
-fn serve_conn(shared: Arc<Shared>, stream: UnixStream) {
+fn serve_conn(shared: Arc<Shared>, stream: Stream) {
     let Ok(out) = stream.try_clone() else { return };
     let conn = Arc::new(Conn {
         out: Mutex::new(out),
@@ -353,15 +309,10 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req: Request) {
         }
         Request::Resize { id, cols, rows } => {
             if let Some(p) = shared.panes.lock().unwrap().get(&id) {
-                let (cols, rows) = (cols.clamp(1, 1000), rows.clamp(1, 1000));
-                if let Some(m) = p.master.lock().unwrap().as_ref() {
+                let (cols, rows) = clamp_size(cols, rows);
+                if !p.pipe {
                     *p.size.lock().unwrap() = (cols, rows);
-                    let _ = m.resize(PtySize {
-                        rows,
-                        cols,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    });
+                    let _ = p.control.resize(cols, rows);
                 }
             }
         }
@@ -374,6 +325,13 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req: Request) {
             conn.event(&match res {
                 Ok(()) => Event::Ok { rid, data: json!({}) },
                 Err(message) => Event::Error { rid, message },
+            });
+        }
+        Request::PaneOf { rid, pid } => {
+            let panes = shared.panes.lock().unwrap().clone();
+            conn.event(&Event::Ok {
+                rid,
+                data: json!({ "id": pane_of(panes.values().map(|p| p.as_ref()), pid) }),
             });
         }
         Request::Remove { rid, id } => {
@@ -396,6 +354,20 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req: Request) {
             conn.event(&ev);
         }
     }
+}
+
+/// The live pane `pid` belongs to. The pane's own process counts at once;
+/// otherwise its group (job or session) decides. Exited panes never match:
+/// their pid may already belong to someone else.
+fn pane_of<'a>(panes: impl Iterator<Item = &'a Pane>, pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let live: Vec<&Pane> = panes.filter(|p| p.exited.lock().unwrap().is_none()).collect();
+    live.iter()
+        .find(|p| p.pid == pid)
+        .or_else(|| live.iter().find(|p| p.control.contains(pid)))
+        .map(|p| p.id.clone())
 }
 
 fn stream_pane(pane: Arc<Pane>, conn: Arc<Conn>, mut pos: u64, cancel: Arc<AtomicBool>) {
@@ -464,197 +436,60 @@ fn child_env(spec: &SpawnSpec) -> Vec<(String, String)> {
     env
 }
 
+/// A pane's size as the PTY (or pseudoconsole) gets it: 1 to 1000 each way.
+fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(1, 1000), rows.clamp(1, 1000))
+}
+
 /// A pipe child (see [`wire::Request::SpawnPipe`]).
 fn spawn_pipe(shared: &Arc<Shared>, spec: SpawnSpec, stderr: Option<String>) -> io::Result<u32> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
     check_free(shared, &spec)?;
-    let mut cmd = Command::new(&spec.argv[0]);
-    cmd.args(&spec.argv[1..]);
-    cmd.env_clear();
-    for (k, v) in child_env(&spec) {
-        cmd.env(k, v);
-    }
-    if let Some(cwd) = &spec.cwd {
-        cmd.current_dir(cwd);
-    }
-    let err = match &stderr {
-        Some(path) => {
-            use std::os::unix::fs::OpenOptionsExt;
-            Stdio::from(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .open(path)?,
-            )
-        }
-        None => Stdio::null(),
-    };
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(err);
-    // Its own session (and process group), like a pane's child: a signal
-    // to the group reaches the tools it started too.
-    // SAFETY: setsid is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn()?;
-    let pid = child.id();
-    let mut reader = child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?;
-    let mut writer = child.stdin.take().ok_or_else(|| io::Error::other("no stdin"))?;
-    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
-    let pane = Arc::new(Pane {
-        id: spec.id.clone(),
-        pid,
-        argv: spec.argv.clone(),
-        cwd: spec.cwd.clone(),
-        size: Mutex::new((spec.cols.clamp(1, 1000), spec.rows.clamp(1, 1000))),
-        ring: Mutex::new(Ring {
-            buf: VecDeque::with_capacity(64 * 1024),
-            end: 0,
-            closed: false,
-        }),
-        cv: Condvar::new(),
-        input: Mutex::new(in_tx),
-        master: Mutex::new(None),
-        exited: Mutex::new(None),
-    });
-    thread::spawn(move || {
-        while let Ok(bytes) = in_rx.recv() {
-            if writer.write_all(&bytes).is_err() {
-                return;
-            }
-            let _ = writer.flush();
-        }
-    });
-    {
-        let pane = pane.clone();
-        let cap = shared.ring_capacity;
-        thread::spawn(move || {
-            let mut chunk = vec![0u8; READ_CHUNK];
-            loop {
-                let n = match reader.read(&mut chunk) {
-                    Ok(0) | Err(_) => 0,
-                    Ok(n) => n,
-                };
-                let mut r = pane.ring.lock().unwrap();
-                if n == 0 {
-                    r.closed = true;
-                    pane.cv.notify_all();
-                    return;
-                }
-                r.buf.extend(&chunk[..n]);
-                r.end += n as u64;
-                let over = r.buf.len().saturating_sub(cap);
-                if over > 0 {
-                    r.buf.drain(..over);
-                }
-                drop(r);
-                pane.cv.notify_all();
-            }
-        });
-    }
-    {
-        let pane = pane.clone();
-        let shared = shared.clone();
-        thread::spawn(move || {
-            use std::os::unix::process::ExitStatusExt;
-            let info = match child.wait() {
-                Ok(s) => ExitInfo {
-                    code: s.code(),
-                    signal: s.signal().map(signal_name),
-                },
-                Err(_) => ExitInfo {
-                    code: None,
-                    signal: None,
-                },
-            };
-            *pane.exited.lock().unwrap() = Some(info.clone());
-            let ev = wire::encode_json(&Event::Exit {
-                id: pane.id.clone(),
-                info,
-            });
-            let conns = shared.conns.lock().unwrap().clone();
-            for c in conns {
-                c.send(&ev);
-            }
-        });
-    }
-    shared.panes.lock().unwrap().insert(spec.id, pane);
-    Ok(pid)
+    let env = child_env(&spec);
+    let child = platform::spawn_pipe(
+        &ChildSpec {
+            argv: &spec.argv,
+            env: &env,
+            cwd: spec.cwd.as_deref(),
+        },
+        stderr.as_deref().map(Path::new),
+    )?;
+    let size = clamp_size(spec.cols, spec.rows);
+    Ok(start(shared, spec, size, child, true))
 }
 
-fn signal_name(sig: i32) -> String {
-    match sig {
-        libc::SIGHUP => "SIGHUP".into(),
-        libc::SIGINT => "SIGINT".into(),
-        libc::SIGKILL => "SIGKILL".into(),
-        libc::SIGTERM => "SIGTERM".into(),
-        libc::SIGPIPE => "SIGPIPE".into(),
-        n => format!("SIG{n}"),
-    }
-}
-
+/// A terminal pane (see [`wire::Request::Spawn`]).
 fn spawn(shared: &Arc<Shared>, spec: SpawnSpec) -> io::Result<u32> {
-    {
-        let panes = shared.panes.lock().unwrap();
-        if let Some(p) = panes.get(&spec.id) {
-            if p.exited.lock().unwrap().is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("pane {} is running", spec.id),
-                ));
-            }
-        }
-    }
-    if spec.argv.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty argv"));
-    }
-    let (cols, rows) = (spec.cols.clamp(1, 1000), spec.rows.clamp(1, 1000));
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| io::Error::other(e.to_string()))?;
-
-    let mut cmd = CommandBuilder::new(&spec.argv[0]);
-    cmd.args(&spec.argv[1..]);
-    cmd.env_clear();
-    let mut env: Vec<(String, String)> = std::env::vars().collect();
-    env.extend(spec.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-    for (k, v) in env {
-        if !scrubbed_env_key(&k) {
-            cmd.env(k, v);
-        }
-    }
+    check_free(shared, &spec)?;
+    let (cols, rows) = clamp_size(spec.cols, spec.rows);
+    let mut env = child_env(&spec);
     if !spec.env.contains_key("TERM") {
-        cmd.env("TERM", "xterm-256color");
+        env.push(("TERM".into(), "xterm-256color".into()));
     }
     if !spec.env.contains_key("COLORTERM") {
-        cmd.env("COLORTERM", "truecolor");
+        env.push(("COLORTERM".into(), "truecolor".into()));
     }
-    if let Some(cwd) = &spec.cwd {
-        cmd.cwd(cwd);
-    }
-    let mut child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    drop(pair.slave);
-    let pid = child.process_id().unwrap_or(0);
-    let mut reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let mut writer = pair.master.take_writer().map_err(|e| io::Error::other(e.to_string()))?;
+    let child = platform::spawn_pane(
+        &ChildSpec {
+            argv: &spec.argv,
+            env: &env,
+            cwd: spec.cwd.as_deref(),
+        },
+        cols,
+        rows,
+    )?;
+    Ok(start(shared, spec, (cols, rows), child, false))
+}
+
+/// Register a started child as a pane and run its threads: input, output
+/// into the ring (a terminal's queries answered), and the exit broadcast.
+fn start(shared: &Arc<Shared>, spec: SpawnSpec, size: (u16, u16), child: Spawned, pipe: bool) -> u32 {
+    let Spawned {
+        pid,
+        mut reader,
+        mut writer,
+        control,
+        wait,
+    } = child;
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
 
     let pane = Arc::new(Pane {
@@ -662,7 +497,7 @@ fn spawn(shared: &Arc<Shared>, spec: SpawnSpec) -> io::Result<u32> {
         pid,
         argv: spec.argv.clone(),
         cwd: spec.cwd.clone(),
-        size: Mutex::new((cols, rows)),
+        size: Mutex::new(size),
         ring: Mutex::new(Ring {
             buf: VecDeque::with_capacity(64 * 1024),
             end: 0,
@@ -670,7 +505,8 @@ fn spawn(shared: &Arc<Shared>, spec: SpawnSpec) -> io::Result<u32> {
         }),
         cv: Condvar::new(),
         input: Mutex::new(in_tx.clone()),
-        master: Mutex::new(Some(pair.master)),
+        control,
+        pipe,
         exited: Mutex::new(None),
     });
 
@@ -690,7 +526,7 @@ fn spawn(shared: &Arc<Shared>, spec: SpawnSpec) -> io::Result<u32> {
         let pane = pane.clone();
         let cap = shared.ring_capacity;
         thread::spawn(move || {
-            let mut q = QueryAnswerer::default();
+            let mut q = (!pipe).then(QueryAnswerer::default);
             let mut chunk = vec![0u8; READ_CHUNK];
             loop {
                 let n = match reader.read(&mut chunk) {
@@ -711,9 +547,11 @@ fn spawn(shared: &Arc<Shared>, spec: SpawnSpec) -> io::Result<u32> {
                 }
                 drop(r);
                 pane.cv.notify_all();
-                let answer = q.scan(&chunk[..n]);
-                if !answer.is_empty() {
-                    let _ = in_tx.send(answer);
+                if let Some(q) = q.as_mut() {
+                    let answer = q.scan(&chunk[..n]);
+                    if !answer.is_empty() {
+                        let _ = in_tx.send(answer);
+                    }
                 }
             }
         });
@@ -724,21 +562,7 @@ fn spawn(shared: &Arc<Shared>, spec: SpawnSpec) -> io::Result<u32> {
         let pane = pane.clone();
         let shared = shared.clone();
         thread::spawn(move || {
-            let status = child.wait();
-            let info = match status {
-                Ok(s) => ExitInfo {
-                    code: if s.signal().is_some() {
-                        None
-                    } else {
-                        Some(s.exit_code() as i32)
-                    },
-                    signal: s.signal().map(str::to_owned),
-                },
-                Err(_) => ExitInfo {
-                    code: None,
-                    signal: None,
-                },
-            };
+            let info = wait();
             *pane.exited.lock().unwrap() = Some(info.clone());
             let ev = wire::encode_json(&Event::Exit {
                 id: pane.id.clone(),
@@ -752,5 +576,15 @@ fn spawn(shared: &Arc<Shared>, spec: SpawnSpec) -> io::Result<u32> {
     }
 
     shared.panes.lock().unwrap().insert(spec.id, pane);
-    Ok(pid)
+    pid
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sizes_are_clamped_to_what_a_terminal_takes() {
+        assert_eq!(super::clamp_size(0, 0), (1, 1));
+        assert_eq!(super::clamp_size(80, 24), (80, 24));
+        assert_eq!(super::clamp_size(u16::MAX, 1001), (1000, 1000));
+    }
 }

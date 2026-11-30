@@ -14,6 +14,16 @@
 //! Limits are hard and checked before anything else, so a hostile schema or
 //! value costs a bounded amount of work: sizes, nesting, property counts,
 //! and the size of every compiled pattern (patterns run in linear time).
+//!
+//! The crate also holds the other validator every client shares: workflow
+//! files, in [`workflow`] (the schema), [`workflow_check`] (the checks that
+//! read roles and plugins) and [`workflow_edit`] (format-preserving edits),
+//! and [`repo_trust`]: what a person approves of a team found in a repository.
+
+pub mod repo_trust;
+pub mod workflow;
+pub mod workflow_check;
+pub mod workflow_edit;
 
 use regex::Regex;
 use regex::RegexBuilder;
@@ -698,4 +708,56 @@ pub fn validate_text(schema: &str, value: &str) -> Outcome {
         return out;
     };
     validate(&s, &v)
+}
+
+/// A workflow file against a context, both as text: the answer every client reads.
+///
+/// `{"workflow": <normal form> | null, "unknown": [keys], "problems": [...],
+/// "estimate": {...} | null}`; `workflow` is null when the file has an error of
+/// its own, and the checks and the estimate run only on a file that has none
+/// (the estimate is null for a loop in `after` too). See [`workflow_check::Context::from_json`].
+pub fn validate_workflow_text(text: &str, context: &str) -> Value {
+    let ctx = match serde_json::from_str::<Value>(context) {
+        Ok(v) => workflow_check::Context::from_json(&v),
+        Err(_) => workflow_check::Context::from_json(&Value::Null),
+    };
+    let mut parsed = workflow::parse(text);
+    let mut problems = std::mem::take(&mut parsed.problems);
+    let mut estimate = Value::Null;
+    match ctx {
+        Err(mut bad) => problems.append(&mut bad),
+        Ok(ctx) => {
+            if let Some(wf) = &parsed.workflow {
+                problems.append(&mut workflow_check::check(wf, &ctx));
+                workflow::fill_lines(&mut problems, text);
+                problems.sort_by_key(|p| p.severity);
+                if let Some(e) = workflow_check::estimate(wf, &ctx) {
+                    estimate = e.to_json();
+                }
+            }
+        }
+    }
+    let mut list = Vec::new();
+    for p in &problems {
+        list.push(p.to_json());
+    }
+    json!({
+        "workflow": parsed.workflow.as_ref().map(workflow::Workflow::to_json),
+        "unknown": parsed.unknown,
+        "problems": list,
+        "estimate": estimate,
+    })
+}
+
+/// Edits of a workflow file, as text: `{"text": <new text>, "problems": []}`,
+/// or `{"text": null, "problems": [one]}` with nothing changed.
+pub fn edit_workflow_text(text: &str, edits: &str) -> Value {
+    let edits: Value = serde_json::from_str(edits).unwrap_or(Value::Null);
+    match workflow_edit::edit(text, &edits) {
+        Ok(out) => json!({ "text": out, "problems": [] }),
+        Err(message) => {
+            let p = workflow::WorkflowProblem::new(workflow::Severity::Error, "edit", "", message);
+            json!({ "text": null, "problems": [p.to_json()] })
+        }
+    }
 }

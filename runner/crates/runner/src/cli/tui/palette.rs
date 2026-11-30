@@ -603,6 +603,7 @@ impl App {
                     Pick::AllKeys => '?',
                     Pick::AgentSettings => 'S',
                     Pick::Files => 'F',
+                    Pick::Runs => 'T',
                     Pick::Wake => 'W',
                     Pick::Search => '/',
                     Pick::Action(_) | Pick::GoToTab => return,

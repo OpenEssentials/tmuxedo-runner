@@ -382,6 +382,11 @@ impl StreamMasker {
     }
 
     /// The held bytes have waited [`HOLDBACK`].
+    /// When held bytes become [`StreamMasker::due`], if any are held.
+    pub fn due_at(&self) -> Option<Instant> {
+        self.held_since.map(|t| t + HOLDBACK)
+    }
+
     pub fn due(&self, now: Instant) -> bool {
         self.held_since.is_some_and(|t| now.duration_since(t) >= HOLDBACK)
     }

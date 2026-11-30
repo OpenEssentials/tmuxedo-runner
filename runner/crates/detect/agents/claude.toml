@@ -1,9 +1,14 @@
 # Claude Code. Format and meaning: docs/design/agent-detection.md.
 agent = "claude"
 title = "Claude Code"
-revision = "2026-10-05.1"
+revision = "2026-11-12.1"
 launch = "claude"
 names = ["claude-code"]
+
+# The npm package's entry point, run by node (`claude.cmd` on Windows starts
+# `node …\node_modules\@anthropic-ai\claude-code\cli.js`).
+[process]
+scripts = ["@anthropic-ai/claude-code/cli.js"]
 
 # The window title spins during a turn: braille frames in older releases,
 # quarter circles (◐◑◒◓) since 2.1.228.

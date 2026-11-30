@@ -67,6 +67,9 @@ pub struct AgentHost {
     pub home: Option<PathBuf>,
     /// The agent's own configuration files, for `{"mentions": …}` probes.
     pub config_files: Vec<PathBuf>,
+    /// The Live tools add-on (crate::live_mcp): the runner serves live view,
+    /// so the agent gets its MCP server.
+    pub live_tools: bool,
 }
 
 impl AgentHost {

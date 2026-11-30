@@ -45,6 +45,10 @@ pub struct PluginSetEntry {
     pub items: Vec<String>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub values: Map<String, Value>,
+    /// Items that are off here but a role names: only a pane started as that
+    /// role gets them (`agent.start {role}`). Never part of the scope's own build.
+    #[serde(default, rename = "roleItems", skip_serializing_if = "Vec::is_empty")]
+    pub role_items: Vec<String>,
 }
 
 /// Plugin id → what it gets.
@@ -122,9 +126,23 @@ fn parse_scope(v: &Value, known: &BTreeSet<String>) -> PluginSetScope {
                 items.push(id.to_string());
             }
         }
+        let mut role_items: Vec<String> = Vec::new();
+        for i in e.get("roleItems").and_then(Value::as_array).into_iter().flatten() {
+            let Some(id) = i.as_str() else { continue };
+            if known.contains(id) && !items.iter().chain(&role_items).any(|x| x == id) {
+                role_items.push(id.to_string());
+            }
+        }
         let values = e.get("values").and_then(Value::as_object);
         let values = values.cloned().unwrap_or_default();
-        out.insert(plugin.clone(), PluginSetEntry { items, values });
+        out.insert(
+            plugin.clone(),
+            PluginSetEntry {
+                items,
+                values,
+                role_items,
+            },
+        );
     }
     out
 }
@@ -167,4 +185,32 @@ pub fn parse_plugin_set(v: &Value) -> Option<PluginSet> {
         machine: machine.unwrap_or_default(),
         projects,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn role_items_are_known_items_that_are_not_already_on() {
+        let set = parse_plugin_set(&json!({
+            "v": 1,
+            "items": [
+                { "id": "a", "kind": "mcp", "name": "a", "version": 1, "definition": {} },
+                { "id": "b", "kind": "mcp", "name": "b", "version": 1, "definition": {} },
+            ],
+            "machine": { "claude": { "items": ["a"], "roleItems": ["a", "b", "b", "gone", 7] } },
+            "projects": {},
+        }))
+        .unwrap();
+        assert_eq!(set.machine["claude"].items, ["a"]);
+        assert_eq!(set.machine["claude"].role_items, ["b"]);
+        // Written back as it came: the runner keeps the file it was sent.
+        let again = serde_json::to_value(&set).unwrap();
+        assert_eq!(again["machine"]["claude"]["roleItems"], json!(["b"]));
+        let bare = json!({ "v": 1, "items": [], "machine": { "claude": { "items": [] } }, "projects": {} });
+        let bare = serde_json::to_value(parse_plugin_set(&bare).unwrap()).unwrap();
+        assert!(bare["machine"]["claude"].get("roleItems").is_none());
+    }
 }

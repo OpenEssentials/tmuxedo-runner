@@ -25,6 +25,9 @@ closed with a link to that commit.
    - `packages/protocol/`: `npm ci && npm run typecheck && npm test`;
    - `apps/mac/` (on a Mac): `fastlane mac test` and `fastlane mac build` (see
      [apps/mac/README.md](apps/mac/README.md));
+   - `apps/windows/`: `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`,
+     `cargo test --locked --workspace`, and on Windows `cargo build --locked` in `apps/windows/app` (see
+     [apps/windows/README.md](apps/windows/README.md));
    - `python3 scripts/scrub.py`: the publication gate (no internal hosts, private addresses or personal
      details).
 3. **Wire format changes** touch the Rust code, the TypeScript code and the golden fixtures in

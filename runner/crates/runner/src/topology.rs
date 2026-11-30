@@ -639,6 +639,7 @@ impl State {
                 exited: None,
                 agent: None,
                 label: None,
+                workflow: None,
             },
             argv,
             gen: 1,
@@ -1181,6 +1182,25 @@ impl State {
         focus: Option<&str>,
         pattern: Option<&str>,
     ) -> TResult<Arranged> {
+        self.arrange_tab_gathering(tab, layout, extras, extras_layout, focus, pattern, false)
+    }
+
+    /// [`Self::arrange_tab`], and with `machine` a leaf may also come from a
+    /// tab of **another workspace** on this runner (`layout.arrange`
+    /// `gather: "machine"`, the tab merge of docs/design/pane-layouts.md
+    /// §15.1): its tab closes when emptied, and its workspace when that was
+    /// its last tab. Without it such a leaf is refused `cross_workspace`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arrange_tab_gathering(
+        &mut self,
+        tab: &str,
+        layout: Layout,
+        extras: &[String],
+        extras_layout: Option<Layout>,
+        focus: Option<&str>,
+        pattern: Option<&str>,
+        machine: bool,
+    ) -> TResult<Arranged> {
         let bad = |m: &str| TopoError("invalid_params", m.to_string());
         let t = self.tab(tab).ok_or_else(|| not_found("tab_not_found", tab))?;
         let ws = t.workspace_id.clone();
@@ -1195,7 +1215,7 @@ impl State {
             }
             match self.workspace_of(id) {
                 None => return Err(not_found("pane_not_found", id)),
-                Some((w, _)) if w != ws => {
+                Some((w, _)) if w != ws && !machine => {
                     return Err(TopoError(
                         "cross_workspace",
                         format!("pane {id} is in another workspace"),
@@ -1242,8 +1262,8 @@ impl State {
         // Checked: from here nothing fails.
         let mut out = Arranged::default();
         for id in leaves.iter().filter(|id| !current.contains(id)) {
-            let from = self.pane(id).expect("checked").pane.tab_id.clone();
-            self.detach_pane_from_tab(id, &from, &ws, &mut out.closed);
+            let (from_ws, from) = self.workspace_of(id).expect("checked");
+            self.detach_pane_from_tab(id, &from, &from_ws, &mut out.closed);
             self.pane_mut(id).expect("checked").pane.tab_id = tab.to_string();
             if !out.touched.contains(&from) {
                 out.touched.push(from);
@@ -1600,6 +1620,29 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.0, "cross_workspace");
         assert_eq!(s, kept);
+
+        // With gather "machine" it moves in, and its emptied workspace closes
+        // (proof:tab-merge/auto-split).
+        let (fws, _) = s.workspace_of(&foreign).unwrap();
+        let before_t1 = s.tab("w1:t1").unwrap().layout.clone();
+        let mut merged_layout = before_t1.clone();
+        let mut l = vec![];
+        layout_panes(&before_t1, &mut l);
+        let target = l[0].clone();
+        replace_leaf(&mut merged_layout, &target, &mut |old| Layout::Split {
+            dir: SplitDir::H,
+            ratio: 0.5,
+            a: Box::new(old),
+            b: Box::new(pane(&foreign)),
+        });
+        let a = s
+            .arrange_tab_gathering("w1:t1", merged_layout.clone(), &[], None, None, None, true)
+            .unwrap();
+        assert_eq!(s.tab("w1:t1").unwrap().layout, merged_layout);
+        assert_eq!(s.workspace_of(&foreign).unwrap().1, "w1:t1");
+        assert_eq!(a.closed.workspaces, vec![fws.clone()]);
+        assert!(s.workspace(&fws).is_none());
+        assert_eq!(panes(&s), panes(&kept), "no pane closes");
     }
 
     #[test]
