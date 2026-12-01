@@ -49,6 +49,12 @@ export const FLAG_EPHEMERAL = 0x02;
 export const CHAT_SESSION_ID = /^[A-Za-z0-9_-]{8,64}$/;
 /** The hello feature of a runner that serves agent chat (docs/protocol.md "Agent chat"). */
 export const CHAT_FEATURE = 'chat';
+/**
+ * The hello feature of a runner that sets a `chat.start` `env` on the chat's process
+ * (plan chat-start-env). A start with `env` on a runner without it is refused
+ * (`feature_missing`, by the gateway), never started without the env.
+ */
+export const CHAT_ENV_FEATURE = 'chat_env';
 
 // ── glance limits (docs/protocol.md "Glances"; decoding in glance.ts) ──
 /** Glance rate bounds and default (updates per second, per pane). */

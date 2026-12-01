@@ -13,6 +13,47 @@
  */
 import { CHAT_SESSION_ID, DataKind, decodeData, encodeData, FLAG_EPHEMERAL } from './frames.js';
 
+// ── a chat's own environment (`chat.start` `env`, plan chat-start-env) ──
+/** Limits on `chat.start` `env`: variables, a value's and the whole env's UTF-8 bytes. */
+export const CHAT_ENV_MAX_VARS = 16;
+export const CHAT_ENV_MAX_VALUE_BYTES = 8 * 1024;
+export const CHAT_ENV_MAX_TOTAL_BYTES = 32 * 1024;
+/** A variable name: upper case, digits and `_`, not starting with a digit, at most 64. */
+export const CHAT_ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
+/** Names a chat may never set: they change how programs are found or loaded, or run code at shell start. */
+export const CHAT_ENV_DENY: readonly string[] = ['PATH', 'HOME', 'SHELL', 'USER', 'NODE_OPTIONS', 'BASH_ENV', 'ENV', 'PROMPT_COMMAND'];
+/** Name prefixes and suffixes a chat may never set (`LD_*`, `DYLD_*`, `*_PRELOAD`). */
+export const CHAT_ENV_DENY_PREFIXES: readonly string[] = ['LD_', 'DYLD_'];
+export const CHAT_ENV_DENY_SUFFIXES: readonly string[] = ['_PRELOAD'];
+
+export function chatEnvNameDenied(name: string): boolean {
+  return CHAT_ENV_DENY.includes(name) || CHAT_ENV_DENY_PREFIXES.some((p) => name.startsWith(p)) || CHAT_ENV_DENY_SUFFIXES.some((s) => name.endsWith(s));
+}
+
+/**
+ * Why a `chat.start` `env` is refused, or null when it is fine. The refusal names the
+ * variable (never its value). `env_name_refused`: a denied name; `invalid_env`: anything else.
+ */
+export function chatEnvRefusal(env: unknown): { code: 'invalid_env' | 'env_name_refused'; message: string; name?: string } | null {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return { code: 'invalid_env', message: 'env must be an object of string to string.' };
+  const entries = Object.entries(env as Record<string, unknown>);
+  if (entries.length > CHAT_ENV_MAX_VARS) return { code: 'invalid_env', message: `env takes at most ${CHAT_ENV_MAX_VARS} variables.` };
+  const bytes = (s: string) => new TextEncoder().encode(s).byteLength;
+  let total = 0;
+  for (const [name, value] of entries) {
+    const shown = name.slice(0, 64);
+    if (!CHAT_ENV_NAME.test(name)) return { code: 'invalid_env', message: `env name ${JSON.stringify(shown)} must match [A-Z_][A-Z0-9_]{0,63}.`, name: shown };
+    if (chatEnvNameDenied(name)) return { code: 'env_name_refused', message: `env may not set ${name}.`, name };
+    if (typeof value !== 'string') return { code: 'invalid_env', message: `env ${name} must be a string.`, name };
+    if (value.includes('\0')) return { code: 'invalid_env', message: `env ${name} may not contain a NUL byte.`, name };
+    const n = bytes(value);
+    if (n > CHAT_ENV_MAX_VALUE_BYTES) return { code: 'invalid_env', message: `env ${name} is over ${CHAT_ENV_MAX_VALUE_BYTES} bytes.`, name };
+    total += bytes(name) + n;
+  }
+  if (total > CHAT_ENV_MAX_TOTAL_BYTES) return { code: 'invalid_env', message: `env is over ${CHAT_ENV_MAX_TOTAL_BYTES} bytes in all.` };
+  return null;
+}
+
 /** An event is at most this large after masking (bigger fields are cut, `truncated: true`). */
 export const CHAT_MAX_EVENT_BYTES = 256 * 1024;
 /** Tool output kept in an event: its head for reads, searches and fetches, its tail otherwise (`outputKept`). */
