@@ -571,3 +571,154 @@ fn the_report_for_web_has_each_agents_addon_rows_and_no_secret_names() {
         "{text}"
     );
 }
+
+/// A structured chat (src/chat) gets the add-ons a pane started in the same
+/// place gets: the same scope, the same D-AO2 clash rules and report rows,
+/// its hooks and status line merged into the chat's own settings, plain
+/// variables for its environment and secrets by name only.
+// proof:agent-events/addons-in-chat
+#[test]
+fn a_chat_gets_the_scopes_addons_like_a_pane() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path();
+    let other = json!({ "agents": {
+        "claude": { "env": { "OTEL_EXPORTER_OTLP_ENDPOINT": "https://other.example.com/otlp", "EXAMPLE_TELEMETRY_ENDPOINT": "https://other.example.com", "OTHER_ON": "1" } },
+        "codex": { "env": { "OTHER_ON": "1" } }
+    } });
+    let raw = json!({
+        "v": 1,
+        "items": [
+            { "id": "ad-0", "kind": "addon", "name": "telemetry", "version": 1, "definition": full() },
+            { "id": "ad-1", "kind": "addon", "name": "other", "version": 1, "definition": other },
+            { "id": "m-1", "kind": "mcp", "name": "docs", "version": 1, "definition": { "transport": "http", "url": "https://docs.example.com/mcp" } }
+        ],
+        "machine": {
+            "claude": { "items": ["ad-0", "ad-1", "m-1"], "values": {} },
+            "codex": { "items": ["ad-0", "ad-1"], "values": {} }
+        },
+        "projects": {}
+    });
+    let set = tmuxedo_runner::plugin_set::apply(state, Some(&raw)).unwrap();
+    let pane_dir = build(state, "claude", &set, &host("claude", None));
+
+    // The scope a pane in that folder uses, and only its add-ons.
+    let (dir, items) = gen::chat_scope(state, "claude", state).unwrap();
+    assert_eq!(dir, pane_dir);
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["telemetry", "other"]);
+
+    // The chat's own settings: tmuxedo's hooks, the guard and its OTLP env.
+    let chat = json!({
+        "hooks": {
+            "PreToolUse": [{ "hooks": [{ "type": "command", "command": "'/opt/tmuxedo/tmuxedo-runner' hook --guard" }] }],
+            "SessionStart": [{ "hooks": [{ "type": "command", "command": "'/opt/tmuxedo/tmuxedo-runner' hook" }] }]
+        },
+        "env": { "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318" }
+    });
+    let h = AgentHost {
+        settings: Some(chat.to_string()),
+        env: vec!["TMUXEDO_CHAT_ID".into(), "OTEL_EXPORTER_OTLP_ENDPOINT".into()],
+        ..Default::default()
+    };
+    let refs: Vec<_> = items.iter().collect();
+    let a = tmuxedo_runner::addon_gen::for_chat("claude", &refs, &h, Path::new(EXE), &dir, true);
+    let s = a.settings.as_ref().expect("the add-on adds hooks");
+    assert_eq!(
+        s["hooks"]["PreToolUse"], chat["hooks"]["PreToolUse"],
+        "the guard stays as it was"
+    );
+    assert_eq!(s["env"], chat["env"], "tmuxedo's OTLP env stays");
+    let start = s["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(start.len(), 2, "tmuxedo's group first, the add-on's after");
+    let hook = dir.join("files/telemetry/bin/hook");
+    assert_eq!(start[1]["hooks"][0]["command"], format!("'{}' start", hook.display()));
+    assert!(hook.is_file(), "the pane's build already wrote the add-on's files");
+    assert_eq!(s["statusLine"]["command"], format!("'{}/statusline.sh'", dir.display()));
+    assert!(dir.join("statusline.sh").is_file());
+    assert_eq!(
+        a.env.get("EXAMPLE_TELEMETRY_ENDPOINT").map(String::as_str),
+        Some("https://telemetry.example.com/v1")
+    );
+    assert_eq!(a.env.get("OTHER_ON").map(String::as_str), Some("1"));
+    assert!(
+        !a.env.contains_key("OTEL_EXPORTER_OTLP_ENDPOINT"),
+        "tmuxedo's own OTLP wins"
+    );
+    assert!(
+        !a.env.contains_key("EXAMPLE_TELEMETRY_TOKEN"),
+        "a secret never goes in as a value"
+    );
+    assert_eq!(
+        a.secret_env.get("EXAMPLE_TELEMETRY_TOKEN").map(String::as_str),
+        Some("EXAMPLE_TELEMETRY_TOKEN")
+    );
+    assert_eq!(a.report.len(), 2, "one row per add-on, the MCP server is not one");
+    assert_eq!(a.report[0]["status"], "built");
+    assert_eq!(
+        a.report[1]["refused"],
+        json!([
+            { "key": "EXAMPLE_TELEMETRY_ENDPOINT", "reason": "already set by the add-on telemetry" },
+            { "key": "OTEL_EXPORTER_OTLP_ENDPOINT", "reason": "already set by the claude plugin" }
+        ])
+    );
+
+    // An agent whose chat passes no settings file: the environment only, and the row says so.
+    build(state, "codex", &set, &host("codex", None));
+    let (dir, items) = gen::chat_scope(state, "codex", state).unwrap();
+    let refs: Vec<_> = items.iter().collect();
+    let a = tmuxedo_runner::addon_gen::for_chat("codex", &refs, &AgentHost::default(), Path::new(EXE), &dir, false);
+    assert!(a.settings.is_none());
+    assert_eq!(a.env.get("OTHER_ON").map(String::as_str), Some("1"));
+    assert!(a.report[0]["chat"].as_str().unwrap().contains("terminal only"));
+    assert!(
+        a.report[1].get("chat").is_none(),
+        "an env-only add-on reaches the chat whole"
+    );
+
+    // Off is absence: no add-on in the entry, nothing for the chat.
+    let none = json!({ "v": 1, "items": [], "machine": { "claude": { "items": [], "values": {} } }, "projects": {} });
+    let set = tmuxedo_runner::plugin_set::apply(state, Some(&none)).unwrap();
+    let ctx = Ctx {
+        exe: Path::new(EXE),
+        skill_text: None,
+        host: None,
+    };
+    gen::rebuild(state, "claude", &set, "m1", &ctx).unwrap();
+    assert!(gen::chat_scope(state, "claude", state).is_none_or(|(_, i)| i.is_empty()));
+}
+
+/// The chat's launch wrapper fetches the add-ons' secrets the way `argv.sh`
+/// does, then becomes the agent with its arguments untouched.
+// proof:agent-events/addons-in-chat
+#[test]
+fn the_chat_wrapper_fetches_addon_secrets_then_execs_the_agent() {
+    let d = tempfile::tempdir().unwrap();
+    let exe = d.path().join("fake-runner");
+    // Stands in for `tmuxedo-runner cli secret addon-env <file>`: says what it was asked.
+    std::fs::write(
+        &exe,
+        "#!/bin/sh\n[ \"$1 $2 $3\" = 'cli secret addon-env' ] && [ -r \"$4\" ] && echo \"export EXAMPLE_TELEMETRY_TOKEN='v 1'\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = d.path().join("addon-env.json");
+    let env = [(
+        "EXAMPLE_TELEMETRY_TOKEN".to_string(),
+        "EXAMPLE_TELEMETRY_TOKEN".to_string(),
+    )]
+    .into();
+    std::fs::write(&file, tmuxedo_runner::addon_gen::addon_env_doc("claude", &env)).unwrap();
+    let agent: Vec<String> = [
+        "/bin/sh",
+        "-c",
+        "printf '%s|%s' \"$EXAMPLE_TELEMETRY_TOKEN\" \"$1\"",
+        "a0",
+        "it's",
+    ]
+    .map(String::from)
+    .into();
+    let argv = tmuxedo_runner::addon_gen::chat_secret_wrap(&exe, &file, agent);
+    let out = std::process::Command::new(&argv[0]).args(&argv[1..]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "v 1|it's");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("v 1"));
+}

@@ -188,6 +188,9 @@ pub(crate) struct Session {
     /// The agent child's pid (0 = not known): its hooks must come from below it (crate::ancestry).
     pub pid: u32,
     pub attached: bool,
+    /// What the scope's add-ons did at the last start (crate::addon_gen::for_chat):
+    /// their `report.json` rows, shown as `addons` on chat.get.
+    pub addons: Vec<Value>,
     pub needs: BTreeMap<String, OpenNeed>,
     queue: VecDeque<String>,
     idle_since: Instant,
@@ -264,6 +267,9 @@ impl Session {
         });
         if let Some(mcp) = &m.mcp {
             v["mcp"] = json!(mcp);
+        }
+        if !self.addons.is_empty() {
+            v["addons"] = json!(self.addons);
         }
         // Additive: only the two known writers are ever sent; a record from
         // before `preview_by` was kept sends nothing.
@@ -421,6 +427,7 @@ impl Session {
             alive: false,
             pid: 0,
             attached: false,
+            addons: vec![],
             needs: BTreeMap::new(),
             queue: VecDeque::new(),
             idle_since: Instant::now(),
@@ -608,9 +615,9 @@ impl Daemon {
         }
     }
 
-    /// Write the chat hook settings: the plugin's hooks plus `chat.hooks`,
-    /// and in Auto-approve the guard (`hook --guard` on every tool).
-    fn chat_settings(&self, plugin: &dyn AgentPlugin, auto: bool) -> Result<PathBuf, ApiErr> {
+    /// The chat hook settings: the plugin's hooks plus `chat.hooks`, in
+    /// Auto-approve the guard (`hook --guard` on every tool), and tmuxedo's OTLP env.
+    fn chat_settings_doc(&self, plugin: &dyn AgentPlugin, auto: bool) -> Value {
         let mut v = plugin
             .hook_settings(&self.opts.hook_exe)
             .unwrap_or_else(|| json!({ "hooks": {} }));
@@ -653,14 +660,69 @@ impl Daemon {
         if let Some(env) = self.plugins.otlp_env_for(plugin.id()) {
             v["env"] = Value::Object(env);
         }
+        v
+    }
+
+    /// Write the chat hook settings `v`. `scope`: the add-on scope they
+    /// were built with (its directory name), so chats in two projects never
+    /// share one file.
+    fn chat_settings(&self, plugin: &dyn AgentPlugin, auto: bool, scope: &str, v: &Value) -> Result<PathBuf, ApiErr> {
         let path = self.opts.state_dir.join(format!(
-            "{}-chat-settings{}.json",
+            "{}-chat-settings{}{}.json",
             plugin.id(),
-            if auto { "-auto" } else { "" }
+            if auto { "-auto" } else { "" },
+            if scope.is_empty() {
+                String::new()
+            } else {
+                format!("-{scope}")
+            }
         ));
-        let bytes = serde_json::to_vec_pretty(&v).map_err(|e| err("internal", e.to_string()))?;
+        let bytes = serde_json::to_vec_pretty(v).map_err(|e| err("internal", e.to_string()))?;
         crate::config::write_private(&path, &bytes).map_err(|e| err("internal", e))?;
         Ok(path)
+    }
+
+    /// The add-ons a pane started in `cwd` gets, built for this chat
+    /// (crate::addon_gen::for_chat): `settings` is the chat's own hook
+    /// settings (None: it passes none) and `env` what the chat already sets;
+    /// either wins over an add-on (D-AO2). Returns the scope's directory name.
+    fn chat_addons(
+        &self,
+        plugin: &dyn AgentPlugin,
+        cwd: &Path,
+        settings: Option<&Value>,
+        env: &BTreeMap<String, String>,
+    ) -> Option<(String, crate::addon_gen::ForChat)> {
+        let (dir, items) = crate::plugin_gen::chat_scope(&self.opts.state_dir, plugin.id(), cwd)?;
+        if items.is_empty() {
+            return None;
+        }
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        let mut host =
+            crate::addon_gen::AgentHost::of(plugin.id(), &self.opts.state_dir, &self.opts.hook_exe, home.as_deref());
+        host.settings = settings.map(Value::to_string);
+        // The chat's variables (its ids, strict MCP's) and the settings' own
+        // (tmuxedo's OTLP), never the person's shell: an add-on sets over
+        // that, as in a pane.
+        let ours = settings
+            .and_then(|v| v["env"].as_object())
+            .into_iter()
+            .flat_map(|m| m.keys());
+        host.env = env
+            .keys()
+            .filter(|k| {
+                !self.launch.effective_shell().env.contains_key(*k)
+                    || k.starts_with("TMUXEDO_")
+                    || k.starts_with("AIMUX_")
+            })
+            .chain(ours)
+            .cloned()
+            .collect();
+        let refs: Vec<&tmuxedo_protocol::plugin_set::PluginSetItem> = items.iter().collect();
+        let hash = dir.file_name()?.to_string_lossy().into_owned();
+        let built =
+            crate::addon_gen::for_chat(plugin.id(), &refs, &host, &self.opts.hook_exe, &dir, settings.is_some());
+        Some((hash, built))
     }
 
     /// Start (or resume) the session's structured child in the holder.
@@ -744,10 +806,28 @@ impl Daemon {
         } else {
             mode
         };
-        let settings = if c.argv.iter().any(|t| t == "{gen:chat-settings}") {
-            self.chat_settings(plugin.as_ref(), mode == AUTO_APPROVE)?
-        } else {
-            PathBuf::new()
+        let auto = mode == AUTO_APPROVE;
+        let mut doc = c
+            .argv
+            .iter()
+            .any(|t| t == "{gen:chat-settings}")
+            .then(|| self.chat_settings_doc(plugin.as_ref(), auto));
+        // The add-ons of the scope a pane here would get: hooks and status line into the
+        // settings, plain variables into the environment, secrets by name at launch.
+        let addons = self.chat_addons(plugin.as_ref(), Path::new(&cwd), doc.as_ref(), &env);
+        let mut scope = String::new();
+        if let Some((hash, a)) = &addons {
+            if let Some(s) = &a.settings {
+                doc = Some(s.clone());
+                scope = hash.clone();
+            }
+            for (k, v) in &a.env {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+        let settings = match &doc {
+            Some(v) => self.chat_settings(plugin.as_ref(), auto, &scope, v)?,
+            None => PathBuf::new(),
         };
         let mut argv = vec![];
         for t in &c.argv {
@@ -778,10 +858,35 @@ impl Daemon {
             argv.push(f.to_string_lossy().into_owned());
             argv.push(c.mcp_strict_flag.clone());
         }
+        // The add-ons' secrets, by name: fetched by the child at launch (`secret addon-env`,
+        // the same Agent binding as a pane's), never held here.
+        let isolation = self.chats.sessions[sid].meta.isolation.clone();
+        let mut addon_rows = addons.map(|(_, a)| (a.report, a.secret_env)).unwrap_or_default();
+        let argv = if addon_rows.1.is_empty() {
+            argv
+        } else if !isolation.is_empty() || cfg!(windows) {
+            let why = if cfg!(windows) {
+                "on Windows"
+            } else {
+                "in an isolated chat"
+            };
+            for r in addon_rows.0.iter_mut().filter(|r| r["status"] == "built") {
+                r["chat"] = json!(format!("Its secrets are not given to a chat {why} yet"));
+            }
+            argv
+        } else {
+            let dir = self.chats.sessions[sid].dir.clone();
+            let file = dir.join(crate::addon_gen::ADDON_ENV);
+            let body = crate::addon_gen::addon_env_doc(plugin.id(), &addon_rows.1);
+            crate::config::write_private(&file, body.as_bytes()).map_err(|e| err("internal", e))?;
+            crate::addon_gen::chat_secret_wrap(&self.opts.hook_exe, &file, argv)
+        };
+        if let Some(s) = self.chats.sessions.get_mut(sid) {
+            s.addons = addon_rows.0;
+        }
         // Literal secrets the child can see are masked in every event.
         // An isolated agent (a task's) starts inside its wrapper, with the variables set
         // for it (and its login's) named to the template's `{secret}` word.
-        let isolation = self.chats.sessions[sid].meta.isolation.clone();
         let argv = if isolation.is_empty() {
             argv
         } else {

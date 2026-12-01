@@ -594,13 +594,97 @@ pub fn prelude(b: &Built, exe: &Path, dir: &Path) -> String {
     s
 }
 
+/// What the scope's add-ons give a structured chat (crate::chat): the same
+/// build as a pane's ([`apply`]: the D-AO2 clash rules, the probes, the
+/// report rows), taken apart for a child the runner starts itself.
+#[derive(Debug, Default, PartialEq)]
+pub struct ForChat {
+    /// The chat's hook settings with the add-ons' hooks and the chained
+    /// status line; None when no add-on adds to them (or the chat has none).
+    pub settings: Option<Value>,
+    /// Plain variables for the child's environment.
+    pub env: BTreeMap<String, String>,
+    /// Variable → secret name, fetched at launch (never a value here).
+    pub secret_env: BTreeMap<String, String>,
+    /// One row per add-on, as in `report.json`.
+    pub report: Vec<Value>,
+}
+
+/// Build the add-ons of `items` for a chat of `plugin`. `host.settings` is the
+/// chat's own hook settings and `host.env` every variable the chat already
+/// sets; `dir` is the scope's directory a pane of the same project uses
+/// (its `files/` and `statusline.sh` are already written there).
+/// `with_settings`: the chat passes a settings file (`{gen:chat-settings}`);
+/// without one, an add-on's hooks, status line and config keys do not reach
+/// the chat, and its row says so.
+pub fn for_chat(
+    plugin: &str,
+    items: &[&PluginSetItem],
+    host: &AgentHost,
+    exe: &Path,
+    dir: &Path,
+    with_settings: bool,
+) -> ForChat {
+    let mut b = Built::default();
+    apply(&mut b, plugin, items, Some(host), exe, dir);
+    let settings = match (with_settings, &b.hook_settings) {
+        (true, Some(f)) => b.files.get(f).and_then(|s| serde_json::from_str(s).ok()),
+        _ => None,
+    };
+    let mut report = b.report;
+    if !with_settings {
+        let label = agent_label(plugin);
+        for (item, r) in addons(items).into_iter().zip(report.iter_mut()) {
+            let part = parse_addon(&item.definition)
+                .ok()
+                .and_then(|a| a.agents.get(plugin).cloned());
+            let more = part.is_some_and(|p| !p.hooks.is_empty() || !p.config.is_empty() || p.statusline.is_some());
+            if r["status"] == "built" && more {
+                r["chat"] = json!(format!(
+                    "Its environment reaches {label} chats; its hooks and settings reach {label} in a terminal only"
+                ));
+            }
+        }
+    }
+    ForChat {
+        settings,
+        env: b.env,
+        secret_env: b.secret_env,
+        report,
+    }
+}
+
 /// `addon-env.json`: which variable takes which secret (names only).
 pub fn addon_env_file(plugin: &str, b: &Built) -> Option<String> {
     if b.secret_env.is_empty() {
         return None;
     }
-    let doc = json!({ "v": 1, "plugin": plugin, "env": b.secret_env });
-    Some(serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n")
+    Some(addon_env_doc(plugin, &b.secret_env))
+}
+
+/// The body of an `addon-env.json` for `env` (variable → secret name).
+pub fn addon_env_doc(plugin: &str, env: &BTreeMap<String, String>) -> String {
+    let doc = json!({ "v": 1, "plugin": plugin, "env": env });
+    serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n"
+}
+
+/// A chat's argv that first fetches the add-ons' secrets of `file` (as a
+/// pane's `argv.sh` does), then becomes the agent: `exec` keeps the pid the
+/// runner started, which is what the secret request is checked against.
+pub fn chat_secret_wrap(exe: &Path, file: &Path, argv: Vec<String>) -> Vec<String> {
+    let script = format!(
+        "eval \"$({} cli secret addon-env {} 2>/dev/null)\"; exec \"$@\"",
+        sh_quote(&exe.to_string_lossy()),
+        sh_quote(&file.to_string_lossy())
+    );
+    let mut out = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        script,
+        "tmuxedo-chat".to_string(),
+    ];
+    out.extend(argv);
+    out
 }
 
 /// The secret names an `addon-env.json` asks for, each once.

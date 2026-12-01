@@ -650,6 +650,33 @@ impl Daemon {
             .or_else(|| self.pane_by_ancestry(pid))
     }
 
+    /// The chat whose agent child `pid` is or runs below (its launch
+    /// wrapper asks for the add-ons' secrets, crate::addon_gen::for_chat).
+    #[cfg(unix)]
+    pub(crate) fn chat_of_pid(&self, pid: i32) -> Option<String> {
+        let mut p = pid;
+        for _ in 0..64 {
+            if let Some(s) = self
+                .chats
+                .sessions
+                .values()
+                .find(|s| s.alive && s.pid > 0 && s.pid as i32 == p)
+            {
+                return Some(s.meta.id.clone());
+            }
+            p = parent_pid(p)?;
+            if p <= 1 {
+                return None;
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn chat_of_pid(&self, _pid: i32) -> Option<String> {
+        None
+    }
+
     /// A process that started its own session (a daemonising tool): walk its parents.
     #[cfg(unix)]
     fn pane_by_ancestry(&self, pid: i32) -> Option<String> {
@@ -718,9 +745,19 @@ impl Daemon {
             "secret.git_credential" | "secret.agent_env" => {
                 // (env name, secret name) pairs a setup profile asks for.
                 let mut renames: Vec<(String, String)> = vec![];
-                let Some(pane) = pane else {
+                // A chat's agent child may ask for its add-ons' secrets only
+                // (`names`, crate::addon_gen::for_chat): never git's, never
+                // the agent's own set.
+                let chat = match (&pane, peer) {
+                    (None, Some(pid)) if method == "secret.agent_env" && params["names"].is_array() => {
+                        self.chat_of_pid(pid)
+                    }
+                    _ => None,
+                };
+                let Some(pane) = pane.or_else(|| chat.clone()) else {
                     return crate::api::respond(reply, Err(err("forbidden", "only from a tmuxedo pane")), self);
                 };
+                let pane_id = chat.is_none().then(|| pane.clone());
                 let (names, purpose) = if method == "secret.git_credential" {
                     let host = params["host"].as_str().unwrap_or("").to_ascii_lowercase();
                     let p = Purpose {
@@ -744,7 +781,7 @@ impl Daemon {
                     let p = Purpose {
                         kind: "agent".into(),
                         plugin: Some(plugin),
-                        pane_id: Some(pane),
+                        pane_id,
                         ..Default::default()
                     };
                     // `names`: only these (an add-on's, crate::addon_gen); the

@@ -1230,6 +1230,46 @@ pub fn lookup(root: &Path, cwd: &Path) -> Option<PathBuf> {
     argv.is_file().then_some(argv)
 }
 
+/// The scope a chat of `plugin` started in `cwd` gets (crate::chat): the
+/// directory a pane there would use and the add-ons of its entry, by the
+/// same project rule as [`lookup`]. None when nothing is built for it.
+pub fn chat_scope(state_dir: &Path, plugin: &str, cwd: &Path) -> Option<(PathBuf, Vec<PluginSetItem>)> {
+    let root = root(state_dir, plugin);
+    let index: Value = serde_json::from_str(&std::fs::read_to_string(root.join(INDEX)).ok()?).ok()?;
+    let listed = index["projects"].as_object()?;
+    let keys: crate::project::Projects = listed.keys().map(|k| (k.clone(), BTreeMap::new())).collect();
+    let machine = index["machine"].as_str().unwrap_or_default();
+    let project = crate::project::Resolver::default().project_for(cwd, machine, &keys);
+    let hash = match &project {
+        Some(k) => listed[k].as_str(),
+        None => index["default"].as_str(),
+    }?;
+    if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dir = root.join(hash);
+    if !dir.join(ARGV).is_file() {
+        return None;
+    }
+    let set = crate::plugin_set::load(state_dir)?;
+    let scope = project
+        .as_ref()
+        .and_then(|k| set.projects.get(k))
+        .unwrap_or(&set.machine);
+    let items = scope
+        .get(plugin)
+        .map(|e| {
+            e.items
+                .iter()
+                .filter_map(|id| set.item(id))
+                .filter(|i| i.kind == tmuxedo_protocol::addon::KIND)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((dir, items))
+}
+
 /// What the add-ons did on this machine, for web (the `addon_report` event,
 /// docs/protocol.md): each agent's machine scope's add-on rows from
 /// `report.json`, as `{items: [{plugin, name, status, reason?, refused?}]}`.
