@@ -97,7 +97,30 @@ pub struct TState {
     /// translator stays pure, so the host sets it before [`TState::line`].
     #[serde(skip)]
     pub now_ms: u64,
+    /// Each model's context window (tokens), as a turn's `result` reported
+    /// it, so `agent.context` can say how full the context is.
+    #[serde(default)]
+    pub windows: BTreeMap<String, u64>,
+    /// The main agent's latest request, not yet sent as `agent.context`.
+    #[serde(skip)]
+    pub ctx: Option<Ctx>,
+    /// When the last `agent.context` went out (the host's clock).
+    #[serde(skip)]
+    pub ctx_at: Option<u64>,
 }
+
+/// What one request to the model used (see [`TState::context`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ctx {
+    pub input: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub output: Option<u64>,
+    pub model: Option<String>,
+}
+
+/// The least time between two `agent.context` events for one chat.
+pub const CONTEXT_EVERY_MS: u64 = 30_000;
 
 /// A call that was announced and has no result yet.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -416,7 +439,48 @@ fn result_text(c: &Value) -> String {
     }
 }
 
+impl Ctx {
+    fn counted(&self) -> bool {
+        self.input.is_some() || self.cache_read.is_some() || self.cache_write.is_some()
+    }
+
+    /// Take the counts a `usage` object has; the rest keep their value.
+    fn read(&mut self, u: &Value) {
+        let n = |k: &str| u.get(k).and_then(Value::as_u64);
+        for (slot, k) in [
+            (&mut self.input, "input_tokens"),
+            (&mut self.cache_read, "cache_read_input_tokens"),
+            (&mut self.cache_write, "cache_creation_input_tokens"),
+            (&mut self.output, "output_tokens"),
+        ] {
+            if let Some(x) = n(k) {
+                *slot = Some(x);
+            }
+        }
+    }
+}
+
 impl TState {
+    /// The pending reading as `agent.context` (nothing when there is none).
+    fn context(&mut self) -> Vec<Emit> {
+        let Some(c) = self.ctx.take() else { return vec![] };
+        let used = c.input.unwrap_or(0) + c.cache_read.unwrap_or(0) + c.cache_write.unwrap_or(0);
+        let context_pct = c
+            .model
+            .as_ref()
+            .and_then(|m| self.windows.get(m))
+            .map(|&w| (used as f64 * 1000.0 / w as f64).round() / 10.0);
+        self.ctx_at = Some(self.now_ms);
+        vec![top(ChatBody::AgentContext {
+            input_tokens: c.input,
+            cache_read_tokens: c.cache_read,
+            cache_write_tokens: c.cache_write,
+            output_tokens: c.output,
+            context_pct,
+            model: c.model,
+        })]
+    }
+
     fn next_done_id(&mut self, msg: &str) -> String {
         let n = self.done_blocks.entry(msg.to_string()).or_insert(0);
         *n += 1;
@@ -583,7 +647,21 @@ impl TState {
     fn stream(&mut self, e: &Value) -> Vec<Emit> {
         match s(e, "type") {
             "message_start" => {
-                self.msg = e["message"].get("id").and_then(Value::as_str).map(str::to_owned);
+                let m = &e["message"];
+                let model = m
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(|x| cut_chars(strip_controls(x).trim(), 64))
+                    .filter(|x| !x.is_empty())
+                    .or_else(|| self.model.clone());
+                let mut c = Ctx {
+                    model,
+                    ..Ctx::default()
+                };
+                c.read(&m["usage"]);
+                // A request with no counts says nothing about the context.
+                self.ctx = c.counted().then_some(c);
+                self.msg = m.get("id").and_then(Value::as_str).map(str::to_owned);
                 self.msg_blocks = 0;
                 self.think_start = None;
                 self.thought_ms.clear();
@@ -615,6 +693,31 @@ impl TState {
                     message_id: format!("{msg}:{}", self.msg_blocks.max(1)),
                     text: text.to_string(),
                 })]
+            }
+            "message_delta" => {
+                if let Some(c) = &mut self.ctx {
+                    c.read(&e["usage"]);
+                }
+                let mut out = vec![];
+                let said = match s(&e["delta"], "stop_reason") {
+                    "max_tokens" => Some(("max_tokens", "The agent's reply was cut off at its length limit.")),
+                    "refusal" => Some(("refusal", "The model declined to continue.")),
+                    _ => None,
+                };
+                if let Some((code, text)) = said {
+                    out.push(top(ChatBody::Notice {
+                        code: code.into(),
+                        text: text.into(),
+                        native: Some("stop_reason".into()),
+                    }));
+                }
+                let due = self
+                    .ctx_at
+                    .is_none_or(|at| self.now_ms.saturating_sub(at) >= CONTEXT_EVERY_MS);
+                if due {
+                    out.extend(self.context());
+                }
+                out
             }
             _ => vec![],
         }
@@ -956,6 +1059,17 @@ impl TState {
         } else {
             vec![]
         };
+        // Each model's context window, then the turn's last reading (always sent).
+        if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
+            for (model, u) in mu.iter().take(16) {
+                if let Some(w) = u.get("contextWindow").and_then(Value::as_u64).filter(|w| *w > 0) {
+                    if self.windows.len() < 16 || self.windows.contains_key(model) {
+                        self.windows.insert(cut_chars(model, 64), w);
+                    }
+                }
+            }
+        }
+        out.extend(self.context());
         self.tools.clear();
         self.open.clear();
         self.denials.clear();
@@ -2144,6 +2258,95 @@ mod tests {
         // High risk: no allow_session.
         let hi = needs_item(&json!({"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"git push"},"permission_suggestions":[{}]}), "n2", "t", "/w").unwrap();
         assert_eq!((hi.risk.as_str(), hi.options.len()), ("high", 2));
+    }
+
+    /// Each top-level request's usage becomes `agent.context`: at most one per
+    /// 30 s, the turn's last always before `turn.done`, the fill in percent once
+    /// a `result` named the model's window, a helper's requests never, and a
+    /// reply cut off at its length limit (or refused) also gives a notice.
+    #[test]
+    fn agent_context_from_stream_usage_is_throttled() {
+        // proof:agent-events/context
+        let ev = |e: Value| json!({"type":"stream_event","event":e,"parent_tool_use_id":null});
+        let start = |id: &str, input: u64, read: u64, write: u64| {
+            ev(
+                json!({"type":"message_start","message":{"id":id,"model":"claude-sonnet-5-5","usage":{
+                "input_tokens":input,"cache_read_input_tokens":read,"cache_creation_input_tokens":write,"output_tokens":16}}}),
+            )
+        };
+        let delta = |stop: &str, out: u64| {
+            ev(json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":out}}))
+        };
+        let types = |e: &[Emit]| e.iter().map(|x| x.body.kind()).collect::<Vec<_>>();
+        let mut t = TState {
+            now_ms: 1_000,
+            ..TState::default()
+        };
+        // The first request: sent when it ends, with no percentage (no window known yet).
+        assert!(t.line(&start("m1", 2, 0, 18_123), &no).is_empty());
+        let e = t.line(&delta("tool_use", 118), &no);
+        assert_eq!(types(&e), ["agent.context"]);
+        assert!(e[0].body.ephemeral() && e[0].agent_path.is_none());
+        assert_eq!(
+            serde_json::to_value(&e[0].body).unwrap(),
+            json!({"type":"agent.context","inputTokens":2,"cacheReadTokens":0,"cacheWriteTokens":18123,"outputTokens":118,"model":"claude-sonnet-5-5"})
+        );
+        // Within 30 s: held back; the turn's end sends the latest, before turn.done.
+        t.now_ms = 1_000 + CONTEXT_EVERY_MS - 1;
+        t.line(&start("m2", 3, 18_123, 124), &no);
+        assert!(t.line(&delta("end_turn", 151), &no).is_empty());
+        let result =
+            json!({"type":"result","subtype":"success","modelUsage":{"claude-sonnet-5-5":{"contextWindow":1_000_000}}});
+        let e = t.line(&result, &no);
+        assert_eq!(types(&e), ["agent.context", "turn.done"]);
+        let c = serde_json::to_value(&e[0].body).unwrap();
+        assert_eq!(
+            (c["inputTokens"].as_u64(), c["outputTokens"].as_u64()),
+            (Some(3), Some(151))
+        );
+        // The window from that result: (3 + 18123 + 124) / 1M = 1.825 % → 1.8.
+        assert_eq!(c["contextPct"], 1.8);
+        assert_eq!(t.windows.get("claude-sonnet-5-5"), Some(&1_000_000));
+        // A later turn: 30 s on, the percentage is known from the start.
+        t.now_ms += CONTEXT_EVERY_MS;
+        t.line(&start("m3", 1, 500_000, 0), &no);
+        let e = t.line(&delta("max_tokens", 64_000), &no);
+        assert_eq!(types(&e), ["notice", "agent.context"]);
+        let ChatBody::Notice { code, text, .. } = &e[0].body else {
+            panic!()
+        };
+        assert_eq!(
+            (code.as_str(), text.as_str()),
+            ("max_tokens", "The agent's reply was cut off at its length limit.")
+        );
+        assert!(!e[0].body.ephemeral());
+        assert_eq!(serde_json::to_value(&e[1].body).unwrap()["contextPct"], 50.0);
+        // A refusal is told even when the reading is held back.
+        t.line(&start("m4", 1, 0, 0), &no);
+        let e = t.line(&delta("refusal", 3), &no);
+        assert_eq!(types(&e), ["notice"]);
+        let ChatBody::Notice { code, .. } = &e[0].body else {
+            panic!()
+        };
+        assert_eq!(code, "refusal");
+        // Nothing pending after a flush: a turn with no request sends no reading.
+        t.line(&result, &no);
+        assert_eq!(types(&t.line(&result, &no)), ["turn.done"]);
+        // A helper's requests, and a request with no counts, give nothing.
+        t.now_ms += 10 * CONTEXT_EVERY_MS;
+        let mut helper = start("h1", 9, 9, 9);
+        helper["parent_tool_use_id"] = json!("task1");
+        t.line(&helper, &no);
+        let mut hd = delta("max_tokens", 9);
+        hd["parent_tool_use_id"] = json!("task1");
+        assert!(t.line(&hd, &no).is_empty());
+        t.line(&ev(json!({"type":"message_start","message":{"id":"m5"}})), &no);
+        assert!(t.line(&delta("end_turn", 1), &no).is_empty());
+        assert_eq!(t.unknown, 0);
+        // The window is saved with the state; the throttle and the pending reading are not.
+        let saved = serde_json::to_value(&t).unwrap();
+        assert_eq!(saved["windows"]["claude-sonnet-5-5"], 1_000_000);
+        assert!(saved.get("ctx").is_none() && saved.get("ctx_at").is_none());
     }
 
     /// The two `api_retry` lines are the real ones from the recorded session

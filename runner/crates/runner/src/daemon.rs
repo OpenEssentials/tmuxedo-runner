@@ -367,6 +367,8 @@ pub struct Daemon {
     by_hid: HashMap<String, String>,
     /// The last `addon_report` sent (crate::plugin_gen::addon_report).
     addon_report: Option<Value>,
+    /// Add-ons that receive agent status events here (crate::addon_events).
+    pub(crate) addon_events: crate::addon_events::Sinks,
     gw: Option<gateway::GwLink>,
     /// Frames the outbound queue had no room for, in order (audit P2-5:
     /// the daemon never awaits the connection).
@@ -937,6 +939,7 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
     let usage_lazy_saved = crate::usage::lazy::load(&opts.state_dir);
     let mut d = Daemon {
         addon_report: None,
+        addon_events: Default::default(),
         shell: shell_argv[0].clone(),
         opts,
         state,
@@ -1232,7 +1235,9 @@ impl Daemon {
     pub(crate) fn sync_plugin_set(&mut self) -> bool {
         let dir = self.opts.state_dir.clone();
         let roles = crate::role_set::load(&dir);
-        let set = match crate::plugin_set::load(&dir) {
+        let kept = crate::plugin_set::load(&dir);
+        self.addon_events.update(kept.as_ref(), &dir);
+        let set = match kept {
             Some(set) => set,
             // Roles alone are built too (as helpers), against an empty set.
             // So are the Live tools (crate::live_mcp) while live view is served.

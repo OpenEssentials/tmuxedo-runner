@@ -14,7 +14,7 @@
 # Stages:
 #   toolchain  Rust 1.96.1 (+clippy, rustfmt), musl + Apple targets, zig, cargo-zigbuild
 #   vpx        static libvpx (VP8/VP9 encoders only) for each release target, built with zig cc
-#   test       cargo fmt --check, clippy -D warnings, cargo test (real PTYs, sockets),
+#   test       cargo fmt --check, clippy -D warnings, cargo nextest (one retry per test; real PTYs, sockets),
 #              plus the live video tests again with --features vpx against Debian's libvpx
 #   build      four release binaries with --features vpx (tmuxedo-runner-<key>, plus aimux-runner-<key>
 #              symlinks for pre-rename installers and links) + install.sh + manifest.json in /dist
@@ -99,16 +99,30 @@ ENV CARGO_TERM_COLOR=never TMUXEDO_TEST_WAIT_SCALE=4
 # ssh key test signs and logs in through a software TPM (tests/secrets/ssh_agent.rs).
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-server libvpx-dev dbus-daemon swtpm \
  && rm -rf /var/lib/apt/lists/*
+# cargo-nextest: one retry per test (.config/nextest.toml, profile ci), so a flake costs seconds rather
+# than the whole job, and a JUnit report that names every test that passed only on its retry.
+ARG NEXTEST_VERSION=0.9.152
+RUN set -eux; case "$(uname -m)" in aarch64) p=linux-arm;; *) p=linux;; esac; \
+    curl -fsSL "https://get.nexte.st/${NEXTEST_VERSION}/$p" | tar -xz -C /usr/local/cargo/bin; \
+    cargo nextest --version
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=tmuxedo-cargo-registry \
     --mount=type=cache,target=/w/runner/target,id=tmuxedo-runner-target-test \
-    cargo fmt --all --check \
- && cargo clippy --locked --workspace --all-targets -- -D warnings \
- && cargo test --locked --workspace \
- && TMUXEDO_REQUIRE_VPX=1 cargo clippy --locked -p tmuxedo-runner --all-targets --features vpx -- -D warnings \
- && TMUXEDO_REQUIRE_VPX=1 cargo test --locked -p tmuxedo-runner --features vpx live \
- && cargo clippy --locked -p tmuxedo-runner --all-targets --features wayland -- -D warnings \
- && cargo test --locked -p tmuxedo-runner --features wayland --lib live_wayland \
- && touch /tested
+    set -e; mkdir -p /test-out; \
+    junit() { cp target/nextest/ci/junit.xml "/test-out/$1.xml"; }; \
+    cargo fmt --all --check; \
+    cargo clippy --locked --workspace --all-targets -- -D warnings; \
+    cargo nextest run --locked --workspace --profile ci; junit workspace; \
+    cargo test --locked --workspace --doc; \
+    TMUXEDO_REQUIRE_VPX=1 cargo clippy --locked -p tmuxedo-runner --all-targets --features vpx -- -D warnings; \
+    TMUXEDO_REQUIRE_VPX=1 cargo nextest run --locked -p tmuxedo-runner --features vpx --profile ci live; junit vpx; \
+    cargo clippy --locked -p tmuxedo-runner --all-targets --features wayland -- -D warnings; \
+    cargo nextest run --locked -p tmuxedo-runner --features wayland --profile ci --lib live_wayland; junit wayland; \
+    touch /tested
+
+# The JUnit reports alone, exported by the runner workflow's test job (outputs: type=local) for
+# scripts/ci/flaky.py: tests that passed only on their retry go to the job summary and a `flaky` issue.
+FROM scratch AS test-report
+COPY --from=test /test-out/ /
 
 # Line and branch coverage of crates/detect, gated at 100 % (scripts/detect-coverage.sh).
 # As a normal user: one platform test needs a directory it cannot list, which root always can.

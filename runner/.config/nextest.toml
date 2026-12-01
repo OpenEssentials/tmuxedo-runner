@@ -1,0 +1,15 @@
+# cargo-nextest profiles. CI (runner/Dockerfile.downloads, stage `test`) runs `--profile ci`.
+#
+# One retry per test: a flake costs that one test's seconds, not a re-run of the whole 25-minute job.
+# A test that passes only on its retry still passes the build, but it is listed in the job summary and
+# filed as a `flaky` issue (scripts/ci/flaky.py reads the JUnit report below), so it is fixed or
+# quarantined rather than hidden. Plan ci-efficiency, item retry.
+[profile.ci]
+retries = 1
+# Run everything: a red build should name every failure, not the first.
+fail-fast = false
+failure-output = "immediate-final"
+
+[profile.ci.junit]
+# target/nextest/ci/junit.xml; the Dockerfile copies it out of the cache mount to /test-out.
+path = "junit.xml"

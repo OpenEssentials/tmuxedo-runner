@@ -3,6 +3,7 @@
 //! self-update). The PTY holder lives in `tmuxedo-holder`; the emulator in
 //! `tmuxedo-emu`; the wire protocol in `tmuxedo-protocol`.
 
+pub mod addon_events;
 pub mod addon_gen;
 pub mod addon_test;
 pub mod agent;
@@ -51,6 +52,7 @@ pub mod live_wayland;
 pub mod live_window;
 pub mod local;
 pub mod login_relay;
+pub mod managed;
 pub mod mcp_pin;
 pub mod mcp_test;
 pub mod memory_warn;

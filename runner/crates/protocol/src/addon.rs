@@ -27,6 +27,14 @@ pub const MAX_EVENTS: usize = 16;
 pub const MAX_HOOKS: usize = 8;
 pub const MAX_CONFIG: usize = 64;
 const MAX_LINE: usize = 4096;
+/// The agent status events an add-on may receive (`events.on`); docs/protocol.md "agent status events".
+pub const STATUS_EVENTS: [&str; 5] = [
+    "agent.ready",
+    "agent.limits",
+    "agent.context",
+    "tool.progress",
+    "turn.done",
+];
 /// Codex keys an add-on may not set: hooks go in `hooks`, and the dangerous switch is the plugin's.
 const CODEX_REFUSED: [&str; 3] = ["hooks", "approval_policy", "sandbox_mode"];
 
@@ -60,6 +68,21 @@ pub struct AgentPart {
     pub config: BTreeMap<String, Value>,
 }
 
+/// Where the runner hands each event: a command (stdin gets the event as one
+/// JSON line), or a URL on this machine's loopback it POSTs the event to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventSink {
+    Run(String),
+    Post(String),
+}
+
+/// The agent status events an add-on receives on the machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Events {
+    pub on: Vec<String>,
+    pub sink: EventSink,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Addon {
     pub description: Option<String>,
@@ -68,6 +91,7 @@ pub struct Addon {
     pub probe: Vec<Probe>,
     pub files: BTreeMap<String, AddonFile>,
     pub agents: BTreeMap<String, AgentPart>,
+    pub events: Option<Events>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +167,32 @@ fn origin(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-');
     let port_ok = port.is_none_or(|p| (1..=5).contains(&p.len()) && p.chars().all(|c| c.is_ascii_digit()));
     host_ok && port_ok
+}
+
+/// `http://127.0.0.1:PORT/path`, `http://localhost:PORT/path` or
+/// `http://[::1]:PORT/path`: an event sink never leaves the machine, so it
+/// needs no `net` origin. The port is required; the path is optional.
+pub fn loopback_url(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("http://") else {
+        return false;
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let port = ["127.0.0.1:", "localhost:", "[::1]:"]
+        .iter()
+        .find_map(|h| hostport.strip_prefix(h));
+    let port_ok = port.is_some_and(|p| {
+        (1..=5).contains(&p.len())
+            && p.chars().all(|c| c.is_ascii_digit())
+            && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n))
+    });
+    let path_ok = path.len() <= 256
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/-._~%?=&".contains(c));
+    s.len() <= 300 && port_ok && path_ok
 }
 
 fn event_name(s: &str) -> bool {
@@ -304,6 +354,55 @@ fn parse_part(c: &mut Check, at: &str, o: &Map<String, Value>, files: &BTreeMap<
     part
 }
 
+/// `events: {on: [...], run: "cmd"}` or `{on: [...], post: "http://127.0.0.1:PORT/..."}`.
+fn parse_events(c: &mut Check, v: &Value, files: &BTreeMap<String, AddonFile>) -> Option<Events> {
+    let Some(o) = v.as_object() else {
+        c.add("events", "invalid");
+        return None;
+    };
+    c.unknown(o, &["on", "run", "post"], "events.");
+    let mut on = Vec::new();
+    match o
+        .get("on")
+        .and_then(Value::as_array)
+        .filter(|l| !l.is_empty() && l.len() <= STATUS_EVENTS.len())
+    {
+        None => c.add("events.on", "invalid"),
+        Some(l) => {
+            for (i, x) in l.iter().enumerate() {
+                match x.as_str().filter(|s| STATUS_EVENTS.contains(s)) {
+                    Some(s) if !on.iter().any(|o| o == s) => on.push(s.to_string()),
+                    _ => c.add(format!("events.on.{i}"), "event"),
+                }
+            }
+        }
+    }
+    let sink = match (o.get("run"), o.get("post")) {
+        (Some(r), None) => match line(r, MAX_LINE) {
+            Some(r) => {
+                c.refs("events.run", r, files);
+                Some(EventSink::Run(r.to_string()))
+            }
+            None => {
+                c.add("events.run", "invalid");
+                None
+            }
+        },
+        (None, Some(p)) => match p.as_str().filter(|p| loopback_url(p)) {
+            Some(p) => Some(EventSink::Post(p.to_string())),
+            None => {
+                c.add("events.post", "loopback");
+                None
+            }
+        },
+        _ => {
+            c.add("events", "sink");
+            None
+        }
+    };
+    Some(Events { on, sink: sink? })
+}
+
 /// Check an add-on and return its parts; unknown keys are refused, so a typo
 /// never silently does nothing. The issues name the same paths as the
 /// TypeScript side.
@@ -315,7 +414,11 @@ pub fn parse_addon(v: &Value) -> Result<Addon, Vec<Issue>> {
             code: "invalid",
         }]);
     };
-    c.unknown(o, &["description", "service", "net", "probe", "files", "agents"], "");
+    c.unknown(
+        o,
+        &["description", "service", "net", "probe", "files", "agents", "events"],
+        "",
+    );
     let mut out = Addon::default();
     if let Some(d) = o.get("description") {
         match line(d, 1024) {
@@ -412,6 +515,9 @@ pub fn parse_addon(v: &Value) -> Result<Addon, Vec<Issue>> {
                 out.agents.insert(agent.clone(), parsed);
             }
         }
+    }
+    if let Some(ev) = o.get("events") {
+        out.events = parse_events(&mut c, ev, &out.files);
     }
     if c.issues.is_empty() && v.to_string().len() > MAX_BYTES {
         c.add("", "too_large");

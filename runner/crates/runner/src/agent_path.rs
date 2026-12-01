@@ -101,13 +101,14 @@ pub fn login_shell() -> Option<PathBuf> {
 pub fn shell_output(shell: &Path, script: &str, timeout: Duration) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(shell)
-        .args(["-lc", script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = spawn_retrying_busy(
+        Command::new(shell)
+            .args(["-lc", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
     let mut out = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -121,6 +122,24 @@ pub fn shell_output(shell: &Path, script: &str, timeout: Duration) -> Option<Str
     }
     let ok = child.wait().is_ok_and(|st| st.success());
     r.ok().filter(|_| ok)
+}
+
+/// Spawn, retrying while exec says ETXTBSY ("text file busy"). A file that
+/// was just written can still be open for writing in a child that another
+/// thread forked and has not exec'd yet (O_CLOEXEC only closes it at exec),
+/// and Linux then refuses to exec it. The window lasts microseconds, so a few
+/// short retries clear it; any other error returns at once.
+fn spawn_retrying_busy(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// The last non-empty line: a profile may print a banner first.
@@ -432,5 +451,35 @@ mod tests {
             login_path(&sh, Duration::from_secs(5)).as_deref(),
             Some("/a/bin:/usr/bin")
         );
+    }
+
+    /// CI (PR #260, 2026-11-28) saw login_path_takes_the_last_line get None:
+    /// the script it had just written was held open by another test thread's
+    /// fork, and exec failed with ETXTBSY. Writing and running scripts from
+    /// many threads at once must still answer every time.
+    #[test]
+    fn a_just_written_shell_runs_while_other_threads_fork_proof_main_fix_4829() {
+        // proof:main-fix/4829
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().to_path_buf();
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    for j in 0..20 {
+                        let sh = root.join(format!("sh-{i}-{j}"));
+                        exe(&sh, "#!/bin/sh\necho /x/bin\n");
+                        assert_eq!(
+                            login_path(&sh, Duration::from_secs(10)).as_deref(),
+                            Some("/x/bin"),
+                            "{i}/{j}"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for h in threads {
+            h.join().unwrap();
+        }
     }
 }

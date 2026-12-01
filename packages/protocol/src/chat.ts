@@ -32,7 +32,7 @@ export const CHAT_EVENT_TYPES = [
   'session.opened', 'message.user', 'message.delta', 'message.done', 'thought.done',
   'tool.started', 'tool.updated', 'tool.done', 'plan.updated', 'needs.opened', 'needs.resolved',
   'files.changed', 'turn.started', 'turn.done', 'usage', 'session.mode', 'session.handoff',
-  'session.closed', 'notice', 'agent.ready',
+  'session.closed', 'notice', 'agent.context', 'agent.ready',
 ] as const;
 export type ChatEventType = (typeof CHAT_EVENT_TYPES)[number];
 
@@ -189,6 +189,12 @@ export type ChatEvent =
   | Envelope<'session.handoff'> & { to: 'terminal' | 'chat'; paneId?: string }
   | Envelope<'session.closed'> & { reason: string }
   | Envelope<'notice'> & { code: string; text: string; native?: string }
+  /** Ephemeral: how full the main agent's context was at its latest request (at most one per 30 s; every field optional). */
+  | Envelope<'agent.context'> & {
+    inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; outputTokens?: number;
+    /** (input + cache read + cache write) as a percentage of the model's context window; absent until the window is known. */
+    contextPct?: number; model?: string;
+  }
   | Envelope<'agent.ready'> & AgentReady;
 
 /**
@@ -265,6 +271,7 @@ const REQUIRED: Record<ChatEventType, Record<string, 'string' | 'object' | 'arra
   'session.handoff': { to: 'string' },
   'session.closed': { reason: 'string' },
   notice: { code: 'string', text: 'string' },
+  'agent.context': {},
   'agent.ready': {},
 };
 
@@ -288,6 +295,10 @@ function readyOk(v: Record<string, unknown>): boolean {
 
 function optionalOk(type: ChatEventType, v: Record<string, unknown>): boolean {
   switch (type) {
+    case 'agent.context':
+      return optCount(v.inputTokens) && optCount(v.cacheReadTokens) && optCount(v.cacheWriteTokens) && optCount(v.outputTokens)
+        && (v.contextPct === undefined || (typeof v.contextPct === 'number' && Number.isFinite(v.contextPct) && v.contextPct >= 0))
+        && optStr(v.model);
     case 'agent.ready':
       return readyOk(v);
     case 'thought.done':
@@ -304,6 +315,9 @@ function optionalOk(type: ChatEventType, v: Record<string, unknown>): boolean {
       return true;
   }
 }
+
+/** Events relayed live and never logged or replayed: they carry seq 0. */
+export const CHAT_EPHEMERAL_TYPES: readonly ChatEventType[] = ['message.delta', 'agent.context'];
 
 function isItem(v: unknown): v is NeedsItem {
   if (!obj(v)) return false;
@@ -339,8 +353,8 @@ export function parseChatEvent(input: string | Uint8Array): ChatEvent | null {
   }
   if (type === 'needs.opened' && !isItem(v.item)) return null;
   if (!optionalOk(type, v)) return null;
-  // Only a delta is ephemeral (seq 0); every other event has a seq.
-  if ((type === 'message.delta') !== (v.seq === 0)) return null;
+  // Only an ephemeral event has seq 0; every other event has a seq.
+  if (CHAT_EPHEMERAL_TYPES.includes(type) !== (v.seq === 0)) return null;
   return v as unknown as ChatEvent;
 }
 

@@ -457,6 +457,27 @@ pub enum ChatBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         native: Option<String>,
     },
+    /// Ephemeral (never logged): how full the main agent's context was at its
+    /// latest request to the model. At most one per 30 s per chat, and the
+    /// last of a turn always comes before its `turn.done`. Every field is
+    /// optional: another agent CLI may fill fewer.
+    #[serde(rename = "agent.context", rename_all = "camelCase")]
+    AgentContext {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_write_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+        /// (input + cache read + cache write) as a percentage of the model's
+        /// context window, one decimal; left out until the window is known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_pct: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
 }
 
 impl ChatBody {
@@ -483,12 +504,13 @@ impl ChatBody {
             ChatBody::SessionClosed { .. } => "session.closed",
             ChatBody::AgentReady(_) => "agent.ready",
             ChatBody::Notice { .. } => "notice",
+            ChatBody::AgentContext { .. } => "agent.context",
         }
     }
 
     /// Ephemeral events are relayed live and never logged or replayed.
     pub fn ephemeral(&self) -> bool {
-        matches!(self, ChatBody::MessageDelta { .. })
+        matches!(self, ChatBody::MessageDelta { .. } | ChatBody::AgentContext { .. })
     }
 }
 
@@ -513,6 +535,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "session.handoff",
     "session.closed",
     "notice",
+    "agent.context",
     "agent.ready",
 ];
 

@@ -33,6 +33,9 @@ export const MAX_ADDON_EVENTS = 16;
 export const MAX_ADDON_HOOKS = 8;
 export const MAX_ADDON_CONFIG = 64;
 const MAX_LINE = 4096;
+/** The agent status events an add-on may receive (`events.on`); docs/protocol.md "agent status events". */
+export const ADDON_STATUS_EVENTS = ['agent.ready', 'agent.limits', 'agent.context', 'tool.progress', 'turn.done'] as const;
+export type AddonStatusEvent = (typeof ADDON_STATUS_EVENTS)[number];
 
 /** What each agent may take from an add-on. */
 export const ADDON_AGENT_KEYS: Record<AddonAgent, readonly string[]> = {
@@ -51,6 +54,11 @@ export interface AddonAgentPart {
   statusline?: string;
   config?: Record<string, unknown>;
 }
+/**
+ * Agent status events the runner hands the add-on on the machine: `run` gets
+ * each event as one JSON line on stdin; `post` is a loopback URL it POSTs to.
+ */
+export type AddonEvents = { on: AddonStatusEvent[] } & ({ run: string; post?: never } | { post: string; run?: never });
 export interface AddonDefinition {
   description?: string;
   /** The service's name, for "Already set up on this machine by <service>'s installer". */
@@ -61,6 +69,7 @@ export interface AddonDefinition {
   probe?: AddonProbe[];
   files?: Record<string, AddonFile>;
   agents: Partial<Record<AddonAgent, AddonAgentPart>>;
+  events?: AddonEvents;
 }
 export interface AddonIssue { path: string; code: string; message: string }
 export type AddonResult = { ok: true; value: AddonDefinition } | { ok: false; issues: AddonIssue[] };
@@ -75,6 +84,11 @@ export function reservedEnvName(name: string): boolean {
 const ORIGIN = /^https?:\/\/[a-z0-9](?:[a-z0-9.-]{0,252})(?::[0-9]{1,5})?$/;
 const SEGMENT = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 const EVENT = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
+/** An event sink never leaves the machine: http://127.0.0.1|localhost|[::1]:PORT[/path]. */
+export function addonLoopbackUrl(s: string): boolean {
+  const m = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})(\/[A-Za-z0-9/\-._~%?=&]{0,255})?$/.exec(s);
+  return !!m && s.length <= 300 && Number(m[1]) >= 1 && Number(m[1]) <= 65535;
+}
 const FILE_REF = /\{file:([^}]*)\}/g;
 /** Codex keys an add-on may not set: hooks go in `hooks`, and the dangerous switch is the plugin's. */
 const CODEX_REFUSED = ['hooks', 'approval_policy', 'sandbox_mode'];
@@ -114,7 +128,7 @@ export function validateAddonDefinition(v: unknown): AddonResult {
   const unknown = (o: Record<string, unknown>, allowed: readonly string[], prefix: string) => {
     for (const k of Object.keys(o)) if (!allowed.includes(k)) add(prefix + k, 'unknown', `"${k.slice(0, 40)}" is not part of an add-on.`);
   };
-  unknown(v, ['description', 'service', 'net', 'probe', 'files', 'agents'], '');
+  unknown(v, ['description', 'service', 'net', 'probe', 'files', 'agents', 'events'], '');
   if (v.description !== undefined && !line(v.description, 1024)) add('description', 'invalid', 'description is one line of text, up to 1024 bytes.');
   if (v.service !== undefined && !line(v.service, 64)) add('service', 'invalid', 'service is one line of text, up to 64 bytes.');
 
@@ -187,6 +201,24 @@ export function validateAddonDefinition(v: unknown): AddonResult {
         else if (CODEX_REFUSED.includes(k.split('.')[0]!.trim())) add(p, 'refused', 'An add-on may not set this key.');
         else if (depth(x, 0) > 4 || bytes(JSON.stringify(x)) > MAX_LINE) add(p, 'invalid', 'A value is up to 4 KiB and four levels deep.');
       }
+    }
+  }
+  if (v.events !== undefined) {
+    const ev = v.events;
+    if (!isObj(ev)) add('events', 'invalid', 'events is {"on": [...], "run": command} or {"on": [...], "post": loopback URL}.');
+    else {
+      unknown(ev, ['on', 'run', 'post'], 'events.');
+      if (!Array.isArray(ev.on) || !ev.on.length || ev.on.length > ADDON_STATUS_EVENTS.length) add('events.on', 'invalid', 'on lists the agent status events to receive.');
+      else {
+        const seen = new Set<string>();
+        ev.on.forEach((e, i) => {
+          if (typeof e !== 'string' || !(ADDON_STATUS_EVENTS as readonly string[]).includes(e) || seen.has(e)) add(`events.on.${i}`, 'event', `An event is one of ${ADDON_STATUS_EVENTS.join(', ')}, once.`);
+          else seen.add(e);
+        });
+      }
+      if ((ev.run === undefined) === (ev.post === undefined)) add('events', 'sink', 'Give exactly one of run (a command) or post (a loopback URL).');
+      else if (ev.run !== undefined) { if (!line(ev.run)) add('events.run', 'invalid', 'run is one command line.'); else refs('events.run', ev.run); }
+      else if (typeof ev.post !== 'string' || !addonLoopbackUrl(ev.post)) add('events.post', 'loopback', 'post is http://127.0.0.1:PORT/path (or localhost, [::1]): events never leave the machine.');
     }
   }
   if (!issues.length && bytes(JSON.stringify(v)) > MAX_ADDON_BYTES) add('', 'too_large', 'This add-on is larger than 256 KiB.');

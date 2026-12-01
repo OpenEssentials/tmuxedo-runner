@@ -484,6 +484,28 @@
       "exitCode": -1
     },
     {
+      "seq": 0,
+      "at": "2026-10-07T08:00:00.000Z",
+      "sessionId": "c-fixture0001",
+      "turnId": "t1",
+      "type": "agent.context",
+      "inputTokens": 3,
+      "cacheReadTokens": 18123,
+      "cacheWriteTokens": 124,
+      "outputTokens": 151,
+      "contextPct": 1.8,
+      "model": "claude-sonnet-5-5"
+    },
+    {
+      "seq": 0,
+      "at": "2026-10-07T08:00:00.000Z",
+      "sessionId": "c-fixture0001",
+      "turnId": "t1",
+      "type": "agent.context",
+      "inputTokens": 2,
+      "cacheWriteTokens": 18123
+    },
+    {
       "seq": 36,
       "at": "2026-10-07T08:00:00.000Z",
       "sessionId": "c-fixture0001",
@@ -556,6 +578,18 @@
     {
       "name": "needs-bad-kind",
       "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"needs.opened\",\"item\":{\"id\":\"n\",\"kind\":\"menu\",\"risk\":\"normal\",\"options\":[\"deny\"],\"title\":\"t\",\"expiresAt\":\"2026-10-07T08:09:00.000Z\"}}"
+    },
+    {
+      "name": "context-with-a-seq",
+      "text": "{\"seq\":5,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.context\",\"inputTokens\":1}"
+    },
+    {
+      "name": "context-negative-tokens",
+      "text": "{\"seq\":0,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.context\",\"inputTokens\":-1}"
+    },
+    {
+      "name": "context-pct-a-string",
+      "text": "{\"seq\":0,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.context\",\"contextPct\":\"50\"}"
     }
   ],
   "invalidOptional": [

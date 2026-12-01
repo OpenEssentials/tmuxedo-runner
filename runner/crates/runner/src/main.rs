@@ -125,6 +125,12 @@ enum Cmd {
     InstallService,
     /// Stop and remove the user services.
     UninstallService,
+    /// Enforce setup-profile managed settings (run once with sudo): link each
+    /// agent CLI's system managed file to the runner's copy.
+    Managed {
+        #[command(subcommand)]
+        action: ManagedAction,
+    },
     /// Run this binary with ARGS and start it again whenever it exits (the
     /// action of the Windows logon tasks; not used elsewhere).
     #[command(hide = true)]
@@ -154,6 +160,22 @@ enum Cmd {
         from: u64,
         #[arg(long)]
         out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ManagedAction {
+    /// Create the root-owned symlinks (Claude's managed-settings.d drop-in,
+    /// Codex's managed_config.toml). An existing file of someone else's is left alone.
+    Install {
+        /// The runner's state dir (default: the invoking sudo user's).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Remove the symlinks that point at this runner's copies.
+    Uninstall {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
 }
 
@@ -296,6 +318,7 @@ fn main() {
         }
         Cmd::InstallService => report(tmuxedo_runner::service::install()),
         Cmd::UninstallService => report(tmuxedo_runner::service::uninstall()),
+        Cmd::Managed { action } => managed(action),
         Cmd::Supervise { args } => {
             let args: Vec<String> = args.into_iter().skip_while(|a| a == "--").collect();
             tmuxedo_runner::service::supervise(&args)
@@ -304,6 +327,55 @@ fn main() {
         Cmd::HolderAttach { socket, id, from, out } => holder_attach(&socket, &id, from, &out),
     };
     std::process::exit(code);
+}
+
+#[cfg(unix)]
+fn managed(action: ManagedAction) -> i32 {
+    let (install, dir) = match action {
+        ManagedAction::Install { state_dir } => (true, state_dir),
+        ManagedAction::Uninstall { state_dir } => (false, state_dir),
+    };
+    let dir = dir.unwrap_or_else(sudo_user_state_dir);
+    let r = if install {
+        tmuxedo_runner::managed::install(&dir)
+    } else {
+        tmuxedo_runner::managed::uninstall(&dir)
+    };
+    match r {
+        Ok(lines) => {
+            for l in lines {
+                println!("{l}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn managed(_: ManagedAction) -> i32 {
+    eprintln!("error: managed install is not supported on this platform yet; settings apply per launch");
+    1
+}
+
+/// Under sudo, the state dir of the user who ran sudo (sudo usually resets HOME).
+#[cfg(unix)]
+fn sudo_user_state_dir() -> PathBuf {
+    if let Some(user) = std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty() && u != "root") {
+        if let Ok(c) = std::ffi::CString::new(user) {
+            // SAFETY: getpwnam returns a pointer into static storage or null;
+            // pw_dir is read at once, before any other passwd call.
+            let pw = unsafe { libc::getpwnam(c.as_ptr()) };
+            if !pw.is_null() {
+                let home = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) };
+                return PathBuf::from(home.to_string_lossy().into_owned()).join(".local/state/tmuxedo");
+            }
+        }
+    }
+    paths::state_dir()
 }
 
 fn report(r: Result<(), String>) -> i32 {

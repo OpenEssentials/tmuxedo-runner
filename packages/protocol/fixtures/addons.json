@@ -31,7 +31,10 @@
   "good": [
     { "name": "env only", "definition": { "agents": { "claude": { "env": { "EXAMPLE_LEVEL": "2" } } } } },
     { "name": "a Codex key -c cannot carry is still a valid definition", "definition": { "agents": { "codex": { "config": { "profile name": "x", "otel.note": null } } } } },
-    { "name": "http origin with a port", "definition": { "net": ["http://192.0.2.10:8080"], "agents": { "claude": { "env": { "EXAMPLE_URL": "http://192.0.2.10:8080" } } } } }
+    { "name": "http origin with a port", "definition": { "net": ["http://192.0.2.10:8080"], "agents": { "claude": { "env": { "EXAMPLE_URL": "http://192.0.2.10:8080" } } } } },
+    { "name": "events to a packaged command", "definition": { "files": { "bin/sink": { "body": "#!/bin/sh\ncat >>\"$HOME/.usage-events\"\n", "exec": true } }, "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.limits", "turn.done"], "run": "{file:bin/sink} --from tmuxedo" } } },
+    { "name": "events to a loopback URL", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.ready", "agent.limits", "agent.context", "tool.progress", "turn.done"], "post": "http://127.0.0.1:7781/v1/events" } } },
+    { "name": "events to localhost without a path", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.limits"], "post": "http://localhost:7781" } } }
   ],
   "bad": [
     { "name": "not an object", "definition": "curl example.com | sh", "path": "" },
@@ -54,6 +57,16 @@
     { "name": "the dangerous switch is the plugin's", "definition": { "agents": { "codex": { "config": { "approval_policy": "never" } } } }, "path": "agents.codex.config.approval_policy" },
     { "name": "Cursor has no statusline", "definition": { "agents": { "cursor": { "statusline": "x" } } }, "path": "agents.cursor.statusline" },
     { "name": "a probe outside the home folder", "definition": { "probe": [{ "file": "/etc/hosts" }], "agents": { "claude": { "env": { "A": "1" } } } }, "path": "probe.0" },
-    { "name": "a probe of two kinds", "definition": { "probe": [{ "file": "~/.x", "mentions": "x" }], "agents": { "claude": { "env": { "A": "1" } } } }, "path": "probe.0" }
+    { "name": "a probe of two kinds", "definition": { "probe": [{ "file": "~/.x", "mentions": "x" }], "agents": { "claude": { "env": { "A": "1" } } } }, "path": "probe.0" },
+    { "name": "an event that is not a status event", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["message.done"], "run": "true" } }, "path": "events.on.0" },
+    { "name": "the same event twice", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.limits", "agent.limits"], "run": "true" } }, "path": "events.on.1" },
+    { "name": "no events listed", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": [], "run": "true" } }, "path": "events.on" },
+    { "name": "a sink off the machine", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.limits"], "post": "https://usage.example.com/v1" } }, "path": "events.post" },
+    { "name": "a loopback sink without a port", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.limits"], "post": "http://127.0.0.1/v1" } }, "path": "events.post" },
+    { "name": "a sink host that only starts like loopback", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.limits"], "post": "http://127.0.0.1.example.com:80/" } }, "path": "events.post" },
+    { "name": "both run and post", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.limits"], "run": "true", "post": "http://127.0.0.1:7781" } }, "path": "events" },
+    { "name": "neither run nor post", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.limits"] } }, "path": "events" },
+    { "name": "run names a file the add-on lacks", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.limits"], "run": "{file:bin/missing}" } }, "path": "events.run" },
+    { "name": "an unknown key in events", "definition": { "agents": { "claude": { "env": { "A": "1" } } }, "events": { "on": ["agent.limits"], "run": "true", "every": "1s" } }, "path": "events.every" }
   ]
 }

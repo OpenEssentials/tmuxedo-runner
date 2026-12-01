@@ -520,7 +520,18 @@ fn spawn_gst(gst: &Path, fd: &OwnedFd, node: u32, (w, h): (u32, u32)) -> std::io
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::platform::pass_fd_as_3(&mut cmd, fd);
-    cmd.spawn()
+    // ETXTBSY: another thread's fork can briefly hold a just-written
+    // `gst` open for writing until that child execs; it clears in ms.
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            r => return r,
+        }
+    }
 }
 
 // ── the source ───────────────────────────────────────────────────────────
@@ -1357,13 +1368,22 @@ mod tests {
             "#!/bin/sh\ntest -e /dev/fd/3 || exit 3\necho \"$@\" > {}\nhead -c 40 /dev/zero | tr '\\000' '\\377'\nexec sleep 30\n",
             dir.join("args").display()
         );
-        std::fs::write(&p, script).unwrap();
+        // Written by a `cp` child, never through a write fd of ours: a test
+        // forking on another thread inherits such an fd until it execs, and
+        // running the script meanwhile fails with ETXTBSY ("Text file busy").
+        // `open` drops that spawn error, so the test only saw no frame.
+        let src = dir.join("gst-launch-1.0.src");
+        std::fs::write(&src, script).unwrap();
+        crate::platform::set_mode(&src, 0o755).unwrap();
+        let cp = std::process::Command::new("cp").arg(&src).arg(&p).status().unwrap();
+        assert!(cp.success(), "cp failed: {cp}");
         crate::platform::set_mode(&p, 0o755).unwrap();
         p
     }
 
     fn wait_for(mut f: impl FnMut() -> bool) -> bool {
-        let until = Instant::now() + Duration::from_secs(5);
+        // Generous: CI runs this on a loaded shared runner.
+        let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until {
             if f() {
                 return true;

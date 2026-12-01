@@ -8,7 +8,7 @@
 //!
 //! A pass runs at runner start (with the held profile), on every `profile`
 //! frame, and brings the machine to the profile in order: plugins, env,
-//! scripts. Every step compares before it writes, so the same hash twice is a
+//! managed settings (crate::managed), scripts. Every step compares before it writes, so the same hash twice is a
 //! no-op apart from `every_start` scripts at runner start. A failing script
 //! makes the pass `partial` and does not stop the ones after it. Scripts run
 //! one at a time in document order, off the daemon's loop, each in its own
@@ -22,7 +22,7 @@
 //! written anywhere, and go only into that script's process env; its output
 //! is masked before it is kept.
 //!
-//! Not here yet: managed settings and the telemetry relay (their items).
+//! Not here yet: the telemetry relay (its item).
 //! Script output is kept, masked, in `<state>/profile/logs/<id>.log` and sent
 //! as `profile_log` frames; drift checks and `profile.apply` live in
 //! crate::profile_status.
@@ -518,6 +518,9 @@ impl crate::daemon::Daemon {
     /// At start: the held profile, applied as a start pass (offline too).
     pub(crate) async fn profile_boot(&mut self) {
         self.profile.applied = load_applied(&self.opts.state_dir);
+        crate::managed::ensure_placeholders(&self.opts.state_dir, |cli| {
+            crate::managed::enforced(&self.opts.state_dir, cli)
+        });
         if let Some((p, _)) = load_held(&self.opts.state_dir) {
             log!("profile: holding {} (version {})", &p.hash[..12], p.version);
             self.profile.held = Some(p);
@@ -617,6 +620,12 @@ impl crate::daemon::Daemon {
         if layer != self.launch.profile_env {
             self.profile_set_env(layer);
         }
+
+        // 2b. Managed settings per CLI (crate::managed): the locked entries,
+        // enforced where the system path links to the runner's copy.
+        steps.extend(crate::managed::apply(&self.opts.state_dir, &p, |cli| {
+            crate::managed::enforced(&self.opts.state_dir, cli)
+        }));
 
         // 3. Scripts, in document order, off the loop.
         let mut jobs = vec![];

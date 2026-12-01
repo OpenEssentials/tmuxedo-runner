@@ -188,7 +188,7 @@ fn agent_label(plugin: &str) -> &str {
 }
 
 /// `{file:PATH}` → the file's absolute path, through `quote`.
-fn resolve_files(s: &str, files_dir: &Path, quote: bool) -> String {
+pub(crate) fn resolve_files(s: &str, files_dir: &Path, quote: bool) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find("{file:") {

@@ -110,6 +110,10 @@ console.log('fixtures written');
     ev(33, 'tool.done', { toolId: 'toolu_16', status: 'denied', summary: 'use printf instead' }),
     ev(34, 'tool.done', { toolId: 'toolu_17', status: 'cancelled' }),
     ev(35, 'tool.done', { toolId: 'toolu_18', status: 'failed', exitCode: -1 }),
+    // How full the context is (docs/protocol.md "Agent status events"): ephemeral, so seq 0;
+    // every field optional (no contextPct before the window is known).
+    ev(0, 'agent.context', { inputTokens: 3, cacheReadTokens: 18123, cacheWriteTokens: 124, outputTokens: 151, contextPct: 1.8, model: 'claude-sonnet-5-5' }),
+    ev(0, 'agent.context', { inputTokens: 2, cacheWriteTokens: 18123 }),
     ev(36, 'agent.ready', { version: '2.1.3', model: 'claude-opus-4-5', permissionMode: 'default', cwd: '/home/u/work', keySource: 'none',
       mcp: [{ name: 'tracker', status: 'connected' }, { name: 'docs', status: 'needs_auth' }], toolsCount: 18, agents: ['general-purpose'], plugins: ['notes'] }),
     ev(37, 'agent.ready', {}),
@@ -124,6 +128,9 @@ console.log('fixtures written');
     { name: 'tool-without-id', text: JSON.stringify(ev(1, 'tool.started', { kind: 'execute', title: 't', input: null })) },
     { name: 'needs-bad-option', text: JSON.stringify(ev(1, 'needs.opened', { item: { id: 'n', kind: 'permission', risk: 'normal', options: ['yolo'], title: 't', expiresAt: exp } })) },
     { name: 'needs-bad-kind', text: JSON.stringify(ev(1, 'needs.opened', { item: { id: 'n', kind: 'menu', risk: 'normal', options: ['deny'], title: 't', expiresAt: exp } })) },
+    { name: 'context-with-a-seq', text: JSON.stringify(ev(5, 'agent.context', { inputTokens: 1 })) },
+    { name: 'context-negative-tokens', text: JSON.stringify(ev(0, 'agent.context', { inputTokens: -1 })) },
+    { name: 'context-pct-a-string', text: JSON.stringify(ev(0, 'agent.context', { contextPct: '50' })) },
   ];
   // The optional tool and thought fields (docs/design/chat-tools.md §14). A reader that knows a
   // field refuses a value of the wrong type for it (`invalidOptional`); a value it does not know

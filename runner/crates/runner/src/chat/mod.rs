@@ -1041,6 +1041,10 @@ impl Daemon {
         }
         s.masker.value(&mut v);
         fit(&mut v);
+        // Add-ons that asked for this status event get it as the log keeps it.
+        if !self.addon_events.is_empty() && tmuxedo_protocol::addon::STATUS_EVENTS.contains(&kind) {
+            self.addon_events.offer(kind, &s.meta.plugin, &v);
+        }
         if !ephemeral {
             if let Err(e) = s.log.append(&v, src) {
                 crate::log!("chat {sid}: writing the log: {e}");
