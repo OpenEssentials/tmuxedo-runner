@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { AUTH_EVENT_TYPES, parseClaudeAuth, decodeData, encodeData, parseClientFrame, parseRunnerFrame, setReq, DataKind, SUBPROTOCOL, LEGACY_SUBPROTOCOL, SUBPROTOCOLS } from '../src/frames.js';
+import { AUTH_EVENT_TYPES, helloFeatures, MAX_HELLO_FEATURES, parseClaudeAuth, decodeData, encodeData, parseClientFrame, parseRunnerFrame, setReq, DataKind, SUBPROTOCOL, LEGACY_SUBPROTOCOL, SUBPROTOCOLS } from '../src/frames.js';
 
 const fx = JSON.parse(readFileSync(new URL('../fixtures/data-frames.json', import.meta.url), 'utf8'));
 const unhex = (h: string) => new Uint8Array(Buffer.from(h, 'hex'));
@@ -89,5 +89,15 @@ describe('subprotocol names', () => {
     expect(SUBPROTOCOL).toBe('tmuxedo.v1');
     expect(LEGACY_SUBPROTOCOL).toBe('aimux.v1');
     expect(SUBPROTOCOLS).toEqual(['tmuxedo.v1', 'aimux.v1']);
+  });
+});
+
+describe('helloFeatures', () => {
+  it('keeps feature names only, deduplicated and capped; junk is dropped, never thrown proof:chat-start-env/cse-feature', () => {
+    expect(helloFeatures(undefined)).toEqual([]);
+    expect(helloFeatures({})).toEqual([]);
+    expect(helloFeatures({ features: 'chat_env' })).toEqual([]);
+    expect(helloFeatures({ features: ['chat', 'chat_env', 'chat', '', 'UPPER', 'x'.repeat(65), 3, null, { a: 1 }] })).toEqual(['chat', 'chat_env']);
+    expect(helloFeatures({ features: Array.from({ length: 100 }, (_, i) => `f${i}`) })).toHaveLength(MAX_HELLO_FEATURES);
   });
 });

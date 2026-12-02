@@ -226,6 +226,27 @@ export function hasFeature(hello: { features?: unknown } | null | undefined, fea
   return Array.isArray(hello?.features) && hello.features.includes(feature);
 }
 
+/** At most this many features are kept from a hello (a runner says ~20 today). */
+export const MAX_HELLO_FEATURES = 64;
+const FEATURE_NAME_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
+
+/**
+ * The features a hello says, sanitised for storing and showing (GET /api/v1/machines `features`):
+ * names only, deduplicated, at most MAX_HELLO_FEATURES; junk is dropped, never thrown. [] = an
+ * older runner (or one that says none). A caller checks a feature here before using it, e.g.
+ * `chat_env` before a chat start with `env` (plan chat-start-env).
+ */
+export function helloFeatures(hello: unknown): string[] {
+  const f = hello && typeof hello === 'object' ? (hello as { features?: unknown }).features : undefined;
+  if (!Array.isArray(f)) return [];
+  const out: string[] = [];
+  for (const x of f) {
+    if (typeof x === 'string' && FEATURE_NAME_RE.test(x) && !out.includes(x)) out.push(x);
+    if (out.length >= MAX_HELLO_FEATURES) break;
+  }
+  return out;
+}
+
 /** A valid ClaudeAuth or undefined (junk is dropped, never thrown). */
 export function parseClaudeAuth(v: unknown): ClaudeAuth | undefined {
   if (!v || typeof v !== 'object') return undefined;
