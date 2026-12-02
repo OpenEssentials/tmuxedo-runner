@@ -2247,6 +2247,22 @@ impl Daemon {
     /// chat.start, with the agent run under an isolation mode (an agent task's; never
     /// from the API's own params). The mode was checked by the caller.
     pub(crate) async fn chat_start_isolated(&mut self, p: &Value, isolation: &str) -> ApiResult {
+        // A chat's own env (plan chat-start-env): checked by the protocol's rules (the local
+        // `tmuxedo api` reaches here without web), then refused until this runner sets it on the
+        // chat's process and says `chat_env` in its hello (cse-runner). Never started without it.
+        match tmuxedo_protocol::chat::parse_chat_env(p.get("env")) {
+            Err(r) => return Err(err(r.code, r.message)),
+            Ok(Some(_)) => {
+                return Err(err(
+                    "feature_missing",
+                    format!(
+                        "this runner cannot give a chat its own env yet ({}): start the chat without env",
+                        tmuxedo_protocol::chat::FEATURE_CHAT_ENV
+                    ),
+                ))
+            }
+            Ok(None) => {}
+        }
         let plugin_id = str_param(p, "agent")
             .unwrap_or(crate::plugin::DEFAULT_PLUGIN)
             .to_string();

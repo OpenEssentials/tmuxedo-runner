@@ -46,6 +46,172 @@ pub struct ChatMcp {
 pub const MAX_MCP_SERVERS: usize = 32;
 /// The longest MCP server name.
 pub const MAX_MCP_NAME: usize = 128;
+
+// ── a chat's own environment (`chat.start` `env`, plan chat-start-env) ──
+// The same rules as packages/protocol/src/chat.ts `chatEnvRefusal`: web checks them
+// first, the runner again (the local `tmuxedo api` reaches it without web).
+
+/// The hello feature of a runner that sets a `chat.start` `env` on the chat's
+/// process. A start with `env` on a runner without it is refused
+/// (`feature_missing`), never started without the env.
+pub const FEATURE_CHAT_ENV: &str = "chat_env";
+/// At most this many variables in a chat's `env`.
+pub const CHAT_ENV_MAX_VARS: usize = 16;
+/// A value's UTF-8 bytes.
+pub const CHAT_ENV_MAX_VALUE_BYTES: usize = 8 * 1024;
+/// Names plus values, in UTF-8 bytes.
+pub const CHAT_ENV_MAX_TOTAL_BYTES: usize = 32 * 1024;
+/// Names a chat may never set: they change how programs are found or loaded,
+/// or run code at shell start.
+pub const CHAT_ENV_DENY: &[&str] = &[
+    "PATH",
+    "HOME",
+    "SHELL",
+    "USER",
+    "NODE_OPTIONS",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+];
+pub const CHAT_ENV_DENY_PREFIXES: &[&str] = &["LD_", "DYLD_"];
+pub const CHAT_ENV_DENY_SUFFIXES: &[&str] = &["_PRELOAD"];
+
+/// `[A-Z_][A-Z0-9_]{0,63}`.
+pub fn chat_env_name_ok(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && (b[0].is_ascii_uppercase() || b[0] == b'_')
+        && b.iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+pub fn chat_env_name_denied(name: &str) -> bool {
+    CHAT_ENV_DENY.contains(&name)
+        || CHAT_ENV_DENY_PREFIXES.iter().any(|p| name.starts_with(p))
+        || CHAT_ENV_DENY_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+/// A chat's own environment, checked. Its values are secrets: it is neither
+/// `Serialize` nor `Debug`-printed with values, so it cannot land in a session
+/// record, an event or a log by accident. Names may be shown.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct ChatEnv(std::collections::BTreeMap<String, String>);
+
+impl ChatEnv {
+    /// The variable names, sorted (what may be recorded).
+    pub fn names(&self) -> Vec<&str> {
+        self.0.keys().map(String::as_str).collect()
+    }
+    /// `(name, value)` pairs, to set on the chat's process and nothing else.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for ChatEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ChatEnv").field(&self.names()).finish()
+    }
+}
+
+/// Why a `chat.start` `env` is refused: `env_name_refused` (a denied name) or
+/// `invalid_env` (anything else). It names the variable, never its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatEnvRefusal {
+    pub code: &'static str,
+    pub message: String,
+    pub name: Option<String>,
+}
+
+fn env_refused(code: &'static str, message: String, name: Option<&str>) -> ChatEnvRefusal {
+    ChatEnvRefusal {
+        code,
+        message,
+        name: name.map(str::to_owned),
+    }
+}
+
+/// `chat.start` `env`, checked. Absent, `null` or `{}` is no env (`None`).
+pub fn parse_chat_env(v: Option<&Value>) -> Result<Option<ChatEnv>, ChatEnvRefusal> {
+    let obj = match v {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(o)) => o,
+        Some(_) => {
+            return Err(env_refused(
+                "invalid_env",
+                "env must be an object of string to string.".into(),
+                None,
+            ))
+        }
+    };
+    if obj.is_empty() {
+        return Ok(None);
+    }
+    if obj.len() > CHAT_ENV_MAX_VARS {
+        return Err(env_refused(
+            "invalid_env",
+            format!("env takes at most {CHAT_ENV_MAX_VARS} variables."),
+            None,
+        ));
+    }
+    let mut out = std::collections::BTreeMap::new();
+    let mut total = 0usize;
+    for (name, value) in obj {
+        if !chat_env_name_ok(name) {
+            let shown: String = name.chars().take(64).collect();
+            let m = format!(
+                "env name {} must match [A-Z_][A-Z0-9_]{{0,63}}.",
+                Value::String(shown.clone())
+            );
+            return Err(env_refused("invalid_env", m, Some(&shown)));
+        }
+        if chat_env_name_denied(name) {
+            return Err(env_refused(
+                "env_name_refused",
+                format!("env may not set {name}."),
+                Some(name),
+            ));
+        }
+        let Some(value) = value.as_str() else {
+            return Err(env_refused(
+                "invalid_env",
+                format!("env {name} must be a string."),
+                Some(name),
+            ));
+        };
+        if value.contains('\0') {
+            return Err(env_refused(
+                "invalid_env",
+                format!("env {name} may not contain a NUL byte."),
+                Some(name),
+            ));
+        }
+        if value.len() > CHAT_ENV_MAX_VALUE_BYTES {
+            return Err(env_refused(
+                "invalid_env",
+                format!("env {name} is over {CHAT_ENV_MAX_VALUE_BYTES} bytes."),
+                Some(name),
+            ));
+        }
+        total += name.len() + value.len();
+        out.insert(name.clone(), value.to_owned());
+    }
+    if total > CHAT_ENV_MAX_TOTAL_BYTES {
+        return Err(env_refused(
+            "invalid_env",
+            format!("env is over {CHAT_ENV_MAX_TOTAL_BYTES} bytes in all."),
+            None,
+        ));
+    }
+    Ok(Some(ChatEnv(out)))
+}
 /// Tool output kept in an event: its head for reads, searches and fetches,
 /// its tail for everything else (`tool.done` `outputKept` says which).
 pub const MAX_TOOL_OUTPUT: usize = 16 * 1024;
@@ -576,6 +742,61 @@ pub const RESPONSE_KINDS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // proof:chat-start-env/cse-proto
+    #[test]
+    fn chat_env_proof_cse_proto_same_rules_as_web_and_never_shows_a_value() {
+        use serde_json::json;
+        assert_eq!(FEATURE_CHAT_ENV, "chat_env");
+        // No env: absent, null, {}.
+        assert_eq!(parse_chat_env(None), Ok(None));
+        assert_eq!(parse_chat_env(Some(&Value::Null)), Ok(None));
+        assert_eq!(parse_chat_env(Some(&json!({}))), Ok(None));
+        let e = parse_chat_env(Some(
+            &json!({"CLAUDE_CODE_OAUTH_TOKEN": "sk-planted-secret", "_X1": ""}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(e.names(), vec!["CLAUDE_CODE_OAUTH_TOKEN", "_X1"]);
+        assert_eq!(e.iter().next(), Some(("CLAUDE_CODE_OAUTH_TOKEN", "sk-planted-secret")));
+        // Debug shows names, never values.
+        assert!(!format!("{e:?}").contains("planted"));
+        let code = |v: Value| parse_chat_env(Some(&v)).unwrap_err();
+        for name in [
+            "PATH",
+            "HOME",
+            "SHELL",
+            "USER",
+            "NODE_OPTIONS",
+            "BASH_ENV",
+            "ENV",
+            "PROMPT_COMMAND",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "X_PRELOAD",
+        ] {
+            let r = code(json!({ name: "v" }));
+            assert_eq!((r.code, r.name.as_deref()), ("env_name_refused", Some(name)), "{name}");
+        }
+        for bad in ["lower", "1ABC", "A-B", "", &"A".repeat(65)] {
+            assert_eq!(code(json!({ bad: "v" })).code, "invalid_env", "{bad}");
+        }
+        assert_eq!(code(json!(["A"])).code, "invalid_env");
+        assert_eq!(code(json!("A=1")).code, "invalid_env");
+        assert_eq!(code(json!({"A": 1})).name.as_deref(), Some("A"));
+        assert_eq!(code(json!({"A": "x\0y"})).code, "invalid_env");
+        // Limits: 16 variables, 8 KiB a value, 32 KiB in all.
+        let many: serde_json::Map<String, Value> = (0..17).map(|i| (format!("V{i}"), json!("x"))).collect();
+        assert_eq!(code(Value::Object(many)).code, "invalid_env");
+        assert!(parse_chat_env(Some(&json!({"A": "x".repeat(CHAT_ENV_MAX_VALUE_BYTES)}))).is_ok());
+        let big = code(json!({"A": format!("sk-planted{}", "x".repeat(CHAT_ENV_MAX_VALUE_BYTES))}));
+        assert_eq!(big.name.as_deref(), Some("A"));
+        let total: serde_json::Map<String, Value> =
+            (0..5).map(|i| (format!("V{i}"), json!("x".repeat(7 * 1024)))).collect();
+        assert_eq!(code(Value::Object(total)).code, "invalid_env");
+        // No refusal ever carries a value.
+        assert!(!big.message.contains("planted"));
+    }
 
     #[test]
     fn frames_round_trip_and_refuse_junk() {
