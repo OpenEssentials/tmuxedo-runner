@@ -341,6 +341,8 @@ pub(crate) enum ControlWork {
         pane_id: String,
         cols: u16,
         rows: u16,
+        /// Refit: make the program redraw even when the size is unchanged.
+        force: bool,
     },
     Decision {
         pane_id: String,
@@ -627,6 +629,8 @@ pub const RUNNER_FEATURES: &[&str] = &[
     tmuxedo_protocol::frames::FEATURE_TAB_MERGE,
     // A one-pane tab's auto-named pane follows a tab rename (plan session-names): `tab.rename`.
     tmuxedo_protocol::frames::FEATURE_TAB_RENAME_SYNC,
+    // Refit (plan mobile-terminal-recover, force-refit): `resize {force: true}` redraws an unchanged size.
+    tmuxedo_protocol::frames::FEATURE_REFIT,
 ];
 
 pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
@@ -2474,14 +2478,14 @@ impl Daemon {
         }
     }
 
-    /// Force a full repaint: rows-1, then rows a moment later.
-    fn nudge(&mut self, pane_id: &str) {
+    /// Force a full repaint: one row off (rows-1, or rows+1 for a one-row pane),
+    /// then rows a moment later.
+    pub(crate) fn nudge(&mut self, pane_id: &str) {
         if let Some(rt) = self.panes.get(pane_id) {
-            if rt.rows > 1 {
-                self.holder.resize(&rt.hid, rt.cols, rt.rows - 1);
-                self.timers
-                    .push((Instant::now() + Duration::from_millis(60), Timer::Nudge(pane_id.into())));
-            }
+            let off = if rt.rows > 1 { rt.rows - 1 } else { rt.rows + 1 };
+            self.holder.resize(&rt.hid, rt.cols, off);
+            self.timers
+                .push((Instant::now() + Duration::from_millis(60), Timer::Nudge(pane_id.into())));
         }
     }
 
@@ -2841,11 +2845,26 @@ impl Daemon {
                     rt.detach();
                 }
             }
-            GatewayFrame::Resize { pane_id, cols, rows } => {
+            GatewayFrame::Resize {
+                pane_id,
+                cols,
+                rows,
+                force,
+            } => {
                 if self.opts.guardrails.allows_control() {
                     // Held (the newest per pane) while the Mac is asked; a resize alone never asks.
-                    self.control(ControlWork::Resize { pane_id, cols, rows }, 0, false, "resizing")
-                        .await;
+                    self.control(
+                        ControlWork::Resize {
+                            pane_id,
+                            cols,
+                            rows,
+                            force,
+                        },
+                        0,
+                        false,
+                        "resizing",
+                    )
+                    .await;
                 }
             }
             GatewayFrame::Req { id, method, params } => {
@@ -2988,8 +3007,18 @@ impl Daemon {
                     }
                 }
             }
-            ControlWork::Resize { pane_id, cols, rows } => {
+            ControlWork::Resize {
+                pane_id,
+                cols,
+                rows,
+                force,
+            } => {
                 self.resize(&pane_id, cols, rows).await;
+                if force {
+                    // Refit (FEATURE_REFIT): the PTY signals a change only, so an unchanged
+                    // size would reach no one. One row off and back makes the program redraw.
+                    self.nudge(&pane_id);
+                }
             }
             ControlWork::Decision {
                 pane_id,

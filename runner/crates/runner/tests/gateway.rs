@@ -712,3 +712,63 @@ async fn history_pages_back_from_the_snapshot_to_the_limit() {
     c.close(4003).await;
     let _ = tokio::time::timeout(common::patience(S), task).await;
 }
+
+/// Refit (docs/protocol.md "Refit"): `resize {force: true}` at the size the pane already has
+/// still makes the foreground program hear SIGWINCH; a `resize` with a field this runner does
+/// not know is refused, not done the old way; and a re-attach without `from` at an unchanged
+/// size still gets a fresh SNAPSHOT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forced_refit_and_reattach_are_honoured_at_an_unchanged_size_proof_mobile_terminal_recover_force_refit() {
+    // proof:mobile-terminal-recover/force-refit
+    let dir = common::tempdir();
+    let holder = start_holder(dir.path());
+    let gw = FakeGateway::start().await;
+    let task = tokio::spawn(daemon::run(options(dir.path(), &gw.url, holder)));
+    let mut c = gw.accept(S).await.expect("runner dials out");
+    let hello = c.hello(S).await;
+    assert!(
+        hello["runner"]["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|x| x == "refit")),
+        "the runner advertises refit: {hello}"
+    );
+    c.text_t(S, "topology").await;
+    c.send(json!({"t":"welcome","machineId":"m1","userId":"u1"})).await;
+    c.send(json!({"t":"attach","req":1,"paneId":"w1:p1"})).await;
+    c.bin(S, |f| f.kind == DataKind::Snapshot).await;
+
+    c.send(json!({"t":"resize","paneId":"w1:p1","cols":100,"rows":30}))
+        .await;
+    assert_eq!(c.text_t(S, "size").await["rows"], 30);
+
+    // A resize with an unknown field is dropped whole: the next size frame is the good one's.
+    c.send(json!({"t":"resize","paneId":"w1:p1","cols":90,"rows":20,"bogus":1}))
+        .await;
+    c.send(json!({"t":"resize","paneId":"w1:p1","cols":100,"rows":30}))
+        .await;
+    let size = c.text_t(S, "size").await;
+    assert_eq!((size["cols"].as_u64(), size["rows"].as_u64()), (Some(100), Some(30)));
+
+    // A foreground program (its own process group under job control) that reports SIGWINCH.
+    c.input(
+        "w1:p1",
+        "sh -c 'trap \"echo winch-\\$(stty size)\" WINCH; echo ready-$((1+1)); while :; do sleep 0.1; done'\n",
+    )
+    .await;
+    c.output_until(0, "ready-2", S).await;
+    // The same size, forced: the program hears it and the size is unchanged afterwards.
+    c.send(json!({"t":"resize","paneId":"w1:p1","cols":100,"rows":30,"force":true}))
+        .await;
+    let size = c.text_t(S, "size").await;
+    assert_eq!((size["cols"].as_u64(), size["rows"].as_u64()), (Some(100), Some(30)));
+    c.output_until(0, "winch-30 100", S).await;
+
+    // Re-attach without `from`, size unchanged: a fresh SNAPSHOT, tagged with the new req.
+    c.send(json!({"t":"detach","paneId":"w1:p1"})).await;
+    c.send(json!({"t":"attach","req":9,"paneId":"w1:p1"})).await;
+    let snap = c.bin(S, |f| f.kind == DataKind::Snapshot && f.req == 9).await;
+    assert!(snap.payload.starts_with(b"\x1bc"));
+
+    c.close(4003).await;
+    let _ = tokio::time::timeout(common::patience(S), task).await;
+}

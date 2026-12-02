@@ -161,6 +161,7 @@ The last client to send `resize` (or to type, if it has never resized) owns the 
 
 - the gateway lists `refit` in a client's `welcome.features` when it accepts and relays `force`;
 - a runner lists `refit` in `hello.runner.features` when it honours it (a client reads that as `welcome.machine.hello.features`, and from the `hello` of a later `machine {online: true}`);
+- a runner with `refit` applies the size and then nudges the PTY one row off and back (60 ms apart), because the kernel signals the foreground program only on a change; it reads `resize` strictly too: a frame with a field it does not know is dropped whole (logged `unknown_field`), never applied without that field;
 - a client sends `force` only when both list it. Otherwise it fits with a plain `resize`, and when the size is already right it nudges one row and back so the program still hears a change;
 - the gateway refuses `force` with `error not_supported` for a runner without `refit` (it never sends it a plain resize instead), and refuses any field of `attach` or `resize` it does not know with `error unknown_field` naming it, so a client built for a newer gateway fails loudly against an older one rather than silently getting the old behaviour.
 

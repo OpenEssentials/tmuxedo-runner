@@ -222,6 +222,12 @@ pub const CAPABILITIES: &[Capability] = &[
             "naming tabs and panes is the person's; a tab rename keeps a one-pane tab's auto-named pane in step",
         ),
     },
+    Capability {
+        id: "feature:refit",
+        skill: Teach::NotForAgents(
+            "Fit to screen is the person's fix for a view stuck at the wrong size; it only redraws the pane",
+        ),
+    },
     // plugin capabilities (manifest `capabilities`)
     Capability {
         id: "plugin:usage.report",

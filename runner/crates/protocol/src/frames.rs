@@ -236,6 +236,13 @@ pub const FEATURE_TAB_MERGE: &str = "tab_merge";
 /// workspace's), keeps a pane name set on purpose, and refuses a field it does
 /// not know with `unknown_field` (plan session-names, rename-sync).
 pub const FEATURE_TAB_RENAME_SYNC: &str = "tab_rename_sync";
+/// The hello feature of a runner that honours `resize {force: true}`: it
+/// applies the size and makes the program redraw even when the PTY already has
+/// it (docs/protocol.md "Refit"; plan mobile-terminal-recover, force-refit).
+/// Its `resize` is read strictly: a field it does not know is refused.
+pub const FEATURE_REFIT: &str = "refit";
+/// The fields a `resize` frame may carry; any other makes it `unknown_field`.
+pub const RESIZE_FIELDS: &[&str] = &["t", "paneId", "cols", "rows", "force"];
 /// The error code of a start refused at the machine's session limit.
 pub const MACHINE_SESSION_LIMIT: &str = "machine_session_limit";
 /// Bounds of a session limit (`config.maxSessions`, runner.toml `max_sessions`).
@@ -485,6 +492,9 @@ pub enum GatewayFrame {
         pane_id: String,
         cols: u16,
         rows: u16,
+        /// Refit even when the size is unchanged ([`FEATURE_REFIT`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     Decision {
         #[serde(rename = "paneId")]
@@ -719,6 +729,11 @@ pub fn parse_gateway(text: &str) -> Parsed {
     };
     if !KNOWN.contains(&t.as_str()) {
         return Parsed::Unknown(t);
+    }
+    // `resize` is read strictly (FEATURE_REFIT): a field this runner does not know
+    // is refused, never dropped, so a newer request is not quietly done the old way.
+    if t == "resize" && obj.keys().any(|k| !RESIZE_FIELDS.contains(&k.as_str())) {
+        return Parsed::Invalid("unknown_field");
     }
     match serde_json::from_value::<GatewayFrame>(v) {
         Ok(f) => {
@@ -1078,6 +1093,16 @@ mod tests {
                     pane_id: "w1:p1".into(),
                     cols: 80,
                     rows: 24,
+                    force: false,
+                },
+            ),
+            (
+                r#"{"t":"resize","paneId":"w1:p1","cols":80,"rows":24,"force":true}"#,
+                GatewayFrame::Resize {
+                    pane_id: "w1:p1".into(),
+                    cols: 80,
+                    rows: 24,
+                    force: true,
                 },
             ),
             (
