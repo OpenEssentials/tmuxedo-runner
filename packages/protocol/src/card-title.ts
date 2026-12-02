@@ -63,3 +63,32 @@ export function cardTitle(p: CardTitleInput): CardTitle {
   }
   return { title: pane || trimmed(p.title) || p.paneId, titleKind: 'pane', paneName: null };
 }
+
+export interface CardRenameInput {
+  paneId: string;
+  tabId?: string | null;
+  label?: string | null;
+  tabName?: string | null;
+  /** The server's `titleKind`; absent from servers older than card-title. */
+  titleKind?: CardTitleKind | null;
+}
+
+export interface CardRenameTarget {
+  kind: CardTitleKind;
+  /** The tab's or the pane's id, what the rename PATCH addresses. */
+  id: string;
+  /** The name the editor starts from. */
+  current: string;
+}
+
+/**
+ * What the card's ✎ renames (plan session-names, item card-edit): the name the
+ * card shows. A card titled by its tab renames the tab; any other renames the
+ * pane. Gated on the server's `titleKind`: a server that does not send it
+ * (older than card-title) keeps the old behaviour, the pane.
+ */
+export function cardRenameTarget(p: CardRenameInput): CardRenameTarget {
+  const tabId = trimmed(p.tabId);
+  if (p.titleKind === 'tab' && tabId) return { kind: 'tab', id: tabId, current: trimmed(p.tabName) };
+  return { kind: 'pane', id: p.paneId, current: trimmed(p.label) };
+}
