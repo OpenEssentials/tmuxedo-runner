@@ -1381,9 +1381,12 @@ mod tests {
         p
     }
 
+    // 30 s, not 5: the fake gst-launch is a shell script, and under a loaded
+    // CI runner (the whole workspace testing in parallel) starting it and
+    // reading its first frame took longer than 5 s (PR #260's run, 2026-11-29).
+    // A pass returns as soon as the frame is there, so the wait costs nothing.
     fn wait_for(mut f: impl FnMut() -> bool) -> bool {
-        // Generous: CI runs this on a loaded shared runner.
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + Duration::from_secs(30);
         while Instant::now() < until {
             if f() {
                 return true;
