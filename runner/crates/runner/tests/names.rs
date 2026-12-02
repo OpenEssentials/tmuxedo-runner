@@ -160,3 +160,58 @@ async fn two_clients_renaming_at_once_end_on_the_last_name() {
     let list = h.ok("tab.list", json!({})).await;
     assert_eq!(list["tabs"][0]["label"], label.as_str());
 }
+
+// proof:session-names/rename-sync
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_pane_tab_rename_carries_its_auto_named_pane_along() {
+    async fn pane_label(h: &H) -> Value {
+        h.ok("pane.get", json!({"pane_id": "w1:p1"})).await["pane"]["label"].clone()
+    }
+    let h = H::start().await;
+
+    // A session started with a name: the workspace and its one pane both carry it.
+    h.ok("workspace.rename", json!({"workspace_id": "w1", "label": "api"}))
+        .await;
+    h.ok("pane.rename", json!({"pane_id": "w1:p1", "label": "api"})).await;
+    let r = h.ok("tab.rename", json!({"tab_id": "w1:t1", "label": "server"})).await;
+    assert_eq!(r["tab"]["label"], "server");
+    assert_eq!(
+        pane_label(&h).await,
+        "server",
+        "the session's starting name follows the tab"
+    );
+
+    // Same name as the tab: they stay together.
+    h.ok("tab.rename", json!({"tab_id": "w1:t1", "label": "logs"})).await;
+    assert_eq!(pane_label(&h).await, "logs");
+
+    // Back to the tab's number: the pane loses its label (its title shows), and gets nothing next time.
+    h.ok("tab.rename", json!({"tab_id": "w1:t1", "label": null})).await;
+    assert_eq!(pane_label(&h).await, Value::Null);
+    h.ok("tab.rename", json!({"tab_id": "w1:t1", "label": "web"})).await;
+    assert_eq!(
+        pane_label(&h).await,
+        Value::Null,
+        "a pane with no name is not given one"
+    );
+
+    // A name the user set on purpose is kept.
+    h.ok("pane.rename", json!({"pane_id": "w1:p1", "label": "mine"})).await;
+    h.ok("tab.rename", json!({"tab_id": "w1:t1", "label": "other"})).await;
+    assert_eq!(pane_label(&h).await, "mine");
+
+    // Two panes: neither follows, even one named like the tab.
+    h.ok("pane.rename", json!({"pane_id": "w1:p1", "label": "other"})).await;
+    h.ok("pane.split", json!({"target_pane_id": "w1:p1", "direction": "right"}))
+        .await;
+    h.ok("tab.rename", json!({"tab_id": "w1:t1", "label": "two"})).await;
+    assert_eq!(pane_label(&h).await, "other");
+
+    // A field this runner does not know is refused by name; nothing is renamed.
+    let r = h
+        .raw("tab.rename", json!({"tab_id": "w1:t1", "label": "x", "pane": "keep"}))
+        .await;
+    assert_eq!(r["error"]["code"], "unknown_field", "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("pane"), "{r}");
+    assert_eq!(h.ok("tab.get", json!({"tab_id": "w1:t1"})).await["tab"]["label"], "two");
+}

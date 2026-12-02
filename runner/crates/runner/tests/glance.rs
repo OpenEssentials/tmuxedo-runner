@@ -70,6 +70,7 @@ async fn glances_follow_changes_at_most_hz() {
             "runs",
             "session_limit",
             "tab_merge",
+            "tab_rename_sync",
             "preview"
         ])
     );

@@ -231,6 +231,11 @@ pub const FEATURE_SESSION_LIMIT: &str = "session_limit";
 /// block) and refuses a field it does not know with `unknown_field`
 /// (docs/design/pane-layouts.md §15.1).
 pub const FEATURE_TAB_MERGE: &str = "tab_merge";
+/// The hello feature of a runner whose `tab.rename` carries a one-pane tab's
+/// automatically named pane along (its name was the tab's old name or the
+/// workspace's), keeps a pane name set on purpose, and refuses a field it does
+/// not know with `unknown_field` (plan session-names, rename-sync).
+pub const FEATURE_TAB_RENAME_SYNC: &str = "tab_rename_sync";
 /// The error code of a start refused at the machine's session limit.
 pub const MACHINE_SESSION_LIMIT: &str = "machine_session_limit";
 /// Bounds of a session limit (`config.maxSessions`, runner.toml `max_sessions`).

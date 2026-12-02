@@ -625,6 +625,8 @@ pub const RUNNER_FEATURES: &[&str] = &[
     tmuxedo_protocol::frames::FEATURE_SESSION_LIMIT,
     // Tab merge (plan tab-merge): `layout.arrange` `gather: "machine"`, unknown fields refused.
     tmuxedo_protocol::frames::FEATURE_TAB_MERGE,
+    // A one-pane tab's auto-named pane follows a tab rename (plan session-names): `tab.rename`.
+    tmuxedo_protocol::frames::FEATURE_TAB_RENAME_SYNC,
 ];
 
 pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {

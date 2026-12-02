@@ -216,6 +216,12 @@ pub const CAPABILITIES: &[Capability] = &[
             "merging tabs is the person's layout choice in the UI; an agent arranges its own tab with `layout.arrange`",
         ),
     },
+    Capability {
+        id: "feature:tab_rename_sync",
+        skill: Teach::NotForAgents(
+            "naming tabs and panes is the person's; a tab rename keeps a one-pane tab's auto-named pane in step",
+        ),
+    },
     // plugin capabilities (manifest `capabilities`)
     Capability {
         id: "plugin:usage.report",

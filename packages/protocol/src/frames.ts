@@ -209,6 +209,10 @@ export const FEATURE_CHAT_OFFER = 'chat_offer';
  * another workspace on the same machine) and refuses unknown fields (`unknown_field`). Without it, offer
  * merges within the same workspace only. */
 export const FEATURE_TAB_MERGE = 'tab_merge';
+/** The hello feature of a runner whose `tab.rename` also renames a one-pane tab's pane when the pane's name was the
+ * automatic one (the tab's old name or the workspace's), keeps a pane name set on purpose, and refuses unknown fields
+ * (`unknown_field`). Without it, a tab rename leaves the pane's name as it was (plan session-names, rename-sync). */
+export const FEATURE_TAB_RENAME_SYNC = 'tab_rename_sync';
 export type Layout = { pane: string } | { dir: 'h' | 'v'; ratio: number; a: Layout; b: Layout };
 /** `activeTab` / `focusedPane` (and topology `focusedWorkspace`): shared focus, absent from older runners. */
 export interface Workspace { id: string; name: string; cwd: string; position: number; activeTab?: string }

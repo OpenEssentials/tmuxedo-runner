@@ -159,6 +159,9 @@ pub const LAYOUT_ARRANGE_FIELDS: &[&str] = &[
     "gather",
 ];
 
+/// The fields `tab.rename` reads; any other is refused `unknown_field` with its name.
+pub const TAB_RENAME_FIELDS: &[&str] = &["tab_id", "label"];
+
 /// Bytes `c` takes inside a JSON string.
 fn json_len(c: char) -> usize {
     match c {
@@ -903,11 +906,21 @@ impl Daemon {
                 now(json!({ "type": "tab_info", "tab": self.tab_info(&t) }))
             }
             "tab.rename" => {
+                // A field this runner does not know is refused by name (as `layout.arrange`), so a
+                // caller built for a newer runner fails loudly instead of getting the old behaviour.
+                if let Some(o) = p.as_object() {
+                    if let Some(k) = o.keys().find(|k| !TAB_RENAME_FIELDS.contains(&k.as_str())) {
+                        return Err(err("unknown_field", format!("tab.rename does not know the field {k}")));
+                    }
+                }
                 let t = self.tab_target(p)?;
                 let label = rename_label(p)?.unwrap_or_else(|| crate::topology::default_tab_name(&t));
-                let tr = self.state.tab_mut(&t).expect("checked");
-                tr.name = label.clone();
-                let ws = tr.workspace_id.clone();
+                // A one-pane tab's automatically named pane follows (hello `tab_rename_sync`).
+                let synced = self.state.rename_tab(&t, label.clone());
+                let ws = self.state.tab(&t).expect("checked").workspace_id.clone();
+                if let Some(pane) = &synced {
+                    self.emit(Event::new("pane_updated", json!({ "pane": self.pane_info(pane) })));
+                }
                 self.emit(Event::new(
                     "tab_renamed",
                     json!({ "tab_id": t, "workspace_id": ws, "label": label }),

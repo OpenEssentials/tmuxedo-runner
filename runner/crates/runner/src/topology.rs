@@ -548,6 +548,32 @@ impl State {
         }
         out
     }
+    /// Rename a tab, and carry its pane along when the tab has one pane whose
+    /// name was the automatic one: the tab's old name, or its workspace's
+    /// (session's) name (plan session-names, rename-sync). A pane name set on
+    /// purpose, or a tab with more than one pane, is left alone. A tab going
+    /// back to its default number clears the pane's name (its title shows).
+    /// Returns the pane whose name changed.
+    pub fn rename_tab(&mut self, tab: &str, label: String) -> Option<String> {
+        let t = self.tab(tab)?;
+        let old = t.name.clone();
+        let ws = self.workspace(&t.workspace_id).map(|w| w.name.clone());
+        let panes = self.panes_of_tab(tab);
+        self.tab_mut(tab)?.name = label.clone();
+        let [only] = panes.as_slice() else { return None };
+        let new = (label != default_tab_name(tab)).then_some(label);
+        let rec = self.pane_mut(only)?;
+        let auto = rec
+            .pane
+            .label
+            .as_deref()
+            .is_some_and(|l| l == old || Some(l) == ws.as_deref());
+        if !auto || rec.pane.label == new {
+            return None;
+        }
+        rec.pane.label = new;
+        Some(only.clone())
+    }
     pub fn panes_of_ws(&self, ws: &str) -> Vec<String> {
         self.tabs_of(ws).iter().flat_map(|t| self.panes_of_tab(&t.id)).collect()
     }
