@@ -76,6 +76,10 @@
       "types": "./dist/workflow-run.d.ts",
       "default": "./dist/workflow-run.js"
     },
+    "./card-title": {
+      "types": "./dist/card-title.d.ts",
+      "default": "./dist/card-title.js"
+    },
     "./needs": {
       "types": "./dist/needs.d.ts",
       "default": "./dist/needs.js"
