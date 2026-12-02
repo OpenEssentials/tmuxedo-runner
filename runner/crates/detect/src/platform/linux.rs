@@ -1,8 +1,23 @@
 //! Linux: everything from `/proc` (docs/design/agent-detection.md §12).
 
 use super::{Job, JobCache, Process, FULL_SCAN_EVERY};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Instant;
+
+/// One walk of a `/proc` tree: every process group's members, and when.
+/// Shared by every pane (the runner asks for each pane's foreground job
+/// every 400 ms): with each pane scanning `/proc` on its own every
+/// [`FULL_SCAN_EVERY`], 60 panes on a machine of 1,300 processes read
+/// ~7,500 `stat`s a second while idle (task #7048).
+struct Census {
+    at: Instant,
+    groups: HashMap<u32, Vec<(u32, String)>>,
+}
+
+/// The last [`Census`] of each `/proc` root (one in the runner; a fake one per test).
+static CENSUS: Mutex<Option<HashMap<PathBuf, Census>>> = Mutex::new(None);
 
 /// A `/proc` tree; tests point it at a fake one.
 #[derive(Debug, Clone)]
@@ -78,6 +93,38 @@ impl Procfs {
         Some(members)
     }
 
+    /// Every process on the machine by group: one `stat` read per process.
+    fn take_census(&self, now: Instant) -> Option<Census> {
+        let mut groups: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+        for entry in std::fs::read_dir(&self.root).ok()?.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(stat) = self.stat(pid) else { continue };
+            let Some((name, fields)) = parse_stat(&stat) else {
+                continue;
+            };
+            if let Some(pgid) = pid_field(&fields, 2) {
+                groups.entry(pgid).or_default().push((pid, name));
+            }
+        }
+        Some(Census { at: now, groups })
+    }
+
+    /// Group `pgid`'s members from the shared census and when it was taken:
+    /// a new census when `fresh` is asked for or the last is
+    /// [`FULL_SCAN_EVERY`] old, else the last one (taken for another pane).
+    fn census(&self, pgid: u32, now: Instant, fresh: bool) -> Option<(Instant, Vec<(u32, String)>)> {
+        let mut all = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let all = all.get_or_insert_with(HashMap::new);
+        let young = |c: &Census| c.at <= now && now.duration_since(c.at) < FULL_SCAN_EVERY;
+        if fresh || !all.get(&self.root).is_some_and(young) {
+            all.insert(self.root.clone(), self.take_census(now)?);
+        }
+        let c = all.get(&self.root)?;
+        Some((c.at, c.groups.get(&pgid).cloned().unwrap_or_default()))
+    }
+
     /// `comm` of `pid` when it is in group `pgid`.
     fn member(&self, pid: u32, pgid: u32) -> Option<String> {
         let stat = self.stat(pid)?;
@@ -138,7 +185,8 @@ impl Procfs {
 
     /// [`Procfs::foreground_job`] for a caller that asks every few hundred ms:
     /// the whole of `/proc` is scanned only when the foreground group changes
-    /// and every [`FULL_SCAN_EVERY`]; in between the group's members are
+    /// and every [`FULL_SCAN_EVERY`] (one scan for every pane, a [`Census`]
+    /// shared through [`CENSUS`]); in between the group's members are
     /// followed from the last answer (a handful of reads, not one per process
     /// on the machine). Same answer for every job a shell starts; a process
     /// that joins the group without descending from it shows up at the next
@@ -148,17 +196,31 @@ impl Procfs {
             *cache = JobCache::default();
             return None;
         };
-        let fresh = cache.pgid == Some(pgid) && cache.full_at.is_some_and(|t| now.duration_since(t) < FULL_SCAN_EVERY);
+        let same = cache.pgid == Some(pgid);
+        let fresh = same && cache.full_at.is_some_and(|t| now.duration_since(t) < FULL_SCAN_EVERY);
         let walked = if fresh {
             self.walk(shell_pid, pgid, &cache.pids)
+        } else if same {
+            // Due a full look: the census another pane took within
+            // FULL_SCAN_EVERY seeds the walk (it verifies each member), so
+            // the machine is scanned once per period, not once per pane.
+            self.census(pgid, now, false).and_then(|(at, seen)| {
+                let mut known = cache.pids.clone();
+                known.extend(seen.into_iter().map(|(p, _)| p));
+                let m = self.walk(shell_pid, pgid, &known)?;
+                cache.full_at = Some(at);
+                Some(m)
+            })
         } else {
             None
         };
         let members = match walked {
             Some(m) => m,
             None => {
+                // A new group (or no `children` files): an exact answer now,
+                // which the other panes reuse.
                 cache.full_at = Some(now);
-                self.scan(pgid)?
+                self.census(pgid, now, true)?.1
             }
         };
         cache.pgid = Some(pgid);
@@ -500,6 +562,50 @@ mod tests {
         let t3 = t2 + Duration::from_secs(1);
         assert_eq!(pids(&fs.foreground_job_cached(100, &mut c, t3)), [200, 201, 202]);
         assert_eq!(c.full_at, Some(t2), "walked from the leader");
+    }
+
+    #[test]
+    fn panes_share_one_scan_of_proc_per_period() {
+        // proof:runner-perf/verify
+        let (d, fs) = pipeline();
+        // A second pane: shell 500 running group 600 (600 and its child 601).
+        for (pid, stat) in [
+            ("500", "500 (bash) S 1 500 500 34817 600 0"),
+            ("600", "600 (vim) S 500 600 500 34817 600 0"),
+            ("601", "601 (sh) S 600 600 500 34817 600 0"),
+        ] {
+            fs::create_dir_all(d.path().join(pid)).unwrap();
+            fs::write(d.path().join(pid).join("stat"), stat).unwrap();
+        }
+        children(d.path(), "500", &[("500", Some("600"))]);
+        children(d.path(), "600", &[("600", Some("601"))]);
+        children(d.path(), "601", &[("601", Some(""))]);
+        let t0 = Instant::now();
+        let (mut a, mut b) = (JobCache::default(), JobCache::default());
+        assert_eq!(pids(&fs.foreground_job_cached(100, &mut a, t0)), [200, 201, 202]);
+        assert_eq!(pids(&fs.foreground_job_cached(500, &mut b, t0)), [600, 601]);
+        // Outsiders join both groups; the first pane's period ends and it scans.
+        for (pid, stat) in [
+            ("400", "400 (x) S 1 200 100 0 -1 0"),
+            ("700", "700 (y) S 1 600 500 0 -1 0"),
+        ] {
+            fs::create_dir_all(d.path().join(pid)).unwrap();
+            fs::write(d.path().join(pid).join("stat"), stat).unwrap();
+        }
+        let t1 = t0 + FULL_SCAN_EVERY;
+        assert_eq!(pids(&fs.foreground_job_cached(100, &mut a, t1)), [200, 201, 202, 400]);
+        assert_eq!(a.full_at, Some(t1));
+        // A process joins after that scan: the second pane, due a second
+        // later, reuses the first pane's scan (finds 700, not 800).
+        fs::create_dir_all(d.path().join("800")).unwrap();
+        fs::write(d.path().join("800/stat"), "800 (z) S 1 600 500 0 -1 0").unwrap();
+        let t2 = t1 + Duration::from_secs(1);
+        assert_eq!(pids(&fs.foreground_job_cached(500, &mut b, t2)), [600, 601, 700]);
+        assert_eq!(b.full_at, Some(t1), "the shared scan's time, not a new scan");
+        // The member it was seeded with stays followed; 800 comes with the next period.
+        let t3 = t1 + FULL_SCAN_EVERY;
+        assert_eq!(pids(&fs.foreground_job_cached(500, &mut b, t3)), [600, 601, 700, 800]);
+        assert_eq!(b.full_at, Some(t3));
     }
 
     #[cfg(unix)]
