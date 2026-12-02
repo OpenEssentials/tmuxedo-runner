@@ -111,3 +111,136 @@ async fn review_reads_a_sessions_repository_through_the_gateway() {
     assert_eq!(c.res("h").await["error"]["code"], "invalid_params");
     task.abort();
 }
+
+/// Owner bug 2026-11-27 (plan git-overlay-repo): the Changes overlay on a
+/// pane said "no git repo" for a pane whose shell was in a repository with
+/// changes, and listed nothing. The way a person gets there: the pane opens
+/// in some other folder and they `cd` into a subfolder of the repository.
+/// The overlay must find that repository and list its staged, unstaged and
+/// untracked files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlay_on_a_pane_cd_into_a_repo_with_changes_lists_them() {
+    let dir = common::tempdir();
+    let home = dir.path().join("elsewhere");
+    let proj = dir.path().join("proj");
+    let sub = proj.join("src");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(proj.join("a.txt"), "one\n").unwrap();
+    std::fs::write(sub.join("b.txt"), "bee\n").unwrap();
+    sh(&proj, &["init", "-q", "-b", "agent/work"]);
+    sh(&proj, &["add", "-A"]);
+    sh(&proj, &["commit", "-q", "-m", "init"]);
+    // Unstaged, staged and untracked.
+    std::fs::write(proj.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(sub.join("b.txt"), "bee\nbuzz\n").unwrap();
+    sh(&proj, &["add", "src/b.txt"]);
+    std::fs::write(sub.join("new.txt"), "fresh\n").unwrap();
+
+    let holder = start_holder(dir.path());
+    let gw = FakeGateway::start().await;
+    let o = options(dir.path(), &gw.url, holder.clone());
+    let sock = o.runner_socket.clone();
+    let task = tokio::spawn(daemon::run(o));
+    let mut c = gw.accept(S).await.expect("runner dials out");
+    let hello = c.hello(S).await;
+    assert!(hello.to_string().contains("\"review\""), "{hello}");
+    c.text_t(S, "topology").await;
+    c.send(json!({"t":"welcome","machineId":"m1","userId":"u1"})).await;
+    c.send(json!({"t":"req","id":"w","method":"workspace.create","params":{"cwd": home.display().to_string(), "label": "work"}}))
+        .await;
+    let w = c.res("w").await;
+    let pane = w["result"]["root_pane"]["pane_id"].as_str().unwrap().to_string();
+
+    // The person moves into the repository from the pane's shell.
+    let h = H::attach_to(&sock).await;
+    let cd = format!("cd '{}' && echo ov-$((3*4))\n", sub.display());
+    h.ok("pane.send_text", json!({"pane_id": pane, "text": cd})).await;
+    h.wait_text(&pane, "ov-12").await;
+
+    c.send(json!({"t":"req","id":"s","method":"git.status","params":{"pane": pane}}))
+        .await;
+    let s = c.res("s").await;
+    assert!(
+        s["error"].is_null(),
+        "the overlay must find the repository, not say there is none: {s}"
+    );
+    assert_eq!(s["result"]["branch"], "agent/work", "{s}");
+    let mut paths: Vec<String> = s["result"]["files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("files listed: {s}"))
+        .iter()
+        .filter_map(|f| f["path"].as_str().map(str::to_owned))
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["a.txt", "src/b.txt", "src/new.txt"], "{s}");
+    task.abort();
+}
+
+/// The same bug for a pane in an agent's linked worktree, whose `.git` is a
+/// file pointing at the main repository rather than a folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlay_on_a_pane_in_a_linked_worktree_lists_its_changes() {
+    let dir = common::tempdir();
+    let home = dir.path().join("elsewhere");
+    let proj = dir.path().join("proj");
+    let sub = proj.join("src");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(proj.join("a.txt"), "one\n").unwrap();
+    std::fs::write(sub.join("b.txt"), "bee\n").unwrap();
+    sh(&proj, &["init", "-q", "-b", "agent/work"]);
+    sh(&proj, &["add", "-A"]);
+    sh(&proj, &["commit", "-q", "-m", "init"]);
+    // An agent's linked worktree (a `.git` file, not a folder), changed there.
+    let main = proj.clone();
+    let proj = dir.path().join("wt");
+    let sub = proj.join("src");
+    sh(
+        &main,
+        &["worktree", "add", "-q", "-b", "agent/wt", &proj.display().to_string()],
+    );
+    std::fs::write(proj.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(sub.join("b.txt"), "bee\nbuzz\n").unwrap();
+    sh(&proj, &["add", "src/b.txt"]);
+    std::fs::write(sub.join("new.txt"), "fresh\n").unwrap();
+
+    let holder = start_holder(dir.path());
+    let gw = FakeGateway::start().await;
+    let o = options(dir.path(), &gw.url, holder.clone());
+    let sock = o.runner_socket.clone();
+    let task = tokio::spawn(daemon::run(o));
+    let mut c = gw.accept(S).await.expect("runner dials out");
+    let hello = c.hello(S).await;
+    assert!(hello.to_string().contains("\"review\""), "{hello}");
+    c.text_t(S, "topology").await;
+    c.send(json!({"t":"welcome","machineId":"m1","userId":"u1"})).await;
+    c.send(json!({"t":"req","id":"w","method":"workspace.create","params":{"cwd": home.display().to_string(), "label": "work"}}))
+        .await;
+    let w = c.res("w").await;
+    let pane = w["result"]["root_pane"]["pane_id"].as_str().unwrap().to_string();
+
+    // The person moves into the repository from the pane's shell.
+    let h = H::attach_to(&sock).await;
+    let cd = format!("cd '{}' && echo ov-$((3*4))\n", sub.display());
+    h.ok("pane.send_text", json!({"pane_id": pane, "text": cd})).await;
+    h.wait_text(&pane, "ov-12").await;
+
+    c.send(json!({"t":"req","id":"s","method":"git.status","params":{"pane": pane}}))
+        .await;
+    let s = c.res("s").await;
+    assert!(
+        s["error"].is_null(),
+        "the overlay must find the repository, not say there is none: {s}"
+    );
+    assert_eq!(s["result"]["branch"], "agent/wt", "{s}");
+    let mut paths: Vec<String> = s["result"]["files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("files listed: {s}"))
+        .iter()
+        .filter_map(|f| f["path"].as_str().map(str::to_owned))
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["a.txt", "src/b.txt", "src/new.txt"], "{s}");
+    task.abort();
+}
