@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { AUTH_EVENT_TYPES, helloFeatures, MAX_HELLO_FEATURES, parseClaudeAuth, decodeData, encodeData, parseClientFrame, parseRunnerFrame, setReq, DataKind, SUBPROTOCOL, LEGACY_SUBPROTOCOL, SUBPROTOCOLS } from '../src/frames.js';
+import { GATEWAY_CLIENT_FEATURES, REFIT_FEATURE, AUTH_EVENT_TYPES, helloFeatures, MAX_HELLO_FEATURES, parseClaudeAuth, decodeData, encodeData, parseClientFrame, parseRunnerFrame, setReq, DataKind, SUBPROTOCOL, LEGACY_SUBPROTOCOL, SUBPROTOCOLS } from '../src/frames.js';
 
 const fx = JSON.parse(readFileSync(new URL('../fixtures/data-frames.json', import.meta.url), 'utf8'));
 const unhex = (h: string) => new Uint8Array(Buffer.from(h, 'hex'));
@@ -44,6 +44,23 @@ describe('client frames', () => {
     ['{"t":"nope"}', false], ['[1,2]', false], ['not json', false],
   ])('%s → ok=%s', (text, ok) => {
     expect(parseClientFrame(text as string).ok).toBe(ok);
+  });
+});
+
+describe('refit: resize force and strict client frames proof:mobile-terminal-recover/fix-menu', () => {
+  it('resize takes force: true and keeps it; any other force is refused', () => {
+    expect(parseClientFrame('{"t":"resize","paneId":"w1:p1","cols":80,"rows":24,"force":true}')).toEqual({ ok: true, frame: { t: 'resize', paneId: 'w1:p1', cols: 80, rows: 24, force: true } });
+    expect(parseClientFrame('{"t":"resize","paneId":"w1:p1","cols":80,"rows":24}')).toEqual({ ok: true, frame: { t: 'resize', paneId: 'w1:p1', cols: 80, rows: 24 } });
+    expect(parseClientFrame('{"t":"resize","paneId":"w1:p1","cols":80,"rows":24,"force":false}')).toEqual({ ok: false, reason: 'bad_resize' });
+    expect(parseClientFrame('{"t":"resize","paneId":"w1:p1","cols":80,"rows":24,"force":1}')).toEqual({ ok: false, reason: 'bad_resize' });
+  });
+  it('resize and attach refuse a field they do not know, naming it', () => {
+    expect(parseClientFrame('{"t":"resize","paneId":"w1:p1","cols":80,"rows":24,"replay":true}')).toEqual({ ok: false, reason: 'unknown_field', field: 'replay' });
+    expect(parseClientFrame('{"t":"attach","paneId":"w1:p1","fresh":true}')).toEqual({ ok: false, reason: 'unknown_field', field: 'fresh' });
+  });
+  it('the gateway says refit in its client features', () => {
+    expect(GATEWAY_CLIENT_FEATURES).toContain(REFIT_FEATURE);
+    expect(REFIT_FEATURE).toBe('refit');
   });
 });
 

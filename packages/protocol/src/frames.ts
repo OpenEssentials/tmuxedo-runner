@@ -71,6 +71,17 @@ export const GLANCE_FEATURE = 'glance';
 // ── machine stats (docs/protocol.md "Machine stats"; samples in stats.ts) ──
 /** The hello feature a runner lists when it answers `stats`. */
 export const STATS_FEATURE = 'stats';
+/**
+ * Fit to screen even when the size has not changed (docs/protocol.md "Refit"): a client sends
+ * `resize {force: true}` and the runner re-applies the size and signals the program (SIGWINCH)
+ * as if it had changed. A gateway that accepts and relays `force` lists it in a client's
+ * `welcome.features`; a runner that honours it lists it in `hello.runner.features` (the
+ * client reads that as `welcome.machine.hello.features`). A client sends `force` only when
+ * both list it; a gateway refuses it (`not_supported`) for a runner that does not.
+ */
+export const REFIT_FEATURE = 'refit';
+/** What this gateway says it does in a client's `welcome.features`. */
+export const GATEWAY_CLIENT_FEATURES: readonly string[] = [REFIT_FEATURE];
 /** Sample rate bounds (samples per second); the default is the fastest. */
 export const STATS_HZ_MIN = 0.1;
 export const STATS_HZ_MAX = 0.5;
@@ -313,7 +324,8 @@ export type GatewayToRunner =
   | { t: 'attach'; req: number; paneId: string; from?: number }
   | { t: 'detach'; paneId: string }
   | { t: 'req'; id: string; method: string; params: unknown }
-  | { t: 'resize'; paneId: string; cols: number; rows: number }
+  /** `force`: re-apply and signal even when unchanged; only to runners with the `refit` feature. */
+  | { t: 'resize'; paneId: string; cols: number; rows: number; force?: true }
   | { t: 'decision'; paneId: string; promptId: string; behavior: 'allow' | 'deny'; message?: string }
   /** The union of every client's glance set for this runner (empty = stop); only to runners with the `glance` feature. */
   | { t: 'glance'; paneIds: string[]; hz: number }
@@ -342,7 +354,8 @@ export type ClientToGateway =
   | { t: 'attach'; paneId: string; from?: number }
   | { t: 'detach'; paneId: string }
   | { t: 'ack'; paneId: string; offset: number }
-  | { t: 'resize'; paneId: string; cols: number; rows: number }
+  /** `force`: refit even when the size is unchanged (REFIT_FEATURE). */
+  | { t: 'resize'; paneId: string; cols: number; rows: number; force?: true }
   | { t: 'req'; id: string; method: string; params: unknown }
   | { t: 'decision'; paneId: string; promptId: string; behavior: 'allow' | 'deny'; message?: string }
   /**
@@ -399,7 +412,24 @@ export type GatewayToClient =
   | import('./workflow-run.js').RunFrame
   | { t: 'ping' | 'pong'; at?: number };
 
-export type Parsed<T> = { ok: true; frame: T } | { ok: false; reason: string };
+/** `field`: with reason `unknown_field`, the key the parser does not know. */
+export type Parsed<T> = { ok: true; frame: T } | { ok: false; reason: string; field?: string };
+
+/**
+ * Client frames read strictly: a key not listed is refused (`unknown_field`) instead of ignored,
+ * so a client built for a newer gateway fails loudly against an older one rather than silently
+ * getting the old behaviour. Frames not listed here still ignore extra keys.
+ */
+const STRICT_CLIENT_KEYS: Record<string, readonly string[]> = {
+  attach: ['t', 'paneId', 'from'],
+  resize: ['t', 'paneId', 'cols', 'rows', 'force'],
+};
+
+/** The first key of `o` that its frame type does not know, if it is read strictly. */
+function unknownKey(o: Record<string, unknown>): string | undefined {
+  const known = typeof o.t === 'string' && Object.hasOwn(STRICT_CLIENT_KEYS, o.t) ? STRICT_CLIENT_KEYS[o.t] : undefined;
+  return known ? Object.keys(o).find((k) => !known.includes(k)) : undefined;
+}
 
 /** A runner API method name: `ping`, `pane.read`, `agent.explain`. */
 export const METHOD_NAME = /^[a-z_]+(\.[a-z_]+)*$/;
@@ -426,6 +456,8 @@ function parseJson(text: string, max = MAX_FRAME_BYTES): Record<string, unknown>
 export function parseClientFrame(text: string): Parsed<ClientToGateway> {
   const o = parseJson(text);
   if (!o) return { ok: false, reason: 'not_json_object' };
+  const extra = unknownKey(o);
+  if (extra !== undefined) return { ok: false, reason: 'unknown_field', field: extra.slice(0, 64) };
   switch (o.t) {
     case 'hello': {
       const c = o.client as Record<string, unknown> | undefined;
@@ -442,8 +474,8 @@ export function parseClientFrame(text: string): Parsed<ClientToGateway> {
       if (!isStr(o.paneId, 255) || !isOffset(o.offset)) return { ok: false, reason: 'bad_ack' };
       return { ok: true, frame: { t: 'ack', paneId: o.paneId, offset: o.offset } };
     case 'resize':
-      if (!isStr(o.paneId, 255) || !isDim(o.cols) || !isDim(o.rows)) return { ok: false, reason: 'bad_resize' };
-      return { ok: true, frame: { t: 'resize', paneId: o.paneId, cols: o.cols, rows: o.rows } };
+      if (!isStr(o.paneId, 255) || !isDim(o.cols) || !isDim(o.rows) || (o.force !== undefined && o.force !== true)) return { ok: false, reason: 'bad_resize' };
+      return { ok: true, frame: { t: 'resize', paneId: o.paneId, cols: o.cols, rows: o.rows, ...(o.force === true ? { force: true as const } : {}) } };
     case 'req':
       if (!isStr(o.id, 64) || !isStr(o.method, 64) || !METHOD_NAME.test(o.method)) return { ok: false, reason: 'bad_req' };
       return { ok: true, frame: { t: 'req', id: o.id, method: o.method, params: o.params ?? {} } };

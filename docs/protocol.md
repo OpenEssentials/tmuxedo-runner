@@ -49,7 +49,7 @@ Unknown `t` values are ignored (forward compatibility). Every frame may carry `i
 | `attach` | `req` (u32), `paneId`, `from`? (u64 as number) | Start (or restart) a stream for request `req`: if `from` is inside the ring, replay from it as `OUTPUT` frames tagged `req`; otherwise send one `SNAPSHOT` tagged `req`. Then the pane is live: live `OUTPUT` frames carry `req` 0 (broadcast). |
 | `detach` | `paneId` | No viewers left; the runner stops sending live bytes for it. |
 | `req` | `id`, `method`, `params` | A runner API method (see "Methods"), forwarded from a client, an API token holder, or web. |
-| `resize` | `paneId`, `cols`, `rows` | From the pane's size owner only. |
+| `resize` | `paneId`, `cols`, `rows`, `force`? | From the pane's size owner only. `force: true` only to a runner whose hello lists `refit` (see "Refit"). |
 | `decision` | `paneId`, `promptId`, `behavior` (`allow`\|`deny`), `message`? | Answer to a held permission prompt. Stale `promptId` → the runner replies with an `event` of type `decision_stale`. |
 | `login_callback` | `id`, `paneId`, `url` | Deliver the address the user's browser ended on to the pane's pending login (see "Login callback relay"). Answered with `res {id}`. Sent only to runners whose `hello.runner.features` contains `"login_callback"`. |
 | `events_ack` | `upTo` (seq) | Every `event` with `seq ≤ upTo` is durably stored by web. Sent only after web's `agent-events` call succeeds. The runner keeps unacknowledged events in an on-disk queue (survives runner crash and holder restart) and resends them after every `welcome`; web ignores duplicates by `(machineId, seq)`. The gateway never acks past a seq still on its way to web or not stored (refused, or dropped from its bounded queue), and resets its ack state on each `welcome`, so a resent event is acked again. A seq web **rejects** (it already holds a different event under it) is not stored but no longer holds acks back: the gateway sends `events_rejected` first, then acks past it. |
@@ -62,10 +62,10 @@ Unknown `t` values are ignored (forward compatibility). Every frame may carry `i
 | `t` | Fields | Meaning |
 |---|---|---|
 | `hello` | `client` {`kind`: `web`\|`pwa`\|`tui`\|`cli`, `version`} | Answered with `welcome`. |
-| `attach` | `paneId`, `from`? | Watch a pane; `from` is the last offset the client has fully processed. |
+| `attach` | `paneId`, `from`? | Watch a pane; `from` is the last offset the client has fully processed. Read strictly (any other field: `error unknown_field`). |
 | `detach` | `paneId` | |
 | `ack` | `paneId`, `offset` | Bytes processed up to `offset` (flow control). Send at least every 64 KiB processed. |
-| `resize` | `paneId`, `cols`, `rows` | Becomes the size owner (requires `control`). |
+| `resize` | `paneId`, `cols`, `rows`, `force`? | Becomes the size owner (requires `control`). `force: true` refits even when the size is unchanged (see "Refit"). Read strictly (any other field: `error unknown_field`). |
 | `req` | `id`, `method`, `params` | Runner API method (mutating methods require `control`). |
 | `decision` | `paneId`, `promptId`, `behavior`, `message`? | Requires `control`. |
 | `login_callback` | `id`, `paneId`, `url` | Requires `control` on a socket bound to the machine, by its owner (else `res` error `forbidden_scope`). Answered with `res {id}` (see "Login callback relay"). |
@@ -75,13 +75,13 @@ Unknown `t` values are ignored (forward compatibility). Every frame may carry `i
 
 | `t` | Fields | Meaning |
 |---|---|---|
-| `welcome` | `sub`, `mid`, `scope`, `machine` {`online`, `hello`?} | |
+| `welcome` | `sub`, `mid`, `scope`, `features`?, `machine` {`online`, `hello`?} | `features`: what this gateway does for clients (`["refit"]`); absent from older gateways. The runner's own are `machine.hello.features`. |
 | `machine` | `online`, `hello`? | Runner connected or disconnected. On a socket without `mid` these frames (and `status`, `event`) carry `machineId` and cover all of the user's machines; its `welcome` has `mid: null`, `machine: {online: false}`. |
 | `topology`, `status`, `event`, `size` | as from the runner | Fan-out of the latest state. |
 | `owner` | `paneId`, `you` (bool) | Who owns the pane's size. Non-owners letterbox and may `resize` to take it. |
 | `pane_ended` | `paneId` | Share guests only (they never get `topology`): the shared pane is no longer in the runner's topology, or has exited. Sent when such a topology arrives and at `welcome` from the cached one. The guest page says "The session you were watching has ended."; web also refuses that share's page and tickets (`410 session_ended`) and leaves it out of "Shared with me". |
 | `res` | `id`, `result` \| `error` | |
-| `error` | `code`, `message` | Refusal of a client frame: `forbidden_scope`, `machine_offline` (the attach is kept and completes when the runner returns), `bad_frame`, `no_machine` (a frame that needs `mid` on a socket without one). |
+| `error` | `code`, `message` | Refusal of a client frame: `forbidden_scope`, `machine_offline` (the attach is kept and completes when the runner returns), `bad_frame`, `no_machine` (a frame that needs `mid` on a socket without one), `unknown_field` (a strictly read frame, `attach` or `resize`, has a field this gateway does not know; the message names it), `not_supported` (`resize {force}` for a runner without `refit`). |
 | `ping` / `pong` | | |
 
 ### Shapes
@@ -156,6 +156,15 @@ A snapshot without the OSC (an older runner) means "no history paging": the view
 ## Size ownership
 
 The last client to send `resize` (or to type, if it has never resized) owns the pane size. Everyone else gets `owner {you: false}` and renders at the PTY size (`size` frames). Phones attach as observers and never resize implicitly.
+
+**Refit** (feature `refit`; plan mobile-terminal-recover, the phone's Fix view menu). `resize {paneId, cols, rows, force: true}` asks for a refit: the runner applies the size and signals the program (SIGWINCH) even when the PTY already has it, so a full-screen program stuck at a wrong layout draws again. Who says what:
+
+- the gateway lists `refit` in a client's `welcome.features` when it accepts and relays `force`;
+- a runner lists `refit` in `hello.runner.features` when it honours it (a client reads that as `welcome.machine.hello.features`, and from the `hello` of a later `machine {online: true}`);
+- a client sends `force` only when both list it. Otherwise it fits with a plain `resize`, and when the size is already right it nudges one row and back so the program still hears a change;
+- the gateway refuses `force` with `error not_supported` for a runner without `refit` (it never sends it a plain resize instead), and refuses any field of `attach` or `resize` it does not know with `error unknown_field` naming it, so a client built for a newer gateway fails loudly against an older one rather than silently getting the old behaviour.
+
+Fix view's other actions need nothing new: **Redraw** types `^L` (control), **Reset terminal** soft-resets the client's screen and sends `detach` then `attach` without `from`, so a fresh SNAPSHOT rebuilds it, and **Jump to bottom** only scrolls the client.
 
 ## Methods (`req`)
 
