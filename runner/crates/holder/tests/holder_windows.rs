@@ -163,6 +163,7 @@ impl C {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect::<BTreeMap<_, _>>(),
+            keep_env: vec![],
             cols: 80,
             rows: 24,
         };
@@ -544,6 +545,7 @@ fn pipe_child_has_pipes_a_ring_and_survives_its_client() {
                   while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.Write(\"got:$l`n\"); [Console]::Out.Flush() }; 'bye'"),
         cwd: Some(temp()),
         env: BTreeMap::new(),
+        keep_env: vec![],
         cols: 80,
         rows: 24,
     };

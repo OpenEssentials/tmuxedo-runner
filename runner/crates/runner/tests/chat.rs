@@ -82,6 +82,8 @@ struct Chat {
     h: H,
     _task: tokio::task::JoinHandle<Result<daemon::ExitReason, String>>,
     req: u32,
+    /// The runner's hello (its features).
+    hello: Value,
 }
 
 #[derive(Default)]
@@ -165,6 +167,7 @@ impl Chat {
             h,
             _task: task,
             req: 0,
+            hello,
         }
     }
 
@@ -726,6 +729,133 @@ async fn a_chat_keeps_only_its_mcp_servers_proof_setup_profiles_chat_mcp() {
         connectors.lines().collect::<Vec<_>>(),
         ["false", "false", "-", "false", "-"]
     );
+}
+
+/// A chat's own env (plan chat-start-env): long enough to be masked, never shaped like a key.
+const PROBE: &str = "probe-value-7f3a9c41e2d8b605";
+const OAUTH: &str = "oauth-value-0c4e8a2b9d1f7365";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chat_gets_its_env_and_only_it_proof_chat_start_env_cse_runner() {
+    let mut t = Chat::start(Setup {
+        api_key: true,
+        ..Default::default()
+    })
+    .await;
+    // The fake test holder keeps a caller's names: the runner says so.
+    let feats = t.hello["runner"]["features"].as_array().unwrap().clone();
+    assert!(feats.contains(&json!("chat_env")), "{feats:?}");
+    let env_log = |t: &Chat| -> Vec<Value> {
+        std::fs::read_to_string(t.log_dir().join("env.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+
+    // Refused before anything starts, naming the variable and never its value.
+    for (env, code, name) in [
+        (json!({ "PATH": "/x" }), "env_name_refused", "PATH"),
+        (
+            json!({ "TMUXEDO_CHAT_ID": "spoof" }),
+            "env_name_refused",
+            "TMUXEDO_CHAT_ID",
+        ),
+        (json!({ "lower": PROBE }), "invalid_env", "lower"),
+        (json!({ "X_PROBE": 7 }), "invalid_env", "X_PROBE"),
+    ] {
+        let r = t.h.raw("chat.start", json!({ "env": env })).await;
+        assert_eq!(r["error"]["code"], code, "{r}");
+        let msg = r["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(name), "{r}");
+        assert!(!r.to_string().contains(PROBE), "{r}");
+    }
+    assert!(t.argv_log().is_empty(), "nothing started");
+
+    // The chat with env: its process sees the values, the holder's CLAUDE_CODE_* scrub included.
+    let sid = t
+        .start_chat(json!({ "env": { "X_PROBE": PROBE, "CLAUDE_CODE_OAUTH_TOKEN": OAUTH } }))
+        .await;
+    t.argv_wait(1).await;
+    let first = env_log(&t);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0]["X_PROBE"], PROBE);
+    assert_eq!(first[0]["CLAUDE_CODE_OAUTH_TOKEN"], OAUTH);
+    assert_eq!(
+        first[0]["TMUXEDO_CHAT_ID"],
+        sid.as_str(),
+        "the runner's own variables stay its own"
+    );
+
+    // A tool call that prints it: what reaches the log, the frames and the reads is masked.
+    t.send(&sid, "probe").await;
+    t.wait(&sid, |v| {
+        v["type"] == "message.done" && v["text"].as_str().unwrap_or("").starts_with("probe")
+    })
+    .await;
+    t.wait_type(&sid, "turn.done", 1).await;
+
+    // A second chat without env does not see it.
+    let other = t.start_chat(json!({})).await;
+    t.argv_wait(2).await;
+    let second = env_log(&t);
+    assert_eq!(second.len(), 2, "{second:?}");
+    assert_eq!(second[1]["X_PROBE"], Value::Null, "{second:?}");
+    assert_eq!(second[1]["CLAUDE_CODE_OAUTH_TOKEN"], Value::Null, "{second:?}");
+    assert_eq!(second[1]["TMUXEDO_CHAT_ID"], other.as_str());
+
+    // It stays a chat: a terminal would run on the machine's own env and login.
+    let r =
+        t.h.raw("chat.handoff", json!({ "session_id": sid, "to": "terminal" }))
+            .await;
+    assert_eq!(r["error"]["code"], "chat_env_stays_chat", "{r}");
+
+    // Names may be recorded, values never: not on disk, not in a frame, not in an answer.
+    let dir = t.dir.path().join(format!("state/chat/{sid}"));
+    let log = std::fs::read_to_string(dir.join("events.ndjson")).unwrap();
+    let meta = std::fs::read_to_string(dir.join("meta.json")).unwrap();
+    let frames: String =
+        t.c.chats
+            .iter()
+            .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
+            .collect();
+    let read = t.h.ok("chat.read", json!({ "session_id": sid })).await.to_string();
+    let get = t.h.ok("chat.get", json!({ "session_id": sid })).await.to_string();
+    let list = t.h.ok("chat.list", json!({})).await.to_string();
+    let mut saved = String::new();
+    for e in walk(t.dir.path().join("state")) {
+        saved.push_str(&String::from_utf8_lossy(&std::fs::read(e).unwrap_or_default()));
+    }
+    for (what, hay) in [
+        ("log", &log),
+        ("meta", &meta),
+        ("frames", &frames),
+        ("read", &read),
+        ("get", &get),
+        ("list", &list),
+        ("state", &saved),
+    ] {
+        for v in [PROBE, OAUTH] {
+            assert!(!hay.contains(v), "a value in the {what}");
+        }
+    }
+    assert!(frames.contains("probe ***"), "masked, not dropped: {frames}");
+    let m: Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(m["envNames"], json!(["CLAUDE_CODE_OAUTH_TOKEN", "X_PROBE"]));
+}
+
+/// Every file under `dir`.
+fn walk(dir: PathBuf) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

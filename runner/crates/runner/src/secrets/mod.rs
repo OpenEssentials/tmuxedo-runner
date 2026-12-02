@@ -99,6 +99,9 @@ pub enum Source {
     Vault,
     /// A delivery in this process.
     Delivered,
+    /// A chat's caller-given env (plan chat-start-env), id `{chat}/{NAME}`: masked
+    /// everywhere while the chat is open, dropped when it closes.
+    ChatEnv,
     /// Private key material handed to the ssh agent.
     SshKey,
 }

@@ -85,6 +85,22 @@ macro_rules! rpc_eng {
     };
 }
 
+/// Names a chat's own env may not set, on top of the protocol's deny list: the runner's
+/// own variables for that chat (its id and the socket its hooks call back on).
+const CHAT_ENV_RESERVED: &[&str] = &[
+    "TMUXEDO_CHAT_ID",
+    "TMUXEDO_SOCKET_PATH",
+    "AIMUX_CHAT_ID",
+    "AIMUX_SOCKET_PATH",
+];
+
+/// Set a chat's caller-given env on top of `env` (it wins over the machine's settings).
+fn overlay_own_env(env: &mut BTreeMap<String, String>, own: &tmuxedo_protocol::chat::ChatEnv) {
+    for (k, v) in own.iter() {
+        env.insert(k.to_owned(), v.to_owned());
+    }
+}
+
 /// The session record on disk (`meta.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -158,6 +174,11 @@ pub struct Meta {
     /// Every start of the agent goes through that wrapper, and it never moves to a terminal.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub isolation: String,
+    /// The names of the env its caller gave it at `chat.start` (plan chat-start-env).
+    /// Names only: the values live in [`Session::own_env`], in memory, never on disk.
+    /// A chat with names here and no values (the runner restarted) does not start again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_names: Vec<String>,
 }
 
 pub(crate) struct OpenNeed {
@@ -221,6 +242,10 @@ pub(crate) struct Session {
     pub last_reply_turn: Option<String>,
     /// Which agent status events also went to the machine event log, and when (mirror.rs).
     mirror: mirror::Mirror,
+    /// The env its caller gave it at `chat.start` (plan chat-start-env): set on this chat's
+    /// agent process and nothing else, kept in memory while the chat is open (a wake or a
+    /// restart of its agent needs it again), dropped when it closes. Never saved.
+    own_env: Option<tmuxedo_protocol::chat::ChatEnv>,
 }
 
 impl Session {
@@ -437,6 +462,7 @@ impl Session {
             mode_after_turn: false,
             model_after_turn: false,
             unwatched_since: Some(Instant::now()),
+            own_env: None,
             hooks_seen: 0,
             auto_approved: vec![],
             scan_base: None,
@@ -528,6 +554,27 @@ impl Daemon {
         }
         env.retain(|k, _| !plugin.scrubs(k));
         env
+    }
+
+    /// Does this runner set a chat's own env on its process? Its holder must keep the
+    /// caller-given names it would otherwise scrub (`CLAUDE_CODE_OAUTH_TOKEN`): an older
+    /// holder drops them, and the chat would run on the machine's login without a word.
+    pub(crate) fn chat_env_supported(&self) -> bool {
+        self.holder
+            .features
+            .iter()
+            .any(|f| f == tmuxedo_holder::wire::FEATURE_KEEP_ENV)
+    }
+
+    /// Drop a chat's own env: its values leave memory and the machine's mask set.
+    fn chat_env_forget(&mut self, sid: &str) {
+        let Some(own) = self.chats.sessions.get_mut(sid).and_then(|s| s.own_env.take()) else {
+            return;
+        };
+        for n in own.names() {
+            self.secrets
+                .remove(crate::secrets::Source::ChatEnv, &format!("{sid}/{n}"));
+        }
     }
 
     /// Which login a chat child would use: the first `chat.login_env` kind
@@ -761,6 +808,22 @@ impl Daemon {
             resume
         };
         let mut env = self.chat_env(sid, plugin.as_ref());
+        // Its caller's env, on top of the machine user's (plan chat-start-env). A chat that had
+        // one and lost it (the runner restarted) never starts on the machine's own login instead.
+        let own = {
+            let s = &self.chats.sessions[sid];
+            if !s.meta.env_names.is_empty() && s.own_env.is_none() {
+                return Err(err(
+                    "chat_env_lost",
+                    "this chat was started with its own env, which is not kept once the runner restarts; \
+                     start a new chat with env",
+                ));
+            }
+            s.own_env.clone()
+        };
+        if let Some(o) = &own {
+            overlay_own_env(&mut env, o);
+        }
         let login = self.chat_login(plugin.as_ref(), &env);
         self.chat_login_allowed(plugin.as_ref(), &login)?;
         self.chat_agent_ok(plugin.as_ref())?;
@@ -824,6 +887,10 @@ impl Daemon {
             for (k, v) in &a.env {
                 env.insert(k.clone(), v.clone());
             }
+        }
+        // The caller's env wins over the add-ons' plain variables.
+        if let Some(o) = &own {
+            overlay_own_env(&mut env, o);
         }
         let settings = match &doc {
             Some(v) => self.chat_settings(plugin.as_ref(), auto, &scope, v)?,
@@ -912,6 +979,10 @@ impl Daemon {
                 masker.add(v);
             }
         }
+        // Every value of its own env is a secret, whatever its name.
+        for (_, v) in own.iter().flat_map(|o| o.iter()) {
+            masker.add(v);
+        }
         masker.machine = self.secrets.shared();
         let (hid, stderr) = {
             let s = self.chats.sessions.get_mut(sid).expect("checked");
@@ -930,6 +1001,12 @@ impl Daemon {
             argv,
             cwd: Some(cwd.clone()),
             env,
+            // The holder scrubs CLAUDE_CODE_* from what a child inherits; the caller's own
+            // names (CLAUDE_CODE_OAUTH_TOKEN) are kept (chat_env_supported checked it can).
+            keep_env: own
+                .as_ref()
+                .map(|o| o.names().into_iter().map(str::to_owned).collect())
+                .unwrap_or_default(),
             cols: 80,
             rows: 24,
         };
@@ -1589,6 +1666,7 @@ impl Daemon {
                 if let Some(s) = self.chats.sessions.get_mut(&sid) {
                     s.meta.status = "closed".into();
                 }
+                self.chat_env_forget(&sid);
             }
             Some(Stop::Handoff) => {
                 let r = self.chat_to_terminal(&sid).await;
@@ -2248,21 +2326,29 @@ impl Daemon {
     /// from the API's own params). The mode was checked by the caller.
     pub(crate) async fn chat_start_isolated(&mut self, p: &Value, isolation: &str) -> ApiResult {
         // A chat's own env (plan chat-start-env): checked by the protocol's rules (the local
-        // `tmuxedo api` reaches here without web), then refused until this runner sets it on the
-        // chat's process and says `chat_env` in its hello (cse-runner). Never started without it.
-        match tmuxedo_protocol::chat::parse_chat_env(p.get("env")) {
+        // `tmuxedo api` reaches here without web), set on this chat's agent process only, and
+        // refused when this machine's holder cannot keep it (the hello then has no `chat_env`).
+        // Never started without it.
+        let own_env = match tmuxedo_protocol::chat::parse_chat_env(p.get("env")) {
             Err(r) => return Err(err(r.code, r.message)),
-            Ok(Some(_)) => {
-                return Err(err(
-                    "feature_missing",
-                    format!(
-                        "this runner cannot give a chat its own env yet ({}): start the chat without env",
-                        tmuxedo_protocol::chat::FEATURE_CHAT_ENV
-                    ),
-                ))
+            Ok(Some(e)) => {
+                if !self.chat_env_supported() {
+                    return Err(err(
+                        "feature_missing",
+                        format!(
+                            "this machine cannot give a chat its own env ({}): its holder is too old; \
+                             restart the tmuxedo service (or the machine) to update it, or start the chat without env",
+                            tmuxedo_protocol::chat::FEATURE_CHAT_ENV
+                        ),
+                    ));
+                }
+                if let Some(n) = e.names().into_iter().find(|n| CHAT_ENV_RESERVED.contains(n)) {
+                    return Err(err("env_name_refused", format!("env may not set {n}.")));
+                }
+                Some(e)
             }
-            Ok(None) => {}
-        }
+            Ok(None) => None,
+        };
         let plugin_id = str_param(p, "agent")
             .unwrap_or(crate::plugin::DEFAULT_PLUGIN)
             .to_string();
@@ -2312,7 +2398,10 @@ impl Daemon {
         }
         // Refuse before anything is created: the login kind and the binary.
         let sid = new_session_id();
-        let env = self.chat_env(&sid, plugin.as_ref());
+        let mut env = self.chat_env(&sid, plugin.as_ref());
+        if let Some(o) = &own_env {
+            overlay_own_env(&mut env, o);
+        }
         let login = self.chat_login(plugin.as_ref(), &env);
         self.chat_login_allowed(plugin.as_ref(), &login)?;
         // The machine's session limit (crate::session_limit): reserved until the agent runs.
@@ -2352,20 +2441,39 @@ impl Daemon {
             } else {
                 isolation.to_string()
             },
+            env_names: own_env
+                .as_ref()
+                .map(|o| o.names().into_iter().map(str::to_owned).collect())
+                .unwrap_or_default(),
             ..Meta::default()
         };
         let log = EventLog::open(&dir);
         let mut s = Session::new(meta, log, dir);
         s.save();
+        // Its own env's values are masked on this machine (panes, chats, events) while it is open.
+        if let Some(o) = &own_env {
+            for (k, v) in o.iter() {
+                self.secrets.insert(
+                    crate::secrets::Source::ChatEnv,
+                    &format!("{sid}/{k}"),
+                    zeroize::Zeroizing::new(v.as_bytes().to_vec()),
+                );
+            }
+        }
+        s.own_env = own_env;
         self.chats.sessions.insert(sid.clone(), s);
         // The title is masked like every event string.
         if let Some(s) = self.chats.sessions.get_mut(&sid) {
             s.masker = Masker::from_env(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            for (_, v) in s.own_env.iter().flat_map(|o| o.iter()) {
+                s.masker.add(v);
+            }
             s.masker.machine = self.secrets.shared();
             s.meta.title = s.masker.text(&s.meta.title);
         }
         if let Err(e) = self.chat_spawn(&sid).await {
             // Nothing was started: no session left behind, and its slot is free again.
+            self.chat_env_forget(&sid);
             if let Some(s) = self.chats.sessions.remove(&sid) {
                 let _ = std::fs::remove_dir_all(&s.dir);
             }
@@ -2847,6 +2955,7 @@ impl Daemon {
             if let Some(s) = self.chats.sessions.get_mut(&sid) {
                 s.meta.status = "closed".into();
             }
+            self.chat_env_forget(&sid);
         }
         self.chat_save(&sid);
         self.chat_offers_changed().await;
@@ -2876,6 +2985,16 @@ impl Daemon {
                         Err(err(
                             "isolation_unavailable",
                             format!("this chat runs under {} isolation and stays a chat", s.meta.isolation),
+                        )),
+                    ));
+                }
+                if !s.meta.env_names.is_empty() {
+                    // A terminal runs the agent with the machine's own env and login, not its caller's.
+                    return Some((
+                        reply,
+                        Err(err(
+                            "chat_env_stays_chat",
+                            "this chat runs with its own env and stays a chat",
                         )),
                     ));
                 }

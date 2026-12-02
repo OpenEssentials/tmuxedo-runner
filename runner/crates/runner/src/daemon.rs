@@ -601,6 +601,9 @@ pub const RUNNER_FEATURES: &[&str] = &[
     // Setup profiles (docs/design/setup-profiles.md §7): `profile` in, `profile_status` out.
     tmuxedo_protocol::profiles::FEATURE,
     tmuxedo_protocol::chat::FEATURE_CHAT,
+    // A chat's own env (plan chat-start-env): dropped from the hello when the holder
+    // cannot keep it (an older holder scrubs CLAUDE_CODE_* from a child's env).
+    tmuxedo_protocol::chat::FEATURE_CHAT_ENV,
     tmuxedo_protocol::frames::FEATURE_CHAT_OFFER,
     // Files (Phase 15): dropped from the hello when files are off on this machine.
     tmuxedo_protocol::files::FEATURE_FILES,
@@ -675,6 +678,20 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         if let Some(f) = info.features.as_mut() {
             f.retain(|x| x != tmuxedo_protocol::fs::FEATURE_FS);
         }
+    }
+    // A chat's own env needs a holder that keeps the caller's names (holder `keep_env`).
+    if !holder
+        .features
+        .iter()
+        .any(|f| f == tmuxedo_holder::wire::FEATURE_KEEP_ENV)
+    {
+        if let Some(f) = info.features.as_mut() {
+            f.retain(|x| x != tmuxedo_protocol::chat::FEATURE_CHAT_ENV);
+        }
+        log!(
+            "holder {} cannot keep a chat's own env: chat_env is off until it restarts",
+            holder.version
+        );
     }
     // Live previews: ports in sessions, on Linux and macOS unless turned off.
     let preview = opts
@@ -1202,6 +1219,7 @@ impl Daemon {
             argv,
             cwd: Some(p.pane.cwd.clone()).filter(|c| std::path::Path::new(c).is_dir()),
             env,
+            keep_env: vec![],
             cols: p.pane.cols,
             rows: p.pane.rows,
         })

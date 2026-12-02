@@ -191,6 +191,7 @@ fn serve_conn(shared: Arc<Shared>, stream: Stream) {
                     version: crate::VERSION.into(),
                     pid: std::process::id(),
                     build: Some(crate::BUILD.into()),
+                    features: wire::HOLDER_FEATURES.iter().map(|f| f.to_string()).collect(),
                 });
             }
             Ok(Request::Hello { proto, .. }) => {
@@ -428,11 +429,18 @@ fn check_free(shared: &Arc<Shared>, spec: &SpawnSpec) -> io::Result<()> {
     Ok(())
 }
 
-/// The child's environment: ours plus the spec's, minus the scrubbed names.
+/// The child's environment: ours plus the spec's, minus the scrubbed names,
+/// except the spec's own `keep_env` names (set only from the spec, never inherited).
 fn child_env(spec: &SpawnSpec) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.extend(spec.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     env.retain(|(k, _)| !scrubbed_env_key(k));
+    for k in &spec.keep_env {
+        if let Some(v) = spec.env.get(k) {
+            env.retain(|(x, _)| x != k);
+            env.push((k.clone(), v.clone()));
+        }
+    }
     env
 }
 
@@ -581,6 +589,40 @@ fn start(shared: &Arc<Shared>, spec: SpawnSpec, size: (u16, u16), child: Spawned
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_spawn_keeps_only_the_names_it_asks_for_proof_chat_start_env_cse_runner() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "kept".to_string());
+        env.insert("CLAUDE_CODE_ENTRYPOINT".to_string(), "scrubbed".to_string());
+        env.insert("X_PROBE".to_string(), "plain".to_string());
+        let spec = super::SpawnSpec {
+            id: "t".into(),
+            argv: vec![],
+            cwd: None,
+            env,
+            keep_env: vec!["CLAUDE_CODE_OAUTH_TOKEN".into(), "NOT_IN_ENV".into()],
+            cols: 80,
+            rows: 24,
+        };
+        let got: std::collections::BTreeMap<String, String> = super::child_env(&spec).into_iter().collect();
+        assert_eq!(got.get("CLAUDE_CODE_OAUTH_TOKEN").map(String::as_str), Some("kept"));
+        assert_eq!(got.get("X_PROBE").map(String::as_str), Some("plain"));
+        assert!(
+            !got.contains_key("CLAUDE_CODE_ENTRYPOINT"),
+            "a name not asked for is still scrubbed"
+        );
+        assert!(!got.contains_key("NOT_IN_ENV"));
+        // Without keep_env (a pane's spawn), the scrub is as before.
+        let spec = super::SpawnSpec {
+            keep_env: vec![],
+            ..spec
+        };
+        assert!(!super::child_env(&spec)
+            .iter()
+            .any(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(crate::wire::HOLDER_FEATURES.contains(&crate::wire::FEATURE_KEEP_ENV));
+    }
     #[test]
     fn sizes_are_clamped_to_what_a_terminal_takes() {
         assert_eq!(super::clamp_size(0, 0), (1, 1));

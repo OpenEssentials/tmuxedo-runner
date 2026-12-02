@@ -77,6 +77,10 @@ if log_dir:
         f.write(json.dumps(argv) + "\n")
     with open(os.path.join(log_dir, "connectors.log"), "a") as f:
         f.write(os.environ.get("ENABLE_CLAUDEAI_MCP_SERVERS", "-") + "\n")
+    # What a chat's own env (plan chat-start-env) reached: null when unset.
+    with open(os.path.join(log_dir, "env.log"), "a") as f:
+        names = ["X_PROBE", "CLAUDE_CODE_OAUTH_TOKEN", "TMUXEDO_CHAT_ID"]
+        f.write(json.dumps({k: os.environ.get(k) for k in names}) + "\n")
 
 
 def arg(name):
@@ -518,6 +522,12 @@ for line in sys.stdin:
         tid = tool_use("Bash", {"command": "printenv ANTHROPIC_API_KEY"})
         tool_result(tid, f"{key}\nb64:{base64.b64encode(key.encode()).decode()}")
         say(f"The key is {key}")
+        result()
+    elif cmd == "probe":
+        val = os.environ.get("X_PROBE", "")
+        tid = tool_use("Bash", {"command": "printenv X_PROBE"})
+        tool_result(tid, val)
+        say(f"probe {val}")
         result()
     elif cmd == "leak":
         key = os.environ.get("ANTHROPIC_API_KEY", "")

@@ -14,6 +14,10 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
 pub const HOLDER_PROTO: u32 = 1;
+/// Hello feature: the holder honours [`SpawnSpec::keep_env`].
+pub const FEATURE_KEEP_ENV: &str = "keep_env";
+/// What this holder says it can do in its hello.
+pub const HOLDER_FEATURES: &[&str] = &[FEATURE_KEEP_ENV];
 pub const MAX_MSG: usize = 4 * 1024 * 1024;
 const T_JSON: u8 = 1;
 const T_DATA: u8 = 2;
@@ -26,6 +30,12 @@ pub struct SpawnSpec {
     pub cwd: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Names in `env` the holder sets even when it would scrub them from its own
+    /// environment (a chat's caller-given env, e.g. `CLAUDE_CODE_OAUTH_TOKEN`). Only a
+    /// holder that says [`FEATURE_KEEP_ENV`] in its hello reads it; an older one drops
+    /// those names, so the runner checks the feature before relying on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_env: Vec<String>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -131,6 +141,9 @@ pub enum Event {
         /// [`crate::BUILD`]; absent from holders built before it existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         build: Option<String>,
+        /// [`HOLDER_FEATURES`]; empty from holders built before it existed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     Ok {
         rid: u64,

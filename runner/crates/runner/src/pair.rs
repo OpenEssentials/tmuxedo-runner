@@ -68,6 +68,7 @@ pub fn holder_info(socket: &Path) -> String {
                 version,
                 pid,
                 build,
+                ..
             }) => {
                 json!({ "running": true, "proto": proto, "version": version, "pid": pid, "build": build }).to_string()
             }

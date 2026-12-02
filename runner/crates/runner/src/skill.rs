@@ -133,6 +133,12 @@ pub const CAPABILITIES: &[Capability] = &[
         skill: Teach::Section("chat"),
     },
     Capability {
+        id: "feature:chat_env",
+        skill: Teach::NotForAgents(
+            "a chat's own env is given by whoever starts the chat (the API's `env`); nothing for the agent in it to do",
+        ),
+    },
+    Capability {
         id: "feature:chat_offer",
         skill: Teach::NotForAgents("re-offering a terminal session as a chat is for the person, not the agent"),
     },

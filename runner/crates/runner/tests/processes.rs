@@ -88,6 +88,7 @@ fn holder_survives_a_sigkilled_client_and_replays_exactly() {
         ],
         cwd: None,
         env: Default::default(),
+        keep_env: vec![],
         cols: 80,
         rows: 24,
     };
