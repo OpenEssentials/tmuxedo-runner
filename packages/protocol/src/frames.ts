@@ -393,6 +393,8 @@ export type GatewayToClient =
   | { t: 'event'; seq: number; paneId: string; type: string; at: string; data: unknown }
   | { t: 'size'; paneId: string; cols: number; rows: number }
   | { t: 'owner'; paneId: string; you: boolean }
+  /** This socket's control lease ended (docs/design/control-lease.md "End"): it is an observer now, still attached. */
+  | { t: 'control_ended'; mid?: string; reason: string }
   | { t: 'res'; id: string; result?: unknown; error?: { code: string; message?: string } }
   | { t: 'error'; code: string; message?: string }
   | GlanceFrame
