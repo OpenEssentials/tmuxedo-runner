@@ -104,6 +104,10 @@
       "types": "./dist/seal.d.ts",
       "default": "./dist/seal.js"
     },
+    "./drop": {
+      "types": "./dist/drop.d.ts",
+      "default": "./dist/drop.js"
+    },
     "./queued": {
       "types": "./dist/queued.d.ts",
       "default": "./dist/queued.js"
