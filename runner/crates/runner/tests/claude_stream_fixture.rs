@@ -61,13 +61,22 @@ fn recorded_session_covers_the_capture_list_proof_agent_events_capture() {
 #[test]
 fn translator_reads_the_recorded_session_proof_agent_events_capture() {
     let mut t = TState::default();
+    let mut hooks = Vec::new();
     for v in lines() {
         for e in t.line(&v, &|_| false) {
-            if let ChatBody::Notice { code, native, .. } = &e.body {
+            if let ChatBody::Notice { code, native, text } = &e.body {
                 assert_ne!(code, "unknown_event", "translator can't show {native:?}");
+                if code == "hook_failed" {
+                    hooks.push(text.clone());
+                }
             }
         }
     }
+    // The recorded hook failure names the hook and its first error line (agent-events/system-other).
+    assert!(!hooks.is_empty(), "no hook_failed notice");
+    assert!(hooks
+        .iter()
+        .all(|h| h == "The PostToolUse hook PostToolUse:Bash failed: fixture hook: lint failed"));
 }
 
 /// The fixture is published with the runner (scripts/oss/export.sh), so it must pass the export

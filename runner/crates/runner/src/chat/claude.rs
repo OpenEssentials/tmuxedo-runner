@@ -14,7 +14,7 @@
 use super::mask::strip_controls;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tmuxedo_protocol::chat::{
     AgentReady, Attachment, ChatBody, Diff, FileChange, Location, McpServerState, NeedsItem, PlanEntry, Question,
     QuestionOption, MAX_READY_LIST, MAX_TOOL_ATTACHMENTS, MAX_TOOL_NAME, MAX_TOOL_OUTPUT, MAX_TOOL_SUBJECT,
@@ -71,6 +71,16 @@ pub struct TState {
     /// carries them in `usage.retries`: `{attempt, delayMs?, status?, error}`.
     #[serde(default)]
     pub retry_log: Vec<Value>,
+    /// Hooks that failed this turn and were already shown (by name): a hook
+    /// that fails on every call shows once per turn, not once per call.
+    #[serde(default)]
+    pub hooks_failed: BTreeSet<String>,
+    /// The `system` lines of this turn that give no row (hook start and
+    /// success, status, task bookkeeping, a hook's repeat failures, subtypes
+    /// not known yet), by subtype: `turn.done` carries them as
+    /// `usage.systemCounts`, at most [`MAX_SYSTEM_COUNTS`] subtypes.
+    #[serde(default)]
+    pub system_counts: BTreeMap<String, u64>,
     /// More about the calls in `tools`: what was asked (a fingerprint) and
     /// which helper asked. A separate map, so a state written before it
     /// existed still loads.
@@ -190,6 +200,9 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 
 /// How many of a turn's API retries `turn.done` lists (the newest; `retryCount` counts them all).
 pub const MAX_TURN_RETRIES: usize = 20;
+
+/// How many `system` subtypes `turn.done`'s `systemCounts` holds.
+pub const MAX_SYSTEM_COUNTS: usize = 32;
 
 /// Cut a string to `max` bytes on a char boundary (keeping the head).
 pub fn cut(t: &str, max: usize) -> String {
@@ -596,6 +609,7 @@ impl TState {
                 })]
             }
             "permission_denied" => {
+                self.count_system("permission_denied");
                 let id = s(v, "tool_use_id");
                 let why = s(v, "message");
                 if !id.is_empty() && !why.trim().is_empty() && self.denied_why.len() < 64 {
@@ -608,8 +622,58 @@ impl TState {
                 text: "The agent summarised the conversation so far to make room.".into(),
                 native: None,
             })],
-            _ => vec![],
+            "hook_response" if hook_failed(v) => self.hook_failed(v),
+            // Hook start and success, status, notifications, task bookkeeping
+            // and any subtype not known yet: counted, never shown.
+            other => {
+                self.count_system(other);
+                vec![]
+            }
         }
+    }
+
+    /// One more `system` line of `subtype` that gives no row.
+    fn count_system(&mut self, subtype: &str) {
+        let key = cut_chars(&strip_controls(subtype), 64);
+        if let Some(n) = self.system_counts.get_mut(&key) {
+            *n = n.saturating_add(1);
+        } else if self.system_counts.len() < MAX_SYSTEM_COUNTS {
+            self.system_counts.insert(key, 1);
+        }
+    }
+
+    /// A failed `hook_response` → `notice` `hook_failed` naming the hook and
+    /// the first line of its error, once per hook per turn (the rest counted).
+    fn hook_failed(&mut self, v: &Value) -> Vec<Emit> {
+        let clean = |k: &str| cut_chars(strip_controls(s(v, k)).trim(), 80);
+        let (event, name) = (clean("hook_event"), clean("hook_name"));
+        let key = if name.is_empty() { event.clone() } else { name.clone() };
+        if self.hooks_failed.contains(&key) || self.hooks_failed.len() >= 64 {
+            self.count_system("hook_response");
+            return vec![];
+        }
+        self.hooks_failed.insert(key.clone());
+        let who = match (event.is_empty(), name.is_empty() || name == event) {
+            (true, true) => "A hook".to_string(),
+            (false, true) => format!("The {event} hook"),
+            (true, false) => format!("The hook {name}"),
+            (false, false) => format!("The {event} hook {name}"),
+        };
+        let why = ["stderr", "output", "stdout"]
+            .iter()
+            .map(|k| strip_controls(s(v, k)).into_owned())
+            .find(|t| !t.trim().is_empty())
+            .map(|t| one_line(&t, 200));
+        let text = match (why, v.get("exit_code").and_then(Value::as_i64)) {
+            (Some(w), _) => format!("{who} failed: {w}"),
+            (None, Some(c)) if c != 0 => format!("{who} failed (exit {c})."),
+            _ => format!("{who} failed."),
+        };
+        vec![top(ChatBody::Notice {
+            code: "hook_failed".into(),
+            text,
+            native: (!key.is_empty()).then_some(key),
+        })]
     }
 
     /// `system/init` → `agent.ready` (when it differs from the last one) and
@@ -1089,6 +1153,8 @@ impl TState {
         self.edits.clear();
         let retries = std::mem::take(&mut self.retries);
         let retry_log = std::mem::take(&mut self.retry_log);
+        let system_counts = std::mem::take(&mut self.system_counts);
+        self.hooks_failed.clear();
         self.msg = None;
         self.think_start = None;
         self.thought_ms.clear();
@@ -1115,6 +1181,9 @@ impl TState {
         if retries > 0 {
             usage.insert("retryCount".into(), json!(retries));
             usage.insert("retries".into(), Value::Array(retry_log));
+        }
+        if !system_counts.is_empty() {
+            usage.insert("systemCounts".into(), json!(system_counts));
         }
         // Words for people, never the CLI's own codes: its message (`result`, else the first
         // of `errors`), or a sentence for the kind of failure.
@@ -1273,6 +1342,11 @@ fn turn_usage_more(v: &Value, denied_why: &BTreeMap<String, String>) -> Map<Stri
         }
     }
     out
+}
+
+/// A `hook_response` line reports a failure: `outcome` "error", or a non-zero `exit_code`.
+fn hook_failed(v: &Value) -> bool {
+    s(v, "outcome") == "error" || v.get("exit_code").and_then(Value::as_i64).is_some_and(|c| c != 0)
 }
 
 /// A sentence for a turn that failed with CLI result `subtype` and no message of its own.
@@ -1532,6 +1606,74 @@ mod tests {
 
     fn no(_: &str) -> bool {
         false
+    }
+
+    /// proof:agent-events/system-other
+    #[test]
+    fn failed_hook_gives_one_notice_per_turn_and_other_system_lines_are_counted() {
+        let mut t = TState::default();
+        let started =
+            json!({"type":"system","subtype":"hook_started","hook_name":"PostToolUse:Bash","hook_event":"PostToolUse"});
+        // As the real CLI wrote it (fixtures/claude-stream/session.ndjson), plus a second line.
+        let failed = json!({"type":"system","subtype":"hook_response","hook_name":"PostToolUse:Bash","hook_event":"PostToolUse",
+            "output":"fixture hook: lint failed\nsecond line\n","stdout":"","stderr":"\n\x1b[31mfixture hook: lint failed\nsecond line\n","exit_code":1,"outcome":"error"});
+        let ok = json!({"type":"system","subtype":"hook_response","hook_name":"Stop","hook_event":"Stop","output":"","exit_code":0,"outcome":"success"});
+        assert!(t.line(&started, &no).is_empty());
+        let out = t.line(&failed, &no);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].body,
+            ChatBody::Notice {
+                code: "hook_failed".into(),
+                text: "The PostToolUse hook PostToolUse:Bash failed: fixture hook: lint failed…".into(),
+                native: Some("PostToolUse:Bash".into()),
+            }
+        );
+        // The same hook failing again this turn is counted, not shown again.
+        assert!(t.line(&failed, &no).is_empty());
+        assert!(t.line(&ok, &no).is_empty());
+        for sub in [
+            "status",
+            "notification",
+            "task_started",
+            "task_progress",
+            "commands_changed",
+            "brand_new_subtype",
+        ] {
+            assert!(t.line(&json!({"type":"system","subtype":sub}), &no).is_empty(), "{sub}");
+        }
+        assert_eq!(t.unknown, 0);
+        // A non-zero exit with no words still names the hook; a name equal to its event is said once.
+        let bare =
+            json!({"type":"system","subtype":"hook_response","hook_name":"Stop","hook_event":"Stop","exit_code":2});
+        match &t.line(&bare, &no)[0].body {
+            ChatBody::Notice { text, .. } => assert_eq!(text, "The Stop hook failed (exit 2)."),
+            b => panic!("{b:?}"),
+        }
+        // turn.done carries the counts; a new turn shows the first failure again.
+        let done = t.line(&json!({"type":"result","subtype":"success"}), &no);
+        let usage = match &done.last().unwrap().body {
+            ChatBody::TurnDone { usage, .. } => usage.clone().unwrap(),
+            b => panic!("{b:?}"),
+        };
+        assert_eq!(
+            usage["systemCounts"],
+            json!({"hook_started":1,"hook_response":2,"status":1,"notification":1,"task_started":1,
+                   "task_progress":1,"commands_changed":1,"brand_new_subtype":1})
+        );
+        assert_eq!(t.line(&failed, &no).len(), 1);
+        let done = t.line(&json!({"type":"result","subtype":"success"}), &no);
+        match &done.last().unwrap().body {
+            ChatBody::TurnDone { usage, .. } => {
+                assert!(usage.as_ref().is_none_or(|u| u.get("systemCounts").is_none()))
+            }
+            b => panic!("{b:?}"),
+        }
+        // At most MAX_SYSTEM_COUNTS subtypes.
+        for i in 0..40 {
+            t.line(&json!({"type":"system","subtype":format!("s{i}")}), &no);
+        }
+        assert_eq!(t.system_counts.len(), MAX_SYSTEM_COUNTS);
     }
 
     #[test]
