@@ -26,6 +26,14 @@ export const SECRET_DROP_GUARD_FEATURE = 'secret_drop_guard';
 export const SECRET_DROP_FILE_FEATURE = 'secret_drop_file';
 
 /**
+ * Web `/api/v1/methods` feature (plan secret-drop, item audit; §7): `GET /api/v1/machines/{id}/drops` lists
+ * the drops given to a machine (names, target, uses, expiry, how each ended; never values), `POST
+ * /api/v1/machines/{id}/drops/{dropId}/revoke` ends one now, and the owner gets one email per drop and per
+ * exposure (never push). Web only: it needs nothing of the runner beyond `secret_drop`.
+ */
+export const SECRET_DROP_AUDIT_FEATURE = 'secret_drop_audit';
+
+/**
  * The runner method web gives a drop with (`machine.call` through the gateway, which sends it only to a
  * runner listing `secret_drop`). Params: `DropCallParams`; the answer is the ack (`{expiresAt?}`) or an
  * error (`no_key`, `open_failed`, `target_gone`, `policy_mismatch`, `unknown_field`). Not callable through
@@ -186,6 +194,42 @@ export interface DropView {
   /** ms since the epoch; null until the runner acknowledged (the TTL runs from its ack, §9.5). */
   expiresAt: number | null;
   state: 'pending' | 'live' | 'ended';
+  /** ms since the epoch: when it was given. */
+  createdAt: number;
+  /**
+   * Why it ended (`expired`, `used`, `revoked`, `target_gone`, `replaced`, `not_held`, `unreported`, or a refusal
+   * code like `no_key`); null while pending or live.
+   */
+  reason: string | null;
+  /** Programs started with it, as the runner counted them; null until the runner said (at its end). */
+  usesCount: number | null;
+  /** ms since the epoch; null until it ended. */
+  endedAt: number | null;
+}
+
+/** What a revoke answers: the drop as it is now, and whether the runner confirmed it is gone. */
+export interface DropRevokeResult {
+  drop: DropView;
+  /** true when the runner said it ended (or never held it); false when it did not answer in time. */
+  confirmed: boolean;
+}
+
+/**
+ * The `drop_revoke` gateway RPC (web → gateway → runner frame): `{machineId, id}`; answered once the runner
+ * sends `drop_ended {id}` or `drop_ack {id, error: no_drop}`, or `{ended: false}` after a few seconds.
+ */
+export const DROP_REVOKE_RPC = 'machine.drop_revoke';
+
+/** A drop the runner ended, as the gateway projects it to web (`machine-state` `dropsEnded`). */
+export interface DropEndedReport { id: string; reason: string; uses: number | null }
+
+/**
+ * A `secret_exposed` event's name for a drop is the runner's mask id `NAME@drop:<id>` (runner
+ * secrets/drop.rs `mask_id`): the drop's name and id, or null for a vault secret's name.
+ */
+export function dropOfMaskName(name: string): { name: string; id: string } | null {
+  const m = /^([A-Z_][A-Z0-9_]{0,63})@drop:(d_[A-Za-z0-9_-]{8,62})$/.exec(name);
+  return m ? { name: m[1]!, id: m[2]! } : null;
 }
 
 /** "5 min", "1 h": a TTL for the sheet. */
