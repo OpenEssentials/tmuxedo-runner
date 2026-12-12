@@ -114,6 +114,8 @@ done
 cp "$WORK/tmuxedo-runner" "$DEST"
 ID="${EXPANDED_CODE_SIGN_IDENTITY:-}"
 if [ "${CODE_SIGNING_ALLOWED:-YES}" != "NO" ] && [ -n "$ID" ] && [ "$ID" != "-" ]; then
+  # Never change this identifier: macOS privacy grants (Files and Folders) are recorded against it and the team, so
+  # a person's "allow Downloads" survives updates only while both stay the same (docs/design/mac-isolation.md §2.3).
   /usr/bin/codesign -f -s "$ID" -o runtime --timestamp --identifier dev.tmuxedo.mac.runner "$DEST"
   say "signed with $ID"
 else

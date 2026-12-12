@@ -78,6 +78,7 @@ pub mod plugin_rt;
 pub mod plugin_set;
 pub mod plugin_wire;
 pub mod preview;
+pub mod privacy;
 pub mod profile;
 pub mod profile_status;
 pub mod project;

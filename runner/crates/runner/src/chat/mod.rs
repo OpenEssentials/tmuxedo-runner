@@ -1092,6 +1092,28 @@ impl Daemon {
 
     /// Number, mask, log and relay one event.
     pub(crate) async fn chat_emit(&mut self, sid: &str, body: ChatBody, agent_path: Option<String>, src: u64) {
+        // An agent tool refused a macOS privacy-protected folder (crate::privacy).
+        if let ChatBody::ToolDone {
+            status,
+            output,
+            summary,
+            ..
+        } = &body
+        {
+            if status == "failed" && cfg!(target_os = "macos") {
+                let lines: Vec<String> = [output, summary]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|t| t.lines())
+                    .filter(|l| l.to_lowercase().contains("operation not permitted"))
+                    .take(8)
+                    .map(str::to_string)
+                    .collect();
+                if let Some(cwd) = self.chats.sessions.get(sid).map(|s| s.meta.cwd.clone()) {
+                    self.privacy_seen(&format!("chat:{sid}"), Path::new(&cwd), lines).await;
+                }
+            }
+        }
         let Some(s) = self.chats.sessions.get_mut(sid) else {
             return;
         };

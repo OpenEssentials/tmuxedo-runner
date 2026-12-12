@@ -18,6 +18,16 @@ final class AppModel: ObservableObject {
     @Published private(set) var migration = Migration.Found()
     @Published private(set) var pushStatus = "Not registered"
     @Published private(set) var lastMessage: String?
+    /// macOS privacy-protected folders the runner was refused (Model/PrivacyAsk.swift).
+    @Published private(set) var privacyAsks: [PrivacyAsk] = []
+    private var privacy = PrivacyAsks()
+    private var privacyTimer: Timer?
+    /// Called with a privacy ask the person has not been told about yet.
+    var onPrivacyAsk: ((PrivacyAsk) -> Void)?
+    /// The runner's needs-you items, off the main thread (injectable for tests).
+    var readNeeds: (URL) async -> [String: Any]? = { socket in
+        await Task.detached { try? LocalAPI(socket: socket).call("needs.list", timeout: 2) }.value
+    }
 
     private var apnsToken: String?
     private var snapshotTimer: Timer?
@@ -434,5 +444,24 @@ final class AppModel: ObservableObject {
     func stopSnapshots() {
         snapshotTimer?.invalidate()
         snapshotTimer = nil
+    }
+
+    // MARK: - macOS privacy asks (plan tmuxedo-followups/mac-tcc-prompt)
+
+    /// Always on (not only while the dashboard is open): a refusal must reach the person at the Mac.
+    func startPrivacyWatch(every interval: TimeInterval = 10) {
+        privacyTimer?.invalidate()
+        privacyTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.refreshPrivacy() }
+        }
+    }
+
+    /// One look at the runner's items: new asks are announced once; granted ones drop out
+    /// (the runner closes them when it can open the folder).
+    func refreshPrivacy() async {
+        guard supervisor.isRunning, let r = await readNeeds(runnerSocket) else { return }
+        let fresh = privacy.update(PrivacyAsk.parse(r))
+        if privacy.current != privacyAsks { privacyAsks = privacy.current }
+        for a in fresh { onPrivacyAsk?(a) }
     }
 }

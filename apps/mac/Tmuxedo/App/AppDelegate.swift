@@ -77,16 +77,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             DispatchQueue.main.async { self?.refreshIcon() }
         }
         model.onNeedsYou = { [weak self] agent in self?.notifyNeedsYou(agent) }
+        model.onPrivacyAsk = { [weak self] ask in self?.notifyPrivacy(ask) }
         windowShare = WindowShareProvider(runnerSocket: model.runnerSocket)
         windowShare?.start()
         iso?.note = { [weak self] in self?.model.supervisor.note($0) }
         wireConfirm()
 
         UNUserNotificationCenter.current().delegate = self
-        UNUserNotificationCenter.current().setNotificationCategories([Self.confirmCategory])
+        UNUserNotificationCenter.current().setNotificationCategories([Self.confirmCategory, Self.privacyCategory])
         if settings.notifications || settings.confirmOnMac { requestNotifications() }
 
         model.boot()
+        model.startPrivacyWatch()
         monitor.start()
         updates.start()
 
@@ -267,6 +269,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "needs-you-\(agent.id)", content: c, trigger: nil))
     }
 
+    // MARK: - macOS privacy asks (Model/PrivacyAsk.swift)
+
+    static let privacyCategory = UNNotificationCategory(
+        identifier: "tmuxedo.privacy",
+        actions: [UNNotificationAction(identifier: "settings", title: "Open System Settings", options: [.foreground])],
+        intentIdentifiers: [], options: [])
+
+    /// The person at this Mac is asked; shown even when tmuxedo's push is set up (the push
+    /// opens the web, which cannot grant anything here). Clicking it opens System Settings at
+    /// the place's switch; the separate user's ask opens the dashboard (Settings → Isolation is one click on).
+    private func notifyPrivacy(_ ask: PrivacyAsk) {
+        guard settings.notifications else { return }
+        let c = UNMutableNotificationContent()
+        c.title = ask.title
+        c.body = ask.body
+        c.sound = .default
+        c.userInfo = ["privacyPlace": ask.place.rawValue, "privacyGrant": ask.grant.rawValue]
+        if ask.grant == .files { c.categoryIdentifier = Self.privacyCategory.identifier }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: ask.id, content: c, trigger: nil))
+    }
+
+    /// Open System Settings where this place is allowed (the person flips the switch there).
+    func openPrivacySettings(_ place: PrivacyAsk.Place) {
+        NSWorkspace.shared.open(place.settingsURL)
+    }
+
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .sound])
@@ -346,6 +374,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                     case "deny", UNNotificationDismissActionIdentifier: self.model.confirm.answer(ticket, allow: false)
                     default: self.askInDialog(ticket)
                     }
+                }
+            }
+            completionHandler()
+            return
+        }
+        if let raw = info["privacyPlace"] as? String, let place = PrivacyAsk.Place(rawValue: raw) {
+            let grant = info["privacyGrant"] as? String
+            let dismissed = response.actionIdentifier == UNNotificationDismissActionIdentifier
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if dismissed { return }
+                    if grant == PrivacyAsk.Grant.files.rawValue { self.openPrivacySettings(place) } else { self.showDashboard() }
                 }
             }
             completionHandler()

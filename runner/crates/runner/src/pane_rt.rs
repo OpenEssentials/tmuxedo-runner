@@ -71,6 +71,8 @@ pub struct PaneRt {
     /// The foreground job's last reading: detection follows it instead of
     /// scanning every process on the machine each round (tmuxedo_detect::platform::JobCache).
     pub job_cache: tmuxedo_detect::platform::JobCache,
+    /// "Operation not permitted" lines, for macOS privacy-protected folders (crate::privacy; macOS only).
+    pub privacy: crate::privacy::LineScan,
 }
 
 impl PaneRt {
@@ -104,6 +106,7 @@ impl PaneRt {
             history_saved: None,
             rec: None,
             job_cache: Default::default(),
+            privacy: Default::default(),
         }
     }
 
@@ -220,6 +223,9 @@ impl PaneRt {
         }
         self.mask.set_mask(self.masks.get());
         let ready = self.mask.feed(bytes, Instant::now());
+        if cfg!(target_os = "macos") {
+            self.privacy.feed(&ready);
+        }
         self.process(&ready, holder, out);
         gap
     }

@@ -23,6 +23,7 @@ struct MenuView: View {
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
+                    if !model.privacyAsks.isEmpty { PrivacyAskList(asks: model.privacyAsks) }
                     if !model.snapshot.needsYou.isEmpty { NeedsYouList(agents: model.snapshot.needsYou) }
                     if !model.snapshot.workspaces.isEmpty { WorkspaceList(workspaces: model.snapshot.workspaces, compact: true) }
                     RecentLog()
@@ -126,6 +127,39 @@ struct NeedsYouList: View {
                     if let url = settings.webURL(settings.machine.map { "/machines/\($0.machineId)?pane=\(a.id)" } ?? "/agents") {
                         Button("Answer…") { NSWorkspace.shared.open(url) }.controlSize(.small)
                             .help("Opens tmuxedo in the browser; approving asks you to confirm it's you.")
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+/// macOS refused the terminals a privacy-protected folder (Model/PrivacyAsk.swift): allowing
+/// it is the person's own choice, made in System Settings; the row closes once it is allowed.
+struct PrivacyAskList: View {
+    let asks: [PrivacyAsk]
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("MACOS PRIVACY").font(.system(size: 10, weight: .semibold)).foregroundStyle(.orange)
+            ForEach(asks) { a in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "lock.fill").foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Blocked: \(a.place.label)").font(.system(size: 12, weight: .medium)).lineLimit(1)
+                        Text(a.body).font(.system(size: 10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    switch a.grant {
+                    case .files:
+                        Button("Allow…") { NSWorkspace.shared.open(a.place.settingsURL) }.controlSize(.small)
+                            .help("Opens System Settings → Privacy & Security, where you turn it on for \(PrivacyAsk.runnerName).")
+                    case .none:
+                        Button("Isolation…") { openSettings(); NSApp.activate(ignoringOtherApps: true) }.controlSize(.small)
                     }
                 }
             }

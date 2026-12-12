@@ -490,6 +490,7 @@ impl Daemon {
         out.extend(files);
         out.extend(self.needs_login_item(&existing));
         out.extend(self.usage_alert_items(&existing));
+        out.extend(self.privacy_items());
         out.truncate(tmuxedo_protocol::needs::MAX_ITEMS);
         out
     }
@@ -719,6 +720,9 @@ impl Daemon {
         };
         if let Some(e) = stepup_refusal(&item, &r, p.fresh_stepup) {
             return respond(reply, Err(e), self);
+        }
+        if let Some(outcome) = self.privacy_respond(&item, &r).await {
+            return respond(reply, Ok(json!({ "type": "needs_respond", "outcome": outcome })), self);
         }
         if let Some(outcome) = self.memory_warn_respond(&item, &r).await {
             return respond(reply, Ok(json!({ "type": "needs_respond", "outcome": outcome })), self);

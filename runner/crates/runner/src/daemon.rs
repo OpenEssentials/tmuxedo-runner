@@ -395,6 +395,8 @@ pub struct Daemon {
     watchdog_stopping: Vec<(u32, Instant)>,
     /// The warning before the watchdog acts (crate::memory_warn).
     pub(crate) memory_warn: crate::memory_warn::MemoryWarn,
+    /// macOS privacy-protected folders the terminals were refused (crate::privacy).
+    pub(crate) privacy: crate::privacy::Privacy,
     pub(crate) prompts: HashMap<String, HeldPrompt>,
     pub(crate) info: RunnerInfo,
     /// Plugins on the wire: gateway features, agent versions, skill wishes (crate::plugin_wire).
@@ -1017,6 +1019,7 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         timers: vec![],
         watchdog_stopping: vec![],
         memory_warn: crate::memory_warn::MemoryWarn::new(launch.memory_warn != Some(false), memory_clear_hold),
+        privacy: Default::default(),
         prompts: HashMap::new(),
         info,
         internal_tx,
@@ -2435,6 +2438,11 @@ impl Daemon {
                     self.nudge(&pid);
                 }
                 self.send_out(out).await;
+                let hits = self.panes.get_mut(&pid).map(|rt| std::mem::take(&mut rt.privacy.hits));
+                if let Some(hits) = hits.filter(|h| !h.is_empty()) {
+                    let cwd = self.state.pane(&pid).map(|p| p.pane.cwd.clone()).unwrap_or_default();
+                    self.privacy_seen(&pid, std::path::Path::new(&cwd), hits).await;
+                }
                 if self.panes.get(&pid).is_some_and(|p| p.pending.len() >= COALESCE_BYTES) {
                     self.flush_round(false).await;
                 }
@@ -3724,6 +3732,7 @@ impl Daemon {
         self.drops_tell().await;
         self.away_tick();
         self.ssh_tick();
+        self.privacy_recheck().await;
         self.files_tick();
         self.replay_tick();
         self.file_asks_tick().await;
