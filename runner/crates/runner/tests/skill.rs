@@ -60,6 +60,9 @@ fn all_on() -> Facts {
         login_relay: true,
         secret_names: vec![],
         ssh_keys: false,
+        secret_drop: true,
+        secret_drop_note: true,
+        secret_drop_file: true,
         files: true,
         files_max: 2 * 1024 * 1024 * 1024,
         // `preview` is added to the hello at start-up (Linux, macOS), not in RUNNER_FEATURES.
@@ -175,7 +178,14 @@ fn sections_name_only_commands_that_exist() {
 fn features_that_do_not_exist_yet_have_no_section() {
     // Widgets (Phase 20) register their section when they ship; secrets (Phase 14)
     // and files (Phase 15) are written only when the machine has them.
-    let md = skill::markdown(&all_on()).to_lowercase();
+    // The drop section (`secret_drop`) names `tmuxedo secret exec --drop`; it is checked in
+    // sections_follow_capabilities. Vault secrets show only when the machine has some.
+    let md = skill::markdown(&Facts {
+        secret_drop: false,
+        secret_drop_note: false,
+        ..all_on()
+    })
+    .to_lowercase();
     for word in ["tmuxedo secret", "widget", "ssh agent"] {
         assert!(
             !md.contains(word),
@@ -286,11 +296,15 @@ fn sections_follow_capabilities() {
             "files",
             "chat",
             "other-agents",
+            "secret-drop",
             "limits"
         ]
     );
     let none = Facts {
         remote_approvals: false,
+        secret_drop: false,
+        secret_drop_note: false,
+        secret_drop_file: false,
         names: false,
         worktrees: false,
         chat: false,
@@ -306,6 +320,7 @@ fn sections_follow_capabilities() {
         "{md}"
     );
     assert!(skill::markdown(&all_on()).contains("`tmuxedo chat wait <session> --until turn-done`"));
+    assert!(skill::markdown(&all_on()).contains("`tmuxedo secret exec --drop NAME -- <program> <args>`"));
     // The hold time is the manifest's.
     let md = skill::markdown(&Facts {
         hold_secs: 120,

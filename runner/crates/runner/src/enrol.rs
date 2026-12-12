@@ -17,7 +17,7 @@ pub fn start_body(device_name: &str) -> Value {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    crate::tls::agent_builder()
         .timeout(Duration::from_secs(30))
         .user_agent(&format!("tmuxedo-runner/{}", crate::VERSION))
         .build()
@@ -135,6 +135,7 @@ pub fn enrol_with(
         automation_labels: Vec::new(),
         isolation: Default::default(),
         max_sessions: None,
+        ca_file: crate::tls::ca_file_for_enrol(config_path),
     };
     cfg.save(config_path)?;
     eprintln!(

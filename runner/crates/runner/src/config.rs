@@ -48,6 +48,12 @@ pub struct RunnerConfig {
     /// the lower of the two wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sessions: Option<u32>,
+    /// PEM file of extra CA certificates to trust besides the public roots,
+    /// for a self-hosted instance on a private CA (crate::tls). Set at
+    /// enrolment from `--ca-file` / `TMUXEDO_CA_FILE`; `TMUXEDO_CA_FILE`
+    /// overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
 }
 
 fn yes() -> bool {
@@ -192,6 +198,7 @@ mod tests {
             hooks: true,
             worktree_dir: Some("~/wt".into()),
             automation_labels: vec!["ci".into()],
+            ca_file: Some("/etc/tmuxedo/ca.pem".into()),
             isolation: [(
                 "user".to_string(),
                 crate::isolation::ModeConfig {

@@ -10,7 +10,7 @@
 //! SIGINT/SIGTERM/SIGHUP/SIGQUIT, and exits with the program's status.
 //!
 //! Wire (one connection per run):
-//!   → sendmsg: JSON line `{names, argv, cwd, path, mcp?: {plugin, server}}` + 3 fds
+//!   → sendmsg: JSON line `{names | drops, file?, argv, cwd, path, env?, mcp?: {plugin, server}}` + 3 fds
 //!   ← `{"started": pid}` or `{"error": {code, message}}`
 //!   → `signal <n>` lines (optional)
 //!   ← `{"exit": code}` or `{"signal": n}`
@@ -27,6 +27,14 @@
 //! environment (with the values) comes from the runner. Ctrl+C reaches it
 //! through the shared console; the CLI ignores Ctrl+C while it waits.
 //!
+//! `drops` instead of `names` (`tmuxedo secret exec --drop NAME`) uses keys
+//! handed to this pane or chat for a few minutes (docs/design/secret-drop.md
+//! §9.2, secrets/drop.rs) instead of the vault. The request is read strictly:
+//! a key this runner does not know is refused by name (`unknown_field`), so a
+//! newer CLI fails loudly here instead of losing what it asked for. A runner
+//! from before drops answers a `drops` request "names and a command are
+//! required", which the CLI words as "update the runner".
+//!
 //! Not a sandbox: a program that is allowed can still print or store the
 //! value. The allowlist is for the resolved path of argv[0], so a shell is
 //! refused unless allowed by name.
@@ -40,11 +48,118 @@ pub type ExecAnswer = Result<Vec<(String, zeroize::Zeroizing<Vec<u8>>)>, (String
 
 pub struct ExecAsk {
     pub pid: i32,
+    /// Vault secret names; empty when `drops` is not.
     pub names: Vec<String>,
+    /// Dropped keys (secrets/drop.rs); empty for a vault request.
+    pub drops: Vec<String>,
+    /// `--file`: the drops go to the program on pipes (`/dev/fd/N`), not in
+    /// its environment; only drops given with the file mode allow it.
+    pub file: bool,
     pub program: String,
     pub mcp: Option<(String, String)>,
     pub reply: std::sync::mpsc::Sender<ExecAnswer>,
 }
+
+/// The keys an exec request may carry (`stdio`: Windows only). Any other is
+/// `unknown_field`, named.
+pub const REQUEST_FIELDS: &[&str] = &["names", "drops", "file", "argv", "cwd", "path", "env", "mcp", "stdio"];
+
+/// What a request asks for: vault names or drop names, and the command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub names: Vec<String>,
+    pub drops: Vec<String>,
+    /// `file: true` (`secret exec --drop NAME --file`, §9.3).
+    pub file: bool,
+    pub argv: Vec<String>,
+}
+
+/// Read the parts of a request both transports share, strictly, or the
+/// (code, message) to refuse it with.
+pub fn parse_asked(req: &serde_json::Value) -> Result<Asked, (String, String)> {
+    let bad = |m: &str| ("invalid_request".to_string(), m.to_string());
+    let Some(obj) = req.as_object() else {
+        return Err(bad("not JSON"));
+    };
+    if let Some(k) = obj.keys().find(|k| !REQUEST_FIELDS.contains(&k.as_str())) {
+        let k: String = k.chars().take(64).collect();
+        return Err(("unknown_field".to_string(), format!("unknown field: {k}")));
+    }
+    let strings = |k: &str| -> Vec<String> {
+        req[k]
+            .as_array()
+            .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    };
+    let (names, drops, argv) = (strings("names"), strings("drops"), strings("argv"));
+    if !names.is_empty() && !drops.is_empty() {
+        return Err(bad(
+            "dropped keys (--drop) and vault secrets do not mix in one call; run them separately",
+        ));
+    }
+    if !drops.is_empty() && !req["mcp"].is_null() {
+        return Err(bad("a dropped key is not for an MCP server"));
+    }
+    let asked = if drops.is_empty() { &names } else { &drops };
+    if asked.is_empty() || argv.is_empty() || asked.len() > 32 {
+        return Err(bad("names and a command are required"));
+    }
+    if let Some(d) = drops.iter().find(|d| !tmuxedo_protocol::drop::valid_name(d)) {
+        let d: String = d.chars().take(64).collect();
+        return Err(bad(&format!("{d} is not a key name ([A-Z_][A-Z0-9_]*)")));
+    }
+    let file = match req.get("file") {
+        None | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(_) => return Err(bad("file must be true or false")),
+    };
+    if file && drops.is_empty() {
+        return Err(bad("file is for dropped keys (--drop) only"));
+    }
+    Ok(Asked {
+        names,
+        drops,
+        file,
+        argv,
+    })
+}
+
+/// `/dev/fd/N`, the path a `--file` drop reaches the program at.
+pub fn fd_path(fd: i32) -> String {
+    format!("/dev/fd/{fd}")
+}
+
+/// `--file`: every `@drop:NAME` in the arguments (a whole word or inside one,
+/// `--token-file=@drop:NAME`) becomes the path the key is read from. A name
+/// is matched whole: `@drop:KEY` does not touch `@drop:KEY_2`. Only paths are
+/// put in, never a value. argv[0] (the program) is left as it is.
+pub fn rewrite_drop_args(argv: &[String], paths: &[(String, String)]) -> Vec<String> {
+    let word = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    let one = |a: &str| -> String {
+        let mut out = String::with_capacity(a.len());
+        let mut rest = a;
+        while let Some(i) = rest.find("@drop:") {
+            out.push_str(&rest[..i]);
+            let after = &rest[i + "@drop:".len()..];
+            let end = after.find(|c: char| !word(c)).unwrap_or(after.len());
+            match paths.iter().find(|(n, _)| n == &after[..end]) {
+                Some((_, p)) => out.push_str(p),
+                None => out.push_str(&rest[i..i + "@drop:".len() + end]),
+            }
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out
+    };
+    argv.iter()
+        .enumerate()
+        .map(|(i, a)| if i == 0 { a.clone() } else { one(a) })
+        .collect()
+}
+
+/// What a runner from before drops answers a `drops` request (it reads only
+/// `names`); the CLI turns it into "update the runner".
+pub const OLD_RUNNER_ANSWER: &str = "invalid_request: names and a command are required";
 
 pub fn socket_path(runner_socket: &Path) -> PathBuf {
     crate::platform::sibling_endpoint(runner_socket, "secret-exec.sock", crate::platform::pipe::Endpoint::Exec)
@@ -157,6 +272,7 @@ pub fn name_matches(entry: &str, file_name: &str, windows: bool) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WinRequest {
     pub names: Vec<String>,
+    pub drops: Vec<String>,
     pub argv: Vec<String>,
     pub cwd: String,
     pub path: String,
@@ -171,15 +287,18 @@ pub struct WinRequest {
 pub fn parse_win_request(line: &[u8]) -> Result<WinRequest, (String, String)> {
     let bad = |m: &str| ("invalid_request".to_string(), m.to_string());
     let req: serde_json::Value = serde_json::from_slice(line).map_err(|_| bad("not JSON"))?;
-    let strings = |k: &str| -> Vec<String> {
-        req[k]
-            .as_array()
-            .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
-            .unwrap_or_default()
-    };
-    let (names, argv) = (strings("names"), strings("argv"));
-    if names.is_empty() || argv.is_empty() || names.len() > 32 {
-        return Err(bad("names and a command are required"));
+    let Asked {
+        names,
+        drops,
+        file,
+        argv,
+    } = parse_asked(&req)?;
+    if file {
+        // The pipe and FIFO forms are Unix only (§9.3); Windows keeps exec.
+        return Err((
+            "feature_missing".to_string(),
+            "--file is not supported on Windows; use the key from the environment".to_string(),
+        ));
     }
     let cwd = req["cwd"]
         .as_str()
@@ -208,6 +327,7 @@ pub fn parse_win_request(line: &[u8]) -> Result<WinRequest, (String, String)> {
     };
     Ok(WinRequest {
         names,
+        drops,
         argv,
         cwd: cwd.to_string(),
         path: req["path"].as_str().unwrap_or("").to_string(),
@@ -370,6 +490,83 @@ mod pure_tests {
         }
         let r = parse_win_request(base().to_string().as_bytes()).unwrap();
         assert_eq!((r.env, r.mcp, r.path.as_str()), (None, None, ""));
+    }
+
+    // proof:secret-drop/use
+    #[test]
+    fn requests_are_read_strictly_and_drops_do_not_mix_with_names() {
+        let ok = parse_asked(&json!({"drops": ["API_KEY"], "argv": ["gh"], "cwd": "/", "env": {}})).unwrap();
+        assert_eq!(
+            (ok.drops, ok.names, ok.argv),
+            (vec!["API_KEY".to_string()], vec![], vec!["gh".to_string()])
+        );
+        let e = parse_asked(&json!({"drops": ["A"], "argv": ["gh"], "asVar": "X"})).unwrap_err();
+        assert_eq!(e, ("unknown_field".to_string(), "unknown field: asVar".to_string()));
+        let e = parse_asked(&json!({"drops": ["A"], "names": ["B"], "argv": ["gh"]})).unwrap_err();
+        assert!(e.1.contains("do not mix"), "{e:?}");
+        let e =
+            parse_asked(&json!({"drops": ["A"], "argv": ["gh"], "mcp": {"plugin": "p", "server": "s"}})).unwrap_err();
+        assert!(e.1.contains("MCP"), "{e:?}");
+        let e = parse_asked(&json!({"drops": ["a b"], "argv": ["gh"]})).unwrap_err();
+        assert!(e.1.contains("not a key name"), "{e:?}");
+        // What an old runner says to `drops` is what this one says with neither.
+        let e = parse_asked(&json!({"argv": ["gh"]})).unwrap_err();
+        assert_eq!(format!("{}: {}", e.0, e.1), OLD_RUNNER_ANSWER);
+        // Vault requests are as before.
+        assert!(
+            parse_asked(&json!({"names": ["GH_TOKEN"], "argv": ["gh"], "mcp": {"plugin": "p", "server": "s"}})).is_ok()
+        );
+    }
+
+    // proof:secret-drop/use
+    #[test]
+    fn file_requests_and_drop_words_in_arguments() {
+        let ok = parse_asked(&json!({"drops": ["SA_JSON"], "file": true, "argv": ["gcloud"]})).unwrap();
+        assert!(ok.file);
+        assert!(
+            !parse_asked(&json!({"drops": ["A"], "file": false, "argv": ["x"]}))
+                .unwrap()
+                .file
+        );
+        let e = parse_asked(&json!({"drops": ["A"], "file": "yes", "argv": ["x"]})).unwrap_err();
+        assert!(e.1.contains("true or false"), "{e:?}");
+        let e = parse_asked(&json!({"names": ["A"], "file": true, "argv": ["x"]})).unwrap_err();
+        assert!(e.1.contains("dropped keys"), "{e:?}");
+        // Windows keeps exec.
+        let w = json!({"drops": ["A"], "file": true, "argv": ["x"], "cwd": r"C:\\", "stdio": [1, 2, 3]});
+        assert_eq!(
+            parse_win_request(w.to_string().as_bytes()).unwrap_err().0,
+            "feature_missing"
+        );
+
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let paths = vec![("KEY".to_string(), fd_path(5)), ("KEY_2".to_string(), fd_path(6))];
+        assert_eq!(fd_path(5), "/dev/fd/5");
+        assert_eq!(
+            rewrite_drop_args(
+                &s(&[
+                    "@drop:KEY",
+                    "--token-file",
+                    "@drop:KEY",
+                    "--b=@drop:KEY_2",
+                    "x@drop:KEY,@drop:KEY_2y",
+                    "@drop:OTHER",
+                    "@drop:",
+                    "@drop:KEYS"
+                ]),
+                &paths
+            ),
+            s(&[
+                "@drop:KEY",
+                "--token-file",
+                "/dev/fd/5",
+                "--b=/dev/fd/6",
+                "x/dev/fd/5,/dev/fd/6y",
+                "@drop:OTHER",
+                "@drop:",
+                "@drop:KEYS"
+            ])
+        );
     }
 
     #[test]

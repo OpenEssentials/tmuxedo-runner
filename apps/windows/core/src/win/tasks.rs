@@ -71,6 +71,7 @@ pub fn apply(
             Step::Run => {
                 schtasks(&holdertask::simple_args("Run"))?;
             }
+            Step::WaitIdle(_) => {}
         }
     }
     Ok(())

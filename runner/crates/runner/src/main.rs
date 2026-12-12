@@ -29,6 +29,13 @@ enum Cmd {
         /// Ring size per pane in bytes.
         #[arg(long, default_value_t = tmuxedo_holder::DEFAULT_RING)]
         ring: usize,
+        /// Take over from an earlier holder (plan holder-reexec): read its
+        /// hand-off state from this fd and rebuild every pane from the fds
+        /// it names, instead of binding the socket. If the state cannot be
+        /// read (another state version, a missing fd) it says why and exits
+        /// 3, and the service restarts the holder the usual way.
+        #[arg(long, value_name = "FD")]
+        resume_state: Option<i32>,
     },
     /// Run the runner daemon: connect to the holder and dial out to the gateway.
     Run {
@@ -80,6 +87,11 @@ enum Cmd {
         /// Machine name shown in tmuxedo (default: hostname).
         #[arg(long)]
         name: Option<String>,
+        /// PEM file of extra CA certificates to trust (a self-hosted server on
+        /// a private CA); saved in runner.toml as `ca_file`. Default:
+        /// TMUXEDO_CA_FILE.
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
     },
     /// Report the running holder: version, pid and code fingerprint (JSON).
     HolderInfo {
@@ -93,6 +105,11 @@ enum Cmd {
         /// Machine name shown in tmuxedo (default: hostname).
         #[arg(long)]
         name: Option<String>,
+        /// PEM file of extra CA certificates to trust (a self-hosted server on
+        /// a private CA); saved in runner.toml as `ca_file`. Default:
+        /// TMUXEDO_CA_FILE.
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
     },
     /// An agent's command hook: native event JSON on stdin (docs/design/plugins.md §5.4).
     Hook {
@@ -213,19 +230,29 @@ fn main() {
             }
             0
         }
-        Cmd::Pair { server, name } => match tmuxedo_runner::pair::pair(&server, name, &paths::config_path()) {
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("pairing failed: {e}");
-                1
+        Cmd::Pair { server, name, ca_file } => {
+            match trust(ca_file).and_then(|()| tmuxedo_runner::pair::pair(&server, name, &paths::config_path())) {
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("pairing failed: {e}");
+                    1
+                }
             }
-        },
+        }
         Cmd::HolderInfo { socket } => {
             let socket = socket.unwrap_or_else(paths::holder_socket);
             println!("{}", tmuxedo_runner::pair::holder_info(&socket));
             0
         }
-        Cmd::Holder { socket, ring, wait } => holder(socket, ring, wait),
+        Cmd::Holder {
+            socket,
+            ring,
+            wait,
+            resume_state,
+        } => match resume_state {
+            Some(fd) => holder_resume(fd),
+            None => holder(socket, ring, wait),
+        },
         Cmd::Run {
             server,
             no_start_holder,
@@ -256,13 +283,15 @@ fn main() {
             },
             automation_label,
         ),
-        Cmd::Enrol { server, name } => match tmuxedo_runner::enrol::enrol(&server, name, &paths::config_path()) {
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("enrol failed: {e}");
-                1
+        Cmd::Enrol { server, name, ca_file } => {
+            match trust(ca_file).and_then(|()| tmuxedo_runner::enrol::enrol(&server, name, &paths::config_path())) {
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("enrol failed: {e}");
+                    1
+                }
             }
-        },
+        }
         Cmd::OpenUrl { program, args } => {
             let args: Vec<String> = args.into_iter().skip_while(|a| a == "--").collect();
             tmuxedo_runner::open_url::run(&program, &args)
@@ -417,6 +446,38 @@ fn holder(socket: Option<PathBuf>, ring: usize, wait: bool) -> i32 {
     }
 }
 
+/// The exit code of `holder --resume-state` when the state cannot be
+/// resumed: the caller falls back to restarting the holder.
+const RESUME_FALLBACK_EXIT: i32 = 3;
+
+#[cfg(unix)]
+fn holder_resume(fd: i32) -> i32 {
+    let bound = match tmuxedo_holder::server::resume_fd(fd) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("holder: {e}");
+            return RESUME_FALLBACK_EXIT;
+        }
+    };
+    log!(
+        "holder {VERSION} (pid {}) resumed from state fd {fd}",
+        std::process::id()
+    );
+    match tmuxedo_holder::server::run(bound) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("holder: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn holder_resume(_fd: i32) -> i32 {
+    eprintln!("holder: --resume-state is not supported on this platform; fall back to restarting the holder");
+    RESUME_FALLBACK_EXIT
+}
+
 /// Block while another holder serves sessions at `socket` or at the aimux-era
 /// socket: a holder started before the rename keeps its PTYs until it exits,
 /// and the runner uses it meanwhile (daemon::connect_holder). Taking over only
@@ -460,6 +521,11 @@ fn run(
     automation_label: Vec<String>,
 ) -> i32 {
     let cfg = RunnerConfig::load(&paths::config_path());
+    // A runner told to trust a CA it cannot load stops and says why.
+    if let Err(e) = tmuxedo_runner::tls::check() {
+        log!("{e}");
+        return 1;
+    }
     let token = tmuxedo_holder::env_var("RUNNER_TOKEN").or_else(|| cfg.as_ref().ok().map(|c| c.token.clone()));
     let server = server
         .or_else(|| managed.then(|| tmuxedo_holder::env_var("SERVER")).flatten())
@@ -548,6 +614,17 @@ fn run(
     if let Some(s) = tmuxedo_holder::env_var("UPDATE_AFTER_SECS").and_then(|s| s.parse().ok()) {
         opts.update_after = std::time::Duration::from_secs(s);
     }
+    // A holder older than this build restarts once the machine is idle
+    // (plan tmuxedo-runner-releases, holder-idle-restart). Only when our own
+    // service brings it back, or the managing app (tmuxedo for Mac or
+    // Windows) says how in TMUXEDO_HOLDER_RESTART (holder_update::restart_mode).
+    let own_service = !managed && tmuxedo_runner::service::holder_restartable();
+    let how = tmuxedo_holder::env_var("HOLDER_RESTART");
+    if let Some(how) = tmuxedo_runner::holder_update::restart_mode(managed, own_service, how.as_deref()) {
+        opts.holder_restart = how;
+        opts.holder_idle_restart =
+            tmuxedo_runner::holder_update::idle_from_env(tmuxedo_holder::env_var("HOLDER_IDLE_MINS").as_deref());
+    }
     opts.pane_history = cfg.as_ref().map(|c| c.pane_history).unwrap_or(false);
     let mut automation = cfg.as_ref().map(|c| c.automation_labels.clone()).unwrap_or_default();
     automation.extend(automation_label);
@@ -616,6 +693,16 @@ fn run(
             1
         }
     }
+}
+
+/// `--ca-file` for enrol / pair: becomes TMUXEDO_CA_FILE for this process
+/// (so the enrolment itself trusts it, and it is saved as `ca_file`), then the
+/// trust is loaded so a bad file stops here with its reason.
+fn trust(ca_file: Option<PathBuf>) -> Result<(), String> {
+    if let Some(p) = ca_file {
+        std::env::set_var(tmuxedo_runner::tls::CA_ENV, p);
+    }
+    tmuxedo_runner::tls::check()
 }
 
 fn update(server: Option<String>, check: bool, holder: bool) -> i32 {

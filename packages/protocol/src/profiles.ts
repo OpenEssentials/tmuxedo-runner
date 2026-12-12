@@ -531,6 +531,8 @@ export type ProfileFrame = {
 
 export type ProfileStep = { entry: ProfileKey; result: ProfileStepResult; ms: number; error?: string };
 export type ProfileDrift = { entry: ProfileKey; detail: string };
+/** The runner's OTLP relay counters (§10), present while the profile has telemetry. */
+export type ProfileTelemetryStats = { forwarded: number; dropped: number; retried: number; queued: number; lastError?: string };
 /** runner → gw: how applying a hash went (`at`: ms since the epoch). */
 export type ProfileStatusFrame = {
   t: 'profile_status';
@@ -538,6 +540,7 @@ export type ProfileStatusFrame = {
   state: ProfileState;
   steps: ProfileStep[];
   drift?: ProfileDrift[];
+  telemetry?: ProfileTelemetryStats;
   at: number;
 };
 
@@ -582,6 +585,12 @@ export function parseProfileStatus(f: Record<string, unknown>): ProfileStatusFra
       if (typeof o.entry === 'string' && KEY.test(o.entry) && typeof o.detail === 'string') drift.push({ entry: o.entry, detail: o.detail.slice(0, 500) });
     }
     if (drift.length) out.drift = drift;
+  }
+  if (f.telemetry && typeof f.telemetry === 'object') {
+    const t = f.telemetry as Record<string, unknown>;
+    const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);
+    const lastError = cut(t.lastError, 300);
+    out.telemetry = { forwarded: n(t.forwarded), dropped: n(t.dropped), retried: n(t.retried), queued: n(t.queued), ...(lastError ? { lastError } : {}) };
   }
   return out;
 }

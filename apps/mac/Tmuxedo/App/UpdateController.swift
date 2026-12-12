@@ -17,7 +17,7 @@ import Sparkle
 /// AN UPDATE KEEPS THE TERMINALS. The holder is its own LaunchAgent: quitting the
 /// app for the install stops only the runner, and the relaunched app starts the
 /// new runner against the same holder. The holder itself is restarted only when
-/// its code changed (HolderPolicy), once, after the relaunch.
+/// its code changed (HolderPolicy), once, by the runner when the Mac is idle.
 @MainActor
 final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate {
     @Published private(set) var available: String?

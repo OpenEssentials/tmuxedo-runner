@@ -392,6 +392,41 @@ mod tests {
     }
 
     #[test]
+    fn census_skips_what_it_cannot_read_and_retakes_a_census_from_the_future() {
+        let (_d, fs) = fake(&[
+            ("100", "100 (bash) S 1 100 100 34816 200 0", b"bash\0"),
+            ("200", "200 (claude) S 100 200 100 34816 200 0", b"claude\0"),
+            ("self", "", b""),                      // not a pid
+            ("400", "", b""),                       // no stat
+            ("401", "garbage", b""),                // a stat it cannot parse
+            ("402", "402 (x) S 1 0 0 0 -1 0", b""), // no process group
+        ]);
+        let now = Instant::now();
+        let (at, members) = fs.census(200, now, true).unwrap();
+        assert_eq!((at, members), (now, vec![(200, "claude".to_string())]));
+        assert_eq!(fs.census(0, now, false).unwrap().1, vec![], "pgid 0 is never a group");
+        // A census stamped after `now` (another pane's clock read later) is not young: retaken.
+        let later = now + Duration::from_secs(1);
+        fs.census(200, later, true).unwrap();
+        assert_eq!(fs.census(200, now, false).unwrap().0, now);
+        // A young one is reused.
+        assert_eq!(fs.census(200, now + Duration::from_millis(1), false).unwrap().0, now);
+    }
+
+    #[test]
+    fn census_survives_a_poisoned_lock() {
+        // A pane's thread that panicked holding the census lock must not stop detection.
+        let _ = std::thread::spawn(|| {
+            let _held = CENSUS.lock();
+            panic!("poison the census lock");
+        })
+        .join();
+        let (_d, fs) = fake(&[("300", "300 (sh) S 1 300 300 34816 300 0", b"sh\0")]);
+        let now = Instant::now();
+        assert_eq!(fs.census(300, now, true).unwrap().1, vec![(300, "sh".to_string())]);
+    }
+
+    #[test]
     fn empty_group_is_no_job() {
         let (_d, fs) = fake(&[("100", "100 (bash) S 1 100 100 34816 555 0", b"bash\0")]);
         assert!(fs.foreground_job(100).is_none());

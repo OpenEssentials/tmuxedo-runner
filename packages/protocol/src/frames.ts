@@ -293,6 +293,10 @@ export type RunnerToGateway =
   | { t: 'secret_key'; id: string; alg: string; publicKey: string }
   /** Values for a use (`purpose`); answered with `secret_res {sealed}` (ciphertext only). */
   | { t: 'secret_req'; id: string; names: string[]; purpose: Record<string, unknown> }
+  /** Answer to a `drop` (drop.ts; docs/protocol.md "Secret drop"): held and masked until `expiresAt` (unix ms), or why not. Also answers a `drop_revoke` for an id the runner does not hold (`no_drop`). */
+  | { t: 'drop_ack'; id: string; expiresAt?: number; error?: { code: string; message?: string; field?: string } }
+  /** A drop ended (expired, used, revoked, target_gone, replaced); its value is gone from the runner's memory. */
+  | { t: 'drop_ended'; id: string; reason: string; uses: number }
   /** How applying a setup profile went (profiles.ts; docs/protocol.md "Setup profiles"). Only from a runner listing `profiles`. */
   | ProfileStatusFrame
   /** A setup script run's masked log, in chunks (profiles.ts parseProfileLog). Only from a runner listing `profiles`. */
@@ -597,6 +601,19 @@ export function parseRunnerFrame(text: string): Parsed<RunnerToGateway> {
         || !o.purpose || typeof o.purpose !== 'object' || Array.isArray(o.purpose) || JSON.stringify(o.purpose).length > 4096) return { ok: false, reason: 'bad_secret_req' };
       return { ok: true, frame: { t: 'secret_req', id: o.id, names: names as string[], purpose: o.purpose as Record<string, unknown> } };
     }
+    case 'drop_ack': {
+      const e = o.error as Record<string, unknown> | undefined;
+      if (typeof o.id !== 'string' || o.id.length > 64) return { ok: false, reason: 'bad_drop_ack' };
+      if (e !== undefined) {
+        if (!e || typeof e !== 'object' || Array.isArray(e) || !isStr(e.code, 64) || (e.message !== undefined && !isStr(e.message, 1024)) || (e.field !== undefined && !isStr(e.field, 128))) return { ok: false, reason: 'bad_drop_ack' };
+        return { ok: true, frame: { t: 'drop_ack', id: o.id, error: { code: e.code, ...(e.message !== undefined ? { message: e.message as string } : {}), ...(e.field !== undefined ? { field: e.field as string } : {}) } } };
+      }
+      if (typeof o.expiresAt !== 'number' || !Number.isSafeInteger(o.expiresAt) || o.expiresAt <= 0) return { ok: false, reason: 'bad_drop_ack' };
+      return { ok: true, frame: { t: 'drop_ack', id: o.id, expiresAt: o.expiresAt } };
+    }
+    case 'drop_ended':
+      if (!isStr(o.id, 64) || !isStr(o.reason, 32) || typeof o.uses !== 'number' || !Number.isSafeInteger(o.uses) || o.uses < 0) return { ok: false, reason: 'bad_drop_ended' };
+      return { ok: true, frame: { t: 'drop_ended', id: o.id, reason: o.reason, uses: o.uses } };
     case 'away_req':
       if (!isStr(o.id, 64)) return { ok: false, reason: 'bad_away_req' };
       return { ok: true, frame: { t: 'away_req', id: o.id } };

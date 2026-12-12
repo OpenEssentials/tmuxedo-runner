@@ -85,6 +85,11 @@ pub struct TState {
     /// How long each finished thinking block of the streamed message took, in order.
     #[serde(default)]
     pub thought_ms: Vec<u64>,
+    /// Why each call in this turn was refused (tool id → the CLI's
+    /// `system` / `permission_denied` message), for `turn.done`'s
+    /// `permissionDenials`.
+    #[serde(default)]
+    pub denied_why: BTreeMap<String, String>,
     /// [`fingerprint`] of the last `agent.ready` sent: a CLI start that
     /// reports the same is not sent again.
     #[serde(default)]
@@ -590,6 +595,14 @@ impl TState {
                     native: None,
                 })]
             }
+            "permission_denied" => {
+                let id = s(v, "tool_use_id");
+                let why = s(v, "message");
+                if !id.is_empty() && !why.trim().is_empty() && self.denied_why.len() < 64 {
+                    self.denied_why.insert(id.to_string(), one_line(why, 200));
+                }
+                vec![]
+            }
             "compact_boundary" => vec![top(ChatBody::Notice {
                 code: "compacted".into(),
                 text: "The agent summarised the conversation so far to make room.".into(),
@@ -1079,6 +1092,7 @@ impl TState {
         self.msg = None;
         self.think_start = None;
         self.thought_ms.clear();
+        let denied_why = std::mem::take(&mut self.denied_why);
         let mut usage = Map::new();
         let u = &v["usage"];
         for (k, out) in [
@@ -1097,6 +1111,7 @@ impl TState {
         if let Some(d) = v.get("duration_ms").and_then(Value::as_u64) {
             usage.insert("durationMs".into(), json!(d));
         }
+        usage.extend(turn_usage_more(v, &denied_why));
         if retries > 0 {
             usage.insert("retryCount".into(), json!(retries));
             usage.insert("retries".into(), Value::Array(retry_log));
@@ -1178,6 +1193,86 @@ pub fn ready_of(v: &Value) -> AgentReady {
         agents: names("agents"),
         plugins: names("plugins"),
     }
+}
+
+/// The rest of `turn.done`'s usage from a Claude `result` line (docs/protocol.md
+/// "`turn.done` usage"): per model, cache writes by lifetime, turns, API time, stop
+/// reason and refused calls. A field the line lacks (or has with the wrong type) is
+/// left out, never made up.
+fn turn_usage_more(v: &Value, denied_why: &BTreeMap<String, String>) -> Map<String, Value> {
+    let mut out = Map::new();
+    // `modelUsage` adds up the whole session; the newer `model_usage_since_last_result`
+    // is this turn's alone, so it wins when the CLI sends it.
+    let per_model = v
+        .get("model_usage_since_last_result")
+        .and_then(Value::as_object)
+        .or_else(|| v.get("modelUsage").and_then(Value::as_object));
+    if let Some(m) = per_model {
+        let mut models = Map::new();
+        for (name, u) in m.iter().take(16) {
+            let mut one = Map::new();
+            for (k, to) in [
+                ("inputTokens", "inputTokens"),
+                ("outputTokens", "outputTokens"),
+                ("cacheReadInputTokens", "cacheReadTokens"),
+                ("cacheCreationInputTokens", "cacheWriteTokens"),
+            ] {
+                if let Some(n) = u.get(k).and_then(Value::as_u64) {
+                    one.insert(to.into(), json!(n));
+                }
+            }
+            if let Some(c) = u.get("costUSD").and_then(Value::as_f64) {
+                one.insert("costUsd".into(), json!(c));
+            }
+            if !one.is_empty() && !name.is_empty() {
+                models.insert(cut(name, 64), Value::Object(one));
+            }
+        }
+        if !models.is_empty() {
+            out.insert("models".into(), Value::Object(models));
+        }
+    }
+    let cc = &v["usage"]["cache_creation"];
+    for (k, to) in [
+        ("ephemeral_5m_input_tokens", "cacheWrite5mTokens"),
+        ("ephemeral_1h_input_tokens", "cacheWrite1hTokens"),
+    ] {
+        if let Some(n) = cc.get(k).and_then(Value::as_u64) {
+            out.insert(to.into(), json!(n));
+        }
+    }
+    if let Some(n) = v.get("num_turns").and_then(Value::as_u64) {
+        out.insert("numTurns".into(), json!(n));
+    }
+    if let Some(n) = v.get("duration_api_ms").and_then(Value::as_u64) {
+        out.insert("durationApiMs".into(), json!(n));
+    }
+    if let Some(r) = v.get("stop_reason").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+        out.insert("stopReason".into(), json!(strip_controls(&cut(r, 64)).into_owned()));
+    }
+    if let Some(list) = v.get("permission_denials").and_then(Value::as_array) {
+        // Never `tool_input`: it can hold a whole file.
+        let denials: Vec<Value> = list
+            .iter()
+            .filter_map(|d| {
+                let tool = d.get("tool_name").and_then(Value::as_str).filter(|t| !t.is_empty())?;
+                let mut one = Map::new();
+                one.insert("tool".into(), json!(strip_controls(&cut(tool, 64)).into_owned()));
+                if let Some(id) = d.get("tool_use_id").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                    one.insert("toolId".into(), json!(cut(id, 128)));
+                    if let Some(why) = denied_why.get(id) {
+                        one.insert("reason".into(), json!(strip_controls(why).into_owned()));
+                    }
+                }
+                Some(Value::Object(one))
+            })
+            .take(50)
+            .collect();
+        if !denials.is_empty() {
+            out.insert("permissionDenials".into(), Value::Array(denials));
+        }
+    }
+    out
 }
 
 /// A sentence for a turn that failed with CLI result `subtype` and no message of its own.
@@ -2435,5 +2530,86 @@ mod tests {
         assert_eq!(list.len(), MAX_TURN_RETRIES);
         assert_eq!(list[0]["attempt"], json!(6));
         assert_eq!(list[MAX_TURN_RETRIES - 1]["attempt"], json!(MAX_TURN_RETRIES + 5));
+    }
+
+    /// The `turn.done` usage of one turn, from the `result` line.
+    fn done_usage(t: &mut TState, result: &Value) -> Value {
+        let e = t.line(result, &no);
+        let done = e
+            .iter()
+            .find(|e| matches!(e.body, ChatBody::TurnDone { .. }))
+            .expect("turn.done");
+        serde_json::to_value(&done.body).unwrap()["usage"].clone()
+    }
+
+    /// The `result` line is the real one from the recorded session
+    /// (tests/fixtures/claude-stream, CLI 2.1.332), cut to the fields that matter.
+    #[test]
+    fn turn_done_usage_gains_models_cache_split_turns_proof_agent_events_turn_usage() {
+        // proof:agent-events/turn-usage
+        let real = r#"{"duration_api_ms":8734,"stop_reason":"end_turn","total_cost_usd":0.115175,"usage":{"input_tokens":6,"cache_creation_input_tokens":18650,"cache_read_input_tokens":36370,"output_tokens":317,"cache_creation":{"ephemeral_1h_input_tokens":18650,"ephemeral_5m_input_tokens":0}},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":99,"outputTokens":99,"cacheReadInputTokens":99,"cacheCreationInputTokens":99,"costUSD":9.9}},"permission_denials":[],"is_error":false,"num_turns":3,"subtype":"success","result":"Both finished.","type":"result","duration_ms":55684,"model_usage_since_last_result":{"claude-sonnet-5-5":{"inputTokens":10,"outputTokens":387,"cacheReadInputTokens":48125,"cacheCreationInputTokens":31399,"webSearchRequests":0,"costUSD":0.115175,"contextWindow":1000000,"cacheCreationEphemeral5mInputTokens":12749,"cacheCreationEphemeral1hInputTokens":18650}}}"#;
+        let u = done_usage(&mut TState::default(), &serde_json::from_str(real).unwrap());
+        assert_eq!(
+            u,
+            json!({
+                "inputTokens": 6, "outputTokens": 317, "cacheReadTokens": 36370, "cacheWriteTokens": 18650,
+                "costUsd": 0.115175, "durationMs": 55684,
+                // This turn's own per-model numbers, not the session's running `modelUsage`.
+                "models": {"claude-sonnet-5-5": {"inputTokens": 10, "outputTokens": 387, "cacheReadTokens": 48125, "cacheWriteTokens": 31399, "costUsd": 0.115175}},
+                "cacheWrite5mTokens": 0, "cacheWrite1hTokens": 18650,
+                "numTurns": 3, "durationApiMs": 8734, "stopReason": "end_turn",
+            })
+        );
+        // An older CLI with only `modelUsage` still gives `models`.
+        let old = json!({"type":"result","subtype":"success","modelUsage":{"m":{"inputTokens":1,"costUSD":0.5}}});
+        assert_eq!(
+            done_usage(&mut TState::default(), &old)["models"],
+            json!({"m": {"inputTokens": 1, "costUsd": 0.5}})
+        );
+        // Nothing made up: a line without the fields gives none of them, a wrong type is left out.
+        let bare = json!({"type":"result","subtype":"success","stop_reason":null,"num_turns":"3","usage":{"cache_creation":{"ephemeral_5m_input_tokens":-1}}});
+        assert_eq!(done_usage(&mut TState::default(), &bare), Value::Null);
+    }
+
+    #[test]
+    fn turn_done_lists_refused_calls_with_reasons_never_input_proof_agent_events_turn_usage() {
+        // proof:agent-events/turn-usage
+        let mut t = TState::default();
+        assert!(t
+            .line(
+                &json!({"type":"system","subtype":"permission_denied","tool_use_id":"tu1","tool_name":"Bash","message":"Permission to use Bash was denied.\nmore"}),
+                &no
+            )
+            .is_empty());
+        let r = json!({"type":"result","subtype":"success","permission_denials":[
+            {"tool_name":"Bash","tool_use_id":"tu1","tool_input":{"command":"cat ~/.ssh/id_rsa SECRETFILE"}},
+            {"tool_name":"Write","tool_use_id":"tu2","tool_input":{"content":"whole file"}},
+            {"tool_use_id":"tu3"},
+        ]});
+        let u = done_usage(&mut t, &r);
+        assert_eq!(
+            u["permissionDenials"],
+            json!([
+                {"tool": "Bash", "toolId": "tu1", "reason": "Permission to use Bash was denied.…"},
+                {"tool": "Write", "toolId": "tu2"},
+            ])
+        );
+        assert!(!u.to_string().contains("SECRETFILE") && !u.to_string().contains("whole file"));
+        // The reasons belong to their turn.
+        assert!(t.denied_why.is_empty());
+        let next = json!({"type":"result","subtype":"success","permission_denials":[{"tool_name":"Bash","tool_use_id":"tu1"}]});
+        assert_eq!(
+            done_usage(&mut t, &next)["permissionDenials"],
+            json!([{"tool": "Bash", "toolId": "tu1"}])
+        );
+        // At most 50.
+        let many: Vec<Value> = (0..80)
+            .map(|i| json!({"tool_name":"Bash","tool_use_id":format!("x{i}")}))
+            .collect();
+        let u = done_usage(
+            &mut t,
+            &json!({"type":"result","subtype":"success","permission_denials":many}),
+        );
+        assert_eq!(u["permissionDenials"].as_array().unwrap().len(), 50);
     }
 }

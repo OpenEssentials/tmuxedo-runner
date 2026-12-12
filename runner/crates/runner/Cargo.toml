@@ -129,6 +129,8 @@ cc = { version = "1", optional = true }
 pkg-config = { version = "0.3", optional = true }
 
 [dev-dependencies]
+# A throwaway private CA for tests/private_ca.rs (no key files in the repo).
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 jsonschema = { version = "0.58", default-features = false }
 toml.workspace = true
 portable-pty.workspace = true

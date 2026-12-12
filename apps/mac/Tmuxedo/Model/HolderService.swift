@@ -13,7 +13,11 @@ import ServiceManagement
 /// running holder's build fingerprint with the bundled binary's
 /// (`HolderPolicy`). An ordinary update changes the runner and the app, not
 /// the holder, and keeps every terminal. When the holder itself changed, the
-/// app restarts it once; Claude sessions come back through the runner's resume.
+/// app does NOT restart it at launch (an agent may be mid-turn in it): it keeps
+/// the old holder, and the runner (`TMUXEDO_HOLDER_RESTART=signal`) ends it
+/// once no agent or chat turn is running and nobody used the Mac for a while;
+/// launchd's KeepAlive starts it again from the new bundle, and Claude sessions
+/// come back through the runner's resume.
 enum HolderPolicy {
     enum Decision: Equatable {
         /// Nothing running: register / start it.
@@ -23,14 +27,15 @@ enum HolderPolicy {
         /// A holder older than build fingerprints (an install.sh or pre-fingerprint holder):
         /// leave it alone; its sessions last until it exits, then ours takes over (`holder --wait`).
         case keepLegacy
-        /// The holder's code changed: restart it (ends terminals; agents resume).
-        case restart(from: String, to: String)
+        /// The holder's code changed: keep it for now; the runner restarts it once the Mac is
+        /// idle (it ends terminals; agents resume). Never mid-turn.
+        case updateWhenIdle(from: String, to: String)
     }
 
     static func decide(running: RunnerBinary.HolderInfo?, bundledBuild: String) -> Decision {
         guard let running, running.running else { return .start }
         guard let build = running.build, !build.isEmpty else { return .keepLegacy }
-        return build == bundledBuild ? .keep : .restart(from: build, to: bundledBuild)
+        return build == bundledBuild ? .keep : .updateWhenIdle(from: build, to: bundledBuild)
     }
 }
 
@@ -111,11 +116,11 @@ final class HolderService: ObservableObject {
             ensureRegistered()
             _ = launchctl(["kickstart", "\(Self.guiDomain)/\(SMAgentRegistry.label)"])
             refresh()
-        case let .restart(from, to):
-            log("holder restarts: its code changed (\(from) to \(to)); terminals end and Claude sessions resume")
+        case let .updateWhenIdle(from, to):
+            state = .running(build: info?.build, pid: info?.pid)
+            log("holder update waits for an idle Mac: its code changed (\(from) to \(to)); the runner restarts it "
+                + "once no agent or chat turn is running (terminals end then, and Claude sessions resume)")
             ensureRegistered()
-            _ = launchctl(["kickstart", "-k", "\(Self.guiDomain)/\(SMAgentRegistry.label)"])
-            refresh()
         }
         return d
     }

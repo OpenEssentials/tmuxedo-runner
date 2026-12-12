@@ -294,12 +294,14 @@ final class HelperCore {
             note("started the terminal holder as \(Iso.user)")
             return
         }
-        // Running: restart only if the holder's own code changed (it ends every terminal).
+        // Running: never restarted here, even when its own code changed (that ends every
+        // terminal, an agent's turn included). The runner (TMUXEDO_HOLDER_RESTART=signal) ends
+        // it once the machine is idle, and launchd starts it again from the new copy.
         let new = Self.field(cmd.run(dest, ["version", "--json"]).1, "holderBuild")
         let running = Self.field(cmd.run(dest, ["holder-info", "--socket", Iso.holderSocket]).1, "build")
         if let new, let running, new != running {
-            try sh("/bin/launchctl", ["kickstart", "-k", "system/\(Iso.holderLabel)"], must: true)
-            note("restarted the terminal holder: its code changed (\(running) to \(new))")
+            note("kept the running terminal holder: its code changed (\(running) to \(new)); "
+                 + "the runner restarts it once no agent or chat turn is running")
         } else {
             note("kept the running terminal holder")
         }
@@ -339,6 +341,8 @@ final class HelperCore {
         env["TMUXEDO_RUNNER_SOCKET_GROUP"] = String(gid)
         env["TMUXEDO_LIVE_WINDOWS"] = "1"
         env["TMUXEDO_LIVE_DEVICES"] = "1"
+        // An outdated holder: the runner ends it once idle; the daemon's KeepAlive brings it back.
+        env["TMUXEDO_HOLDER_RESTART"] = "signal"
         return [
             "Label": Iso.runnerLabel,
             "ProgramArguments": [runner] + cfg.arguments,

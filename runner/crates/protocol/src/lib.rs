@@ -10,6 +10,7 @@ pub mod addon;
 pub mod chat;
 pub mod checkpoint;
 pub mod codec;
+pub mod drop;
 pub mod files;
 pub mod frames;
 pub mod fs;

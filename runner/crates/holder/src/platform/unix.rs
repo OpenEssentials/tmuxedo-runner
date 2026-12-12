@@ -156,6 +156,7 @@ pub fn open_private_append(path: &Path) -> io::Result<std::fs::File> {
 // ---- children: PTY panes and pipe children ----
 
 use super::{signal_name, ChildSpec, Control, Spawned};
+use crate::state::PaneFds;
 use crate::wire::ExitInfo;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::sync::Mutex;
@@ -187,11 +188,21 @@ impl Control for PtyControl {
     fn contains(&self, pid: u32) -> bool {
         in_session(self.pid, pid)
     }
+    fn handoff_fds(&self) -> PaneFds {
+        PaneFds {
+            master: self.master.lock().unwrap().as_raw_fd(),
+            ..Default::default()
+        }
+    }
 }
 
 /// A pipe child: its own session, so a signal reaches what it started too.
+/// Its stdin and stdout fds are noted (not owned: the writer and reader own
+/// them) for a hand-off.
 struct GroupControl {
     pid: u32,
+    stdin: Option<i32>,
+    stdout: Option<i32>,
 }
 
 impl Control for GroupControl {
@@ -203,6 +214,13 @@ impl Control for GroupControl {
     }
     fn contains(&self, pid: u32) -> bool {
         in_session(self.pid, pid)
+    }
+    fn handoff_fds(&self) -> PaneFds {
+        PaneFds {
+            master: None,
+            stdin: self.stdin,
+            stdout: self.stdout,
+        }
     }
 }
 
@@ -288,11 +306,12 @@ pub fn spawn_pipe(spec: &ChildSpec, stderr: Option<&Path>) -> io::Result<Spawned
     let pid = child.id();
     let reader = child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?;
     let writer = child.stdin.take().ok_or_else(|| io::Error::other("no stdin"))?;
+    let (stdin, stdout) = (Some(writer.as_raw_fd()), Some(reader.as_raw_fd()));
     Ok(Spawned {
         pid,
         reader: Box::new(reader),
         writer: Box::new(writer),
-        control: Box::new(GroupControl { pid }),
+        control: Box::new(GroupControl { pid, stdin, stdout }),
         wait: Box::new(move || match child.wait() {
             Ok(s) => ExitInfo {
                 code: s.code(),
@@ -303,5 +322,150 @@ pub fn spawn_pipe(spec: &ChildSpec, stderr: Option<&Path>) -> io::Result<Spawned
                 signal: None,
             },
         }),
+    })
+}
+
+// ---- hand-off (crate::state): fds a re-exec keeps, and children rebuilt from them ----
+
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+
+/// Whether `fd` is open in this process.
+pub fn fd_open(fd: RawFd) -> bool {
+    // SAFETY: F_GETFD only reads the fd's flags.
+    fd >= 0 && unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1
+}
+
+/// The process group `pid` is in, 0 if it has gone.
+pub fn process_group(pid: u32) -> u32 {
+    // SAFETY: getpgid only reads.
+    let g = unsafe { libc::getpgid(pid as libc::pid_t) };
+    if g > 0 {
+        g as u32
+    } else {
+        0
+    }
+}
+
+/// The listening socket's and the lock's fd numbers.
+pub fn handoff_fds(listener: &Listener, lock: &BindGuard) -> (RawFd, RawFd) {
+    (listener.as_raw_fd(), lock.as_raw_fd())
+}
+
+/// Take the inherited listening socket and lock back. The caller has
+/// checked both are open; from here on this process owns them.
+pub fn restore_listener(listener_fd: RawFd, lock_fd: RawFd) -> io::Result<(Listener, BindGuard)> {
+    if !fd_open(listener_fd) || !fd_open(lock_fd) {
+        return Err(io::Error::other("listener or lock fd is not open"));
+    }
+    // SAFETY: both fds were handed over by the old holder and nothing else owns them.
+    unsafe { Ok((Listener::from_raw_fd(listener_fd), std::fs::File::from_raw_fd(lock_fd))) }
+}
+
+/// A PTY master taken over from an earlier holder: resized with
+/// TIOCSWINSZ, its child signalled as a group.
+struct RestoredPty {
+    pid: u32,
+    master: OwnedFd,
+}
+
+impl Control for RestoredPty {
+    fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ reads a winsize from a valid pointer.
+        if unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    fn signal(&self, sig: i32) -> io::Result<()> {
+        signal_group(self.pid, sig)
+    }
+    fn contains(&self, pid: u32) -> bool {
+        in_session(self.pid, pid)
+    }
+    fn handoff_fds(&self) -> PaneFds {
+        PaneFds {
+            master: Some(self.master.as_raw_fd()),
+            ..Default::default()
+        }
+    }
+}
+
+fn take_fd(fd: Option<RawFd>, what: &str) -> io::Result<OwnedFd> {
+    match fd {
+        Some(fd) if fd_open(fd) => {
+            // SAFETY: an inherited fd named in the state; nothing else owns it.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+        Some(fd) => Err(io::Error::other(format!("{what} fd {fd} is not open"))),
+        None => Err(io::Error::other(format!("no {what} fd in the state"))),
+    }
+}
+
+/// Reap `pid` (a child of this process: a re-exec keeps the pid, so the
+/// children started before it are still ours).
+fn wait_pid(pid: u32) -> ExitInfo {
+    let mut status = 0;
+    loop {
+        // SAFETY: waitpid writes the status into a valid int.
+        let r = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        if r == pid as libc::pid_t {
+            break;
+        }
+        if r == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return ExitInfo {
+            code: None,
+            signal: None,
+        };
+    }
+    if libc::WIFEXITED(status) {
+        ExitInfo {
+            code: Some(libc::WEXITSTATUS(status)),
+            signal: None,
+        }
+    } else if libc::WIFSIGNALED(status) {
+        ExitInfo {
+            code: None,
+            signal: Some(signal_name(libc::WTERMSIG(status))),
+        }
+    } else {
+        ExitInfo {
+            code: None,
+            signal: None,
+        }
+    }
+}
+
+/// A running child rebuilt from the fds an earlier holder handed over: a
+/// terminal pane from its PTY master, a pipe child from its stdin and stdout.
+pub fn restore_child(pid: u32, fds: PaneFds, pipe: bool) -> io::Result<Spawned> {
+    let (reader, writer, control): (std::fs::File, std::fs::File, Box<dyn Control>) = if pipe {
+        let stdout = take_fd(fds.stdout, "stdout")?;
+        let stdin = take_fd(fds.stdin, "stdin")?;
+        let control = GroupControl {
+            pid,
+            stdin: Some(stdin.as_raw_fd()),
+            stdout: Some(stdout.as_raw_fd()),
+        };
+        (stdout.into(), stdin.into(), Box::new(control))
+    } else {
+        let master = take_fd(fds.master, "PTY master")?;
+        let reader = master.try_clone()?;
+        let writer = master.try_clone()?;
+        (reader.into(), writer.into(), Box::new(RestoredPty { pid, master }))
+    };
+    Ok(Spawned {
+        pid,
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        control,
+        wait: Box::new(move || wait_pid(pid)),
     })
 }

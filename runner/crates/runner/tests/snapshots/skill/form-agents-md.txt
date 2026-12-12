@@ -60,6 +60,15 @@ You can read and drive the other agent sessions on this machine, as the person c
 - Agents in terminals: `tmuxedo agent list`, `tmuxedo agent read <pane> --source recent-unwrapped` (the screen, long lines whole), `tmuxedo agent wait <pane>`, `tmuxedo agent prompt <pane> <text> --wait`. A full-screen agent's screen holds only what it shows now: `tmuxedo agent read <pane> --source transcript` gives its whole conversation from its own transcript, when its agent keeps one.
 - You cannot answer another session's approval or question, and you cannot turn on Auto-approve: those stay with the person. When a session waits on them (`chat wait` says `needs`), tell the person; do not type an answer into its terminal.
 
+## Keys handed to you for a few minutes
+
+The person may hand you a key (an API token) for a few minutes without you seeing it; you are told its NAME, never its value. Never print or store it.
+
+- Use it: `tmuxedo secret exec --drop NAME -- <program> <args>` starts the program with `NAME` in its environment only (a key given "once" works for one program start).
+- A program that wants a file (`--token-file`, a key file): when the person gave the key as a file too, `tmuxedo secret exec --drop NAME --file -- <program> --token-file @drop:NAME` puts a path that can be read once where `@drop:NAME` is (and in `NAME_FILE`). For a tool you cannot start that way, the key may also be at `$TMUXEDO_SECRETS_DIR/NAME`: each read is one use.
+- When it says the key expired or was used, ask the person for a new one; do not look for it elsewhere.
+- A note starting `[tmuxedo]` tells you when a key arrives: its name, how to use it and the time it has. `tmuxedo secret list` shows the keys handed to you and the time each has left.
+
 ## Limits
 
 - New panes open in `~/work`; keep your work in a project folder there.

@@ -128,6 +128,15 @@ export function fileRequestOf(item: Pick<NeedsYou, 'kind' | 'answerVia' | 'detai
   return { project: u.project, requestId: u.requestId };
 }
 
+/**
+ * The runner's memory warning (runner memory_warn.rs, docs/design/alerts.md R2):
+ * a machine-made `error` whose one answer, Not now (`dismiss`, requires `none`),
+ * still goes to the machine, which closes it; the push worker then mutes the
+ * `memory` incident until it clears.
+ */
+export const isMemoryWarning = (i: Pick<NeedsYou, 'id' | 'kind' | 'source' | 'answerVia'>): boolean =>
+  i.kind === 'error' && i.source === 'core' && i.answerVia === 'none' && i.id.startsWith('memory-');
+
 /** Who closed an item (`needs_resolved.by`). */
 export const RESOLVED_BY = ['remote', 'terminal', 'expired', 'agent', 'screen_changed', 'cancelled'] as const;
 export type ResolvedBy = (typeof RESOLVED_BY)[number];

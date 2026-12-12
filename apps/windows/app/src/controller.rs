@@ -448,7 +448,8 @@ fn runner_pipe(sh: &Shared) -> std::io::Result<RunnerPipe> {
 
 /// Full access: the holder's logon task, running from this build's own copy
 /// (holdertask). Done once per supervisor start; failures are logged and the
-/// runner still starts (it waits for a holder).
+/// runner still starts (it waits for a holder). An older build's holder keeps
+/// running: the runner restarts it once the machine is idle (Step::WaitIdle).
 fn ensure_holder(sh: &Shared) {
     let Some(lad) = local_app_data() else { return };
     let v: Option<Value> = runner_output(&["version", "--json"]).and_then(|s| serde_json::from_str(&s).ok());
@@ -488,6 +489,9 @@ fn ensure_holder(sh: &Shared) {
     match r {
         Ok(()) => {
             sh.log(&format!("holder task: {steps:?} for holder build {build}"));
+            if steps.iter().any(|s| matches!(s, holdertask::Step::WaitIdle(_))) {
+                sh.log("holder update waits for an idle machine: the runner restarts the holder once no agent or chat turn is running");
+            }
             tasks::remove_stale(&lad, &build);
         }
         Err(e) => sh.log(&format!("holder task: {e}")),
@@ -787,7 +791,10 @@ fn forget_account(sh: &Shared) {
 /// One run of the runner: the signer pipe, the launch, the output lines; returns the exit code.
 fn run_once(app: &AppHandle, sh: &Arc<Shared>, cred: &Credential, key: Arc<dyn MachineKey>) -> std::io::Result<u32> {
     let lookup = token_lookup(&cred.runner_token).unwrap_or_default().to_string();
-    let opts = sh.settings.lock().unwrap().runner_options();
+    let mut opts = sh.settings.lock().unwrap().runner_options();
+    // Full access: the holder is the `\tmuxedo\holder` task (ensure_holder),
+    // and an older build of it is restarted by the runner once idle.
+    opts.holder_task = true;
     let confirm = opts.confirm_timeout.and(sh.confirm.get().cloned());
     let pipe = signer_pipe()?;
     let env: Vec<(String, String)> = std::env::vars().collect();

@@ -61,6 +61,10 @@ pub enum Binding {
         #[serde(rename = "scriptId")]
         script_id: String,
     },
+    /// The OTLP relay's header secrets (docs/design/setup-profiles.md §8.3):
+    /// web derives it from the profile's `telemetry.headers`; only the relay
+    /// (purpose `telemetry`) gets the value, never an agent, pane or script.
+    Telemetry,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -121,6 +125,7 @@ impl Binding {
             // Which account's tasks, and that the task runs here, web decides.
             (Binding::Task { .. }, "task") => p.task_id.is_some(),
             (Binding::Script { script_id }, "script") => p.script_id.as_deref() == Some(script_id.as_str()),
+            (Binding::Telemetry, "telemetry") => true,
             _ => false,
         }
     }
@@ -206,6 +211,11 @@ pub struct Rt {
     /// Agent transcripts scanned so far, and the (transcript, name) hits reported.
     pub transcripts: super::guard::Transcripts,
     pub exposed: std::collections::HashSet<(String, String)>,
+    /// Secret drops held in memory (super::drop).
+    pub drops: super::drop::Drops,
+    /// Where a drop's FIFO writer asks whether an open is a use (the daemon loop).
+    #[cfg(unix)]
+    pub fifo_uses: Option<tokio::sync::mpsc::UnboundedSender<super::drop_fifo::FifoUse>>,
 }
 
 impl Rt {
@@ -487,7 +497,10 @@ impl Daemon {
         // task) and never kept in the shared cache: the task holds its own copy.
         // So is a setup script's secret: it lives in that script's env only,
         // never in the cache (nor its sealed offline copy on disk).
-        let keep = !(purpose.kind == "ssh" && purpose.task_id.is_some()) && purpose.kind != "script";
+        // The relay's header secrets too: the relay holds its own copy, in memory only.
+        let keep = !(purpose.kind == "ssh" && purpose.task_id.is_some())
+            && purpose.kind != "script"
+            && purpose.kind != "telemetry";
         if keep {
             if let Some(v) = self.delivery.cached(&names) {
                 return w(self, Ok(v));
@@ -695,6 +708,9 @@ impl Daemon {
 
     /// `secret exec` / the MCP wrapper (secrets/exec.rs).
     pub(crate) fn on_exec_ask(&mut self, a: super::exec::ExecAsk) {
+        if !a.drops.is_empty() {
+            return self.drop_exec(a);
+        }
         let Some(pane) = self.pane_of_pid(a.pid) else {
             let _ = a.reply.send(Err((
                 "forbidden".into(),
@@ -733,6 +749,17 @@ impl Daemon {
         let pane = peer.and_then(|p| self.pane_of_pid(p));
         match method {
             "secret.list" => {
+                // Read strictly: a field this runner does not know is refused, never ignored.
+                if let Some(k) = params.as_object().and_then(|o| o.keys().next()) {
+                    let e = err("unknown_field", format!("unknown field: {k}"));
+                    return crate::api::respond(reply, Err(e), self);
+                }
+                let at = match (&pane, peer) {
+                    (Some(p), _) => Some(tmuxedo_protocol::drop::Target::Pane(p.clone())),
+                    (None, Some(pid)) => self.chat_of_pid(pid).map(tmuxedo_protocol::drop::Target::Chat),
+                    (None, None) => None,
+                };
+                let drops = self.drop_rows(at.as_ref());
                 let names: Vec<Value> = self
                     .delivery
                     .policy
@@ -740,7 +767,7 @@ impl Daemon {
                     .iter()
                     .map(|(n, b)| json!({"name": n, "uses": b.iter().map(binding_label).collect::<Vec<_>>()}))
                     .collect();
-                crate::api::respond(reply, Ok(json!({"secrets": names})), self);
+                crate::api::respond(reply, Ok(json!({"secrets": names, "drops": drops})), self);
             }
             "secret.git_credential" | "secret.agent_env" => {
                 // (env name, secret name) pairs a setup profile asks for.
@@ -840,16 +867,36 @@ impl Daemon {
 
 impl Daemon {
     /// The hook guard: a denial for `command`, or None. Only while the
-    /// machine has secrets, and not for a plugin the user turned it off for.
+    /// machine has secrets or this pane (chat) holds a live drop, and not for
+    /// a plugin the user turned it off for.
     pub(crate) fn secret_guard(&mut self, plugin: &str, pane_id: &str, command: &str) -> Option<Value> {
         let p = &self.delivery.policy;
-        if p.names.is_empty() || p.guard_off.iter().any(|x| x == plugin) {
+        if p.guard_off.iter().any(|x| x == plugin) {
             return None;
         }
         let names: Vec<String> = p.names.keys().cloned().collect();
-        let why = super::guard::check(command, &names)?;
+        // The drops given to this pane or chat (names only; secret-drop.md, item `guard`).
+        let mut drops: Vec<String> = self
+            .delivery
+            .drops
+            .list()
+            .filter(|(_, h)| h.policy.target.id() == pane_id)
+            .map(|(_, h)| h.policy.name.clone())
+            .collect();
+        drops.dedup();
+        if names.is_empty() && drops.is_empty() {
+            return None;
+        }
+        let all: Vec<String> = names.iter().chain(drops.iter()).cloned().collect();
+        let why = super::guard::check(command, &all).or_else(|| {
+            if drops.is_empty() {
+                return None;
+            }
+            let dir = self.opts.state_dir.join("drops").display().to_string();
+            super::guard::check_drop_file(command, &[dir])
+        })?;
         crate::log!("secret guard: denied a {plugin} command in {pane_id} ({why})");
-        Some(super::guard::deny_reply(&why, &names))
+        Some(super::guard::deny_reply_with(&why, &names, &drops))
     }
 
     /// PostToolUse: the tool's output with every known secret masked, as the
@@ -894,10 +941,15 @@ impl Daemon {
     }
 
     /// Generated launch files follow the policy: the guard's PreToolUse hook
-    /// while the machine has secrets, and the agent-env line in a plugin's
-    /// shim while a secret is bound to that agent.
+    /// while the machine has secrets or the runner takes drops, and the
+    /// agent-env line in a plugin's shim while a secret is bound to that agent.
+    ///
+    /// Drops keep the hook registered even with no live drop: a key is given
+    /// to an agent that is already running, and a running agent does not
+    /// pick up a hook added to its settings later. The hook answers nothing
+    /// (`secret_guard` is None) until the pane holds a drop.
     pub(crate) fn secrets_patch_launch(&mut self) {
-        let guard = !self.delivery.policy.names.is_empty();
+        let guard = !self.delivery.policy.names.is_empty() || guards_drops();
         let dir = self.opts.state_dir.clone();
         let exe = self.opts.hook_exe.clone();
         let mut changed = vec![];
@@ -940,6 +992,12 @@ impl Daemon {
     }
 }
 
+/// Whether the guard covers drops: what this runner says in its hello
+/// (`secret_drop_guard`), so the hook and the capability never disagree.
+pub fn guards_drops() -> bool {
+    crate::daemon::RUNNER_FEATURES.contains(&tmuxedo_protocol::drop::FEATURE_SECRET_DROP_GUARD)
+}
+
 pub fn binding_label(b: &Binding) -> String {
     match b {
         Binding::Exec { programs } => format!("secret exec: {}", programs.join(", ")),
@@ -949,6 +1007,7 @@ pub fn binding_label(b: &Binding) -> String {
         Binding::Pane => "pane env".into(),
         Binding::Task { .. } => "service account tasks".into(),
         Binding::Script { script_id } => format!("setup script {script_id}"),
+        Binding::Telemetry => "the OTLP relay's headers".to_string(),
     }
 }
 

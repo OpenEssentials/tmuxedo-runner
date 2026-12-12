@@ -22,7 +22,8 @@
 //! written anywhere, and go only into that script's process env; its output
 //! is masked before it is kept.
 //!
-//! Not here yet: the telemetry relay (its item).
+//! Telemetry (§10): the `telemetry` block configures the OTLP relay
+//! (crate::usage::relay_daemon), one step `telemetry` after managed settings.
 //! Script output is kept, masked, in `<state>/profile/logs/<id>.log` and sent
 //! as `profile_log` frames; drift checks and `profile.apply` live in
 //! crate::profile_status.
@@ -48,7 +49,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// How long a script waits for its secrets (web answers in 20 s or the request times out).
 const SECRET_WAIT: Duration = Duration::from_secs(30);
 
-fn no_secret(name: &str) -> String {
+pub(crate) fn no_secret(name: &str) -> String {
     format!("no secret named {name} reaches this machine (Settings → Secrets)")
 }
 
@@ -567,7 +568,10 @@ impl crate::daemon::Daemon {
         } else {
             vec![]
         };
-        let f = tmuxedo_protocol::profiles::status_frame_drift(hash, state, steps, &drift, crate::util::now_ms());
+        let mut f = tmuxedo_protocol::profiles::status_frame_drift(hash, state, steps, &drift, crate::util::now_ms());
+        if let Some(t) = self.telemetry_status() {
+            f["telemetry"] = t;
+        }
         self.profile.last_status = Some(f.clone());
         if self.gateway_ready() {
             self.send_msg(tokio_tungstenite::tungstenite::Message::Text(f.to_string().into()))
@@ -626,6 +630,11 @@ impl crate::daemon::Daemon {
         steps.extend(crate::managed::apply(&self.opts.state_dir, &p, |cli| {
             crate::managed::enforced(&self.opts.state_dir, cli)
         }));
+
+        // 2c. Telemetry: the OTLP relay's collector and headers.
+        if let Some(step) = self.telemetry_step(&p) {
+            steps.push(step);
+        }
 
         // 3. Scripts, in document order, off the loop.
         let mut jobs = vec![];
@@ -778,6 +787,7 @@ impl crate::daemon::Daemon {
 
     /// The secrets policy changed: a script skipped for its secrets may run now.
     pub(crate) async fn profile_secrets_changed(&mut self) {
+        self.telemetry_policy_changed();
         if let Some(start) = self.profile.secret_retry.take() {
             log!("profile: secrets policy changed; passing again for skipped scripts");
             self.profile_pass(start, false).await;

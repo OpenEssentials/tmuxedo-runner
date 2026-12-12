@@ -798,13 +798,14 @@ conformance! {
         assert_eq!(h.fails("chat.start", json!({})).await["code"], "chat_login_not_allowed");
         assert_eq!(h.fails("chat.start", json!({"mode": "yolo"})).await["code"], "invalid_mode");
         assert_eq!(h.fails("chat.start", json!({"agent": "nope"})).await["code"], "unknown_agent_kind");
-        // proof:chat-start-env/cse-proto — `env` is checked by the protocol's rules and, until the
-        // runner sets it (and says `chat_env`), refused: a chat never starts without the env it was given.
+        // proof:chat-start-env/cse-proto — `env` is checked by the protocol's rules; a valid env
+        // is accepted (the runner says `chat_env`) and the request goes on to the login check,
+        // never echoing the env's values.
         let e = h.fails("chat.start", json!({"env": {"PATH": "/x"}})).await;
         assert_eq!((e["code"].as_str(), e["message"].as_str().map(|m| m.contains("PATH"))), (Some("env_name_refused"), Some(true)));
         assert_eq!(h.fails("chat.start", json!({"env": ["A"]})).await["code"], "invalid_env");
         let e = h.fails("chat.start", json!({"env": {"X_PROBE": "sk-planted"}})).await;
-        assert_eq!(e["code"], "feature_missing");
+        assert_eq!(e["code"], "chat_login_not_allowed");
         assert!(!e.to_string().contains("sk-planted"));
         // No env is no env.
         assert_eq!(h.fails("chat.start", json!({"env": {}})).await["code"], "chat_login_not_allowed");

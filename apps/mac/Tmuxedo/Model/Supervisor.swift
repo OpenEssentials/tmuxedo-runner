@@ -37,6 +37,10 @@ struct LaunchSpec: Equatable {
             "TMUXEDO_LIVE_WINDOWS": "1",
             // Devices: booted iOS Simulators (simctl) and Android emulators/phones (adb) when installed.
             "TMUXEDO_LIVE_DEVICES": "1",
+            // A holder older than this build: the runner ends it once nobody is using the Mac
+            // (no agent or chat turn running); launchd's KeepAlive starts it again from this
+            // bundle (a profile's runner starts its own). HolderPolicy.updateWhenIdle.
+            "TMUXEDO_HOLDER_RESTART": "signal",
         ]
         if let user = ProcessInfo.processInfo.environment["USER"] { env["USER"] = user }
         if let shell = ProcessInfo.processInfo.environment["SHELL"] { env["SHELL"] = shell }

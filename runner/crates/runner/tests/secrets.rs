@@ -10,6 +10,8 @@ mod common;
 
 #[path = "secrets/delivery.rs"]
 mod delivery;
+#[path = "secrets/drop.rs"]
+mod drop;
 #[path = "secrets/fixtures.rs"]
 mod fixtures;
 #[path = "secrets/guard.rs"]

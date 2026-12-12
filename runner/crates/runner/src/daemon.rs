@@ -96,6 +96,12 @@ pub struct RunOptions {
     pub probe: crate::reprobe::Timing,
     /// First self-update check after start (then every 6 h).
     pub update_after: Duration,
+    /// Restart a holder older than this build once nobody used the machine
+    /// for this long (crate::holder_update). None = never: no service
+    /// would bring the holder back, or the Mac app manages it.
+    pub holder_idle_restart: Option<Duration>,
+    /// Who brings the holder back after that restart.
+    pub holder_restart: crate::holder_update::Restart,
     /// Outbound bytes allowed to wait beyond the queue before the gateway
     /// connection is treated as stalled and reset.
     pub gw_overflow_max: usize,
@@ -193,6 +199,8 @@ impl RunOptions {
             claude_auth: None,
             probe: crate::reprobe::Timing::default(),
             update_after: Duration::from_secs(60),
+            holder_idle_restart: None,
+            holder_restart: crate::holder_update::Restart::Service,
             gw_overflow_max: GW_OVERFLOW_MAX,
             gw_stall: GW_STALL,
             prompt_hold: PROMPT_HOLD,
@@ -457,6 +465,10 @@ pub struct Daemon {
     pub(crate) usage_lazy_saved: BTreeMap<String, crate::usage::lazy::Saved>,
     /// Tokens and cost from agents' telemetry (crate::usage::otlp_daemon).
     pub(crate) otlp: crate::usage::otlp_daemon::Metered,
+    /// The token-less OTLP relay (None: the receiver is off on this machine).
+    pub(crate) otlp_relay: Option<crate::usage::relay::Relay>,
+    /// The relay's header secrets: what they are for and when they were last fetched.
+    pub(crate) telemetry: crate::usage::relay_daemon::Telemetry,
     pub(crate) usage_lazy_shown: Vec<(String, usize)>,
     /// Loopback OAuth callbacks seen in `open_url`s, for `login_callback`.
     login_relay: crate::login_relay::Relay,
@@ -500,6 +512,11 @@ pub struct Daemon {
     preview_panes: Vec<(String, u32)>,
     /// The pane folders last handed to it (`place`).
     preview_places: HashMap<String, String>,
+    /// A holder older than this runner's build, restarted once the machine is idle (crate::holder_update).
+    holder_update: crate::holder_update::HolderUpdate,
+    holder_restart: crate::holder_update::Restart,
+    /// The last time a person typed into a pane or a chat (crate::holder_update).
+    pub(crate) last_used: Instant,
 }
 
 /// Per glanced pane: when to look next, what was seen, what was sent.
@@ -602,6 +619,8 @@ pub const RUNNER_FEATURES: &[&str] = &[
     tmuxedo_protocol::frames::FEATURE_NAMES,
     // Setup profiles (docs/design/setup-profiles.md §7): `profile` in, `profile_status` out.
     tmuxedo_protocol::profiles::FEATURE,
+    // The token-less OTLP relay (§10): telemetry forwarded with the profile's headers.
+    tmuxedo_protocol::profiles::FEATURE_OTLP_RELAY,
     tmuxedo_protocol::chat::FEATURE_CHAT,
     // A chat's own env (plan chat-start-env): dropped from the hello when the holder
     // cannot keep it (an older holder scrubs CLAUDE_CODE_* from a child's env).
@@ -631,6 +650,16 @@ pub const RUNNER_FEATURES: &[&str] = &[
     tmuxedo_protocol::frames::FEATURE_TAB_RENAME_SYNC,
     // Refit (plan mobile-terminal-recover, force-refit): `resize {force: true}` redraws an unchanged size.
     tmuxedo_protocol::frames::FEATURE_REFIT,
+    // Secret drop (plan secret-drop): `secret.drop` / `drop` in, used by `secret exec --drop`.
+    tmuxedo_protocol::drop::FEATURE_SECRET_DROP,
+    // The pipe (`secret exec --drop NAME --file`) and FIFO (`$TMUXEDO_SECRETS_DIR/NAME`)
+    // forms: Linux and macOS; dropped from the hello on Windows, which refuses `file` drops.
+    tmuxedo_protocol::drop::FEATURE_SECRET_DROP_FILE,
+    // The hook guard covers drops (plan secret-drop, item `guard`): env dumps, `$NAME`, drop-file reads.
+    tmuxedo_protocol::drop::FEATURE_SECRET_DROP_GUARD,
+    // The agent is told about a key handed to it (a note in the pane or chat), and
+    // `secret list` shows drops with the time left (plan secret-drop, item `tell`).
+    tmuxedo_protocol::drop::FEATURE_SECRET_DROP_NOTE,
 ];
 
 pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
@@ -698,6 +727,10 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
             "holder {} cannot keep a chat's own env: chat_env is off until it restarts",
             holder.version
         );
+    }
+    #[cfg(windows)]
+    if let Some(f) = info.features.as_mut() {
+        f.retain(|x| x != tmuxedo_protocol::drop::FEATURE_SECRET_DROP_FILE);
     }
     // Live previews: ports in sessions, on Linux and macOS unless turned off.
     let preview = opts
@@ -861,9 +894,12 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         None
     };
     let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+    // The token-less relay behind the receiver (crate::usage::relay): off until a profile has telemetry.
+    let otlp_relay = otlp_bound.as_ref().map(|_| crate::usage::relay::Relay::start());
     if let Some(b) = otlp_bound {
         let tx = internal_tx.clone();
-        if let Err(e) = crate::usage::otlp::serve(b, move |points| {
+        let relay = otlp_relay.clone().unwrap_or_default();
+        if let Err(e) = crate::usage::otlp::serve(b, relay, move |points| {
             let _ = tx.send(Internal::Otlp(points));
         }) {
             log!("otlp: the receiver can't serve: {e}");
@@ -960,6 +996,9 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
     let workflows = crate::workflow::engine::Workflows::load(&opts.state_dir);
     let live = crate::live::LiveManager::new(opts.live.clone());
     let usage_lazy_saved = crate::usage::lazy::load(&opts.state_dir);
+    let holder_restart = opts.holder_restart;
+    let holder_update =
+        crate::holder_update::HolderUpdate::new(holder.build.clone(), tmuxedo_holder::BUILD, opts.holder_idle_restart);
     let mut d = Daemon {
         addon_report: None,
         addon_events: Default::default(),
@@ -1010,6 +1049,9 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         prt: crate::plugin_rt::PluginRt::default(),
         reprobe,
         last_detect: Instant::now(),
+        holder_update,
+        holder_restart,
+        last_used: Instant::now(),
         glances: BTreeMap::new(),
         glance_hz: tmuxedo_protocol::frames::GLANCE_HZ_DEFAULT,
         glance_rev: HashMap::new(),
@@ -1021,6 +1063,8 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         usage_lazy: BTreeMap::new(),
         usage_lazy_saved,
         otlp: Default::default(),
+        otlp_relay,
+        telemetry: Default::default(),
         usage_lazy_shown: vec![],
         login_relay: crate::login_relay::Relay::default(),
         confirm,
@@ -1046,6 +1090,11 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         preview_places: HashMap::new(),
     };
     d.init_plugin_auth();
+    // The guard's hook is in the generated settings before any agent starts:
+    // a drop can arrive for an agent already running (secret-drop item `guard`).
+    if d.shim_dir.is_some() {
+        d.secrets_patch_launch();
+    }
     d.persist();
     d.adopt_panes().await?;
     d.usage_lazy_restored();
@@ -1106,6 +1155,14 @@ impl Daemon {
             env.insert(format!("{p}_TAB_ID"), tab.clone());
             env.insert(format!("{p}_SOCKET_PATH"), sock.clone());
         }
+        // Where a key handed to this pane as a file is (secrets/drop_fifo.rs, §9.3).
+        #[cfg(unix)]
+        env.insert(
+            "TMUXEDO_SECRETS_DIR".into(),
+            crate::secrets::drop_fifo::dir_for(&self.opts.state_dir, pane_id)
+                .display()
+                .to_string(),
+        );
         // Where the shell wrappers are (launch_config::exec_wrapped_shell).
         env.insert(
             "TMUXEDO_SHELL_DIR".into(),
@@ -1936,6 +1993,16 @@ impl Daemon {
                 exec_sock.display()
             );
         }
+        // A dropped key's FIFO asks here whether an open is a use (secrets/drop_fifo.rs).
+        #[cfg(unix)]
+        let (fifo_tx, mut fifo_rx) = mpsc::unbounded_channel::<crate::secrets::drop_fifo::FifoUse>();
+        #[cfg(unix)]
+        {
+            crate::secrets::drop_fifo::clear(&self.opts.state_dir);
+            self.delivery.fifo_uses = Some(fifo_tx);
+        }
+        #[cfg(not(unix))]
+        let (_fifo_tx, mut fifo_rx) = mpsc::unbounded_channel::<std::convert::Infallible>();
         let (ssh_tx, mut ssh_rx) = mpsc::unbounded_channel::<crate::secrets::ssh::Ask>();
         let ssh_sock = crate::secrets::ssh::socket_path(&self.opts.runner_socket);
         if let Err(e) = crate::secrets::ssh::serve(&ssh_sock, ssh_tx) {
@@ -1976,6 +2043,12 @@ impl Daemon {
                 Some(req) = local_rx.recv() => self.on_local(req).await,
                 Some(m) = internal_rx.recv() => self.on_internal(m).await,
                 Some(a) = exec_rx.recv() => self.on_exec_ask(a),
+                Some(u) = fifo_rx.recv() => {
+                    #[cfg(unix)]
+                    self.on_fifo_use(u);
+                    #[cfg(not(unix))]
+                    drop(u);
+                }
                 Some(a) = ssh_rx.recv() => {
                     self.on_ssh_ask(a);
                     if std::mem::take(&mut self.ssh_flush) {
@@ -2719,7 +2792,22 @@ impl Daemon {
             GatewayFrame::EventsAck { up_to } => self.outbox.ack(up_to),
             GatewayFrame::SecretRes { id, result, error } => self.on_secret_res(id, result, error),
             GatewayFrame::AwayRes { id, result, error } => self.on_away_res(id, result, error),
-            GatewayFrame::Secrets { mask, policy, revoked } => self.on_secrets_frame(mask, policy, revoked),
+            GatewayFrame::Secrets {
+                mask,
+                policy,
+                revoked,
+                drop_masks,
+            } => {
+                self.on_secrets_frame(mask, policy, revoked);
+                if let Some(m) = drop_masks {
+                    self.on_drop_masks(m);
+                }
+            }
+            GatewayFrame::Drop(obj) => {
+                self.on_drop_frame(obj);
+                self.drops_tell().await;
+            }
+            GatewayFrame::DropRevoke(obj) => self.on_drop_revoke(obj),
             GatewayFrame::Profile { fields } => self.on_profile_frame(fields).await,
             GatewayFrame::Config {
                 claude,
@@ -2998,6 +3086,7 @@ impl Daemon {
     async fn do_control(&mut self, w: ControlWork) {
         match w {
             ControlWork::Input { pane_id, bytes } => {
+                self.last_used = Instant::now();
                 self.usage_lazy_wake(&pane_id);
                 self.release_on_input(&pane_id);
                 self.task_typed(&pane_id);
@@ -3568,6 +3657,50 @@ impl Daemon {
         self.awake.update(working, low, Instant::now());
     }
 
+    /// A holder older than this runner's build: restart it once nothing is
+    /// in flight (crate::holder_update); until then say why it waits.
+    fn holder_update_tick(&mut self) {
+        let agents_busy = self
+            .panes
+            .values()
+            .filter(|rt| {
+                rt.alive
+                    && rt.track.kind().is_some()
+                    && matches!(rt.track.effective, AgentStatus::Working | AgentStatus::Blocked)
+            })
+            .count();
+        let chats_busy = self
+            .chats
+            .sessions
+            .values()
+            .filter(|s| s.meta.turn.is_some() || matches!(s.meta.status.as_str(), "working" | "needs_you"))
+            .count();
+        let a = crate::holder_update::Activity {
+            agents_busy,
+            chats_busy,
+            last_used: self.last_used,
+        };
+        match self.holder_update.step(&a, Instant::now()) {
+            crate::holder_update::Step::None => {}
+            crate::holder_update::Step::Wait(why) => log!("{why}"),
+            crate::holder_update::Step::Restart { from, to } => {
+                log!("holder update: machine idle, restarting the holder ({from} to {to}); agents resume");
+                self.persist();
+                let pid = self.holder.pid;
+                let r = match self.holder_restart {
+                    crate::holder_update::Restart::Service => crate::service::restart_holder(Some(pid)),
+                    crate::holder_update::Restart::Signal => crate::service::end_app_holder(pid),
+                    crate::holder_update::Restart::Task => {
+                        crate::service::restart_holder_task(pid, tmuxedo_holder::BUILD)
+                    }
+                };
+                if let Err(e) = r {
+                    log!("holder update: restart failed: {e}");
+                }
+            }
+        }
+    }
+
     /// `config.keepAwake`: the owner's setting, kept in config.json.
     fn set_keep_awake(&mut self, on: bool) {
         let want = (!on).then_some(false);
@@ -3587,6 +3720,8 @@ impl Daemon {
         self.task_tick().await;
         self.workflow_tick().await;
         self.secrets_tick();
+        self.drops_tick();
+        self.drops_tell().await;
         self.away_tick();
         self.ssh_tick();
         self.files_tick();
@@ -3605,9 +3740,11 @@ impl Daemon {
         self.auth_changed(c).await;
         self.plugin_slow_tick().await;
         self.profile_drift_tick().await;
+        self.telemetry_tick().await;
         self.reprobe_tick().await;
         self.devices_tick().await;
         self.awake_tick();
+        self.holder_update_tick();
         self.sessions_sync().await;
         let moved = self
             .state
@@ -3996,6 +4133,8 @@ impl Daemon {
             if let Err(e) = self.plugins.write_settings(&self.opts.state_dir) {
                 log!("config: usage settings: {e}");
             }
+            // Rewritten settings lose the guard's hook: put it back.
+            self.secrets_patch_launch();
         }
     }
 

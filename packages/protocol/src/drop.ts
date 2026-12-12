@@ -20,8 +20,30 @@ import { fromB64url, isSealKey, sealTo, toB64url } from './seal.js';
 
 /** Runner hello feature and web `/api/v1/methods` feature: drops in exec mode (§6). */
 export const SECRET_DROP_FEATURE = 'secret_drop';
+/** Runner hello feature: the agent's hook guard covers drops (`env`, `$NAME`, drop-file reads; item `guard`). */
+export const SECRET_DROP_GUARD_FEATURE = 'secret_drop_guard';
 /** Runner hello feature and web feature: the pipe and FIFO file forms (§9.6). */
 export const SECRET_DROP_FILE_FEATURE = 'secret_drop_file';
+
+/**
+ * The runner method web gives a drop with (`machine.call` through the gateway, which sends it only to a
+ * runner listing `secret_drop`). Params: `DropCallParams`; the answer is the ack (`{expiresAt?}`) or an
+ * error (`no_key`, `open_failed`, `target_gone`, `policy_mismatch`, `unknown_field`). Not callable through
+ * the public `/call` route.
+ */
+export const DROP_METHOD = 'secret.drop';
+
+/** What web sends the runner: the clear policy (checked against the sealed copy, §9.5) and the sealed drop. */
+export interface DropCallParams {
+  id: string;
+  name: string;
+  target: { pane: string } | { chat: string };
+  uses: DropUses;
+  ttl_s: number;
+  modes: DropMode[];
+  programs: string[];
+  sealed: string;
+}
 
 /** Drop names: an env var name, `[A-Z_][A-Z0-9_]{0,63}`. */
 export const DROP_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
@@ -49,6 +71,18 @@ export interface DropPolicy {
   modes: DropMode[];
   programs: string[];
 }
+
+/**
+ * Gateway → runner (docs/protocol.md "Secret drop"): the drop request's clear policy and the sealed drop.
+ * The runner reads it strictly: a field it does not know is `drop_ack {error: {code: 'unknown_field', field}}`.
+ */
+export interface DropFrame { t: 'drop'; id: string; name: string; target: DropTarget; ttlSec: number; uses: DropUses; modes: DropMode[]; programs: string[]; sealed: string }
+/** Gateway → runner: end a drop now ("Revoke now"); answered with `drop_ended {reason: 'revoked'}`. */
+export interface DropRevokeFrame { t: 'drop_revoke'; id: string }
+/** Why a drop ended (`drop_ended.reason`). */
+export const DROP_END_REASONS = ['expired', 'used', 'revoked', 'target_gone', 'replaced'] as const;
+/** The `drop_ack` error codes a runner sends. */
+export const DROP_ACK_ERRORS = ['unknown_field', 'bad_request', 'no_key', 'open_failed', 'policy_mismatch', 'feature_missing', 'target_gone', 'id_taken', 'no_drop'] as const;
 
 export const dropContext = (machineId: string, id: string) => `${machineId}|drop:${id}`;
 export const dropMaskContext = (machineId: string, id: string) => `${machineId}|mask:drop:${id}`;

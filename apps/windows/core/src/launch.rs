@@ -32,6 +32,10 @@ pub struct RunnerOptions {
     pub allow_user: Option<String>,
     /// Confirm on this PC before remote control: the question's timeout in seconds.
     pub confirm_timeout: Option<u64>,
+    /// The holder is this user's `\tmuxedo\holder` task (full access): the
+    /// runner restarts an older holder build through it once the machine is
+    /// idle (`TMUXEDO_HOLDER_RESTART=task`, holdertask).
+    pub holder_task: bool,
 }
 
 /// An account id as the server issues them (letters, digits, `-`, `_`).
@@ -108,6 +112,9 @@ pub fn runner_spec(
     // Window share (live-view.md §4), as the Mac app does: the runner lists
     // this desktop's windows; nobody watches without the owner's open.
     env.push(("TMUXEDO_LIVE_WINDOWS".into(), "1".into()));
+    if opts.holder_task {
+        env.push(("TMUXEDO_HOLDER_RESTART".into(), "task".into()));
+    }
     if let Some(h) = signer_handle {
         env.push(("TMUXEDO_SIGNER_HANDLE".into(), h.to_string()));
     }
@@ -286,6 +293,7 @@ mod tests {
                 observe_only: true,
                 allow_user: Some("user_1".into()),
                 confirm_timeout: Some(999),
+                holder_task: true,
             },
             &parent,
         );
@@ -310,6 +318,12 @@ mod tests {
         assert_eq!(get("TMUXEDO_RUNNER_TOKEN"), Some("tmr.LkUp.secret"));
         assert_eq!(get("TMUXEDO_SERVER"), Some("https://tmuxedo.dev"));
         assert_eq!(get("TMUXEDO_LIVE_WINDOWS"), Some("1"));
+        // proof:tmuxedo-runner-releases/holder-idle-restart-apps
+        assert_eq!(
+            get("TMUXEDO_HOLDER_RESTART"),
+            Some("task"),
+            "the runner restarts an old holder when idle"
+        );
         assert_eq!(get("Path"), Some(r"C:\Windows\System32"));
         assert_eq!(
             get("AWS_SECRET_ACCESS_KEY"),
@@ -317,7 +331,10 @@ mod tests {
             "only the pass-through list reaches the runner"
         );
         let none = runner_spec(PathBuf::from("r.exe"), "s", "t", None, &RunnerOptions::default(), &[]);
-        assert!(!none.env.iter().any(|(k, _)| k == "TMUXEDO_SIGNER_HANDLE"));
+        assert!(!none
+            .env
+            .iter()
+            .any(|(k, _)| k == "TMUXEDO_SIGNER_HANDLE" || k == "TMUXEDO_HOLDER_RESTART"));
         assert_eq!(none.args, ["run", "--managed", "--no-start-holder"]);
         let odd = RunnerOptions {
             allow_user: Some("--server=evil".into()),

@@ -25,6 +25,7 @@ pub mod login_callback;
 pub mod plugin;
 pub mod preview;
 pub mod secret;
+pub mod secret_drop;
 pub mod share;
 pub mod team;
 pub mod tui;
@@ -61,7 +62,7 @@ pub fn load_cli_config() -> Result<CliConfig, String> {
 }
 
 pub(crate) fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    crate::tls::agent_builder()
         .timeout(Duration::from_secs(30))
         .user_agent(&format!("tmuxedo-cli/{}", crate::VERSION))
         .build()
@@ -674,6 +675,8 @@ const HELP: &str = "tmuxedo — terminals on your machines, from anywhere (CLI: 
   tmuxedo widget [usage|machine|agents|needs]   a live dashboard for this pane (q quits)
   tmuxedo secret list                              secrets this machine may use (names only)
   tmuxedo secret exec NAME… -- cmd …               run an allowed program with secrets in its env
+  tmuxedo secret drop NAME --to <pane|chat:ID> [--ttl 5m] < key
+                                                   give a key (stdin) to one pane or chat for a few minutes, sealed here
   tmuxedo version
 ";
 

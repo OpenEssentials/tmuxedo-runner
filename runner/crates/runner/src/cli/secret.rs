@@ -6,6 +6,11 @@
 //!   values in its environment (the runner starts it; secrets/exec.rs).
 //! - `tmuxedo secret exec --mcp <plugin>/<server> NAME… -- cmd …` — the same
 //!   for an MCP server a plugin's generated config starts.
+//! - `tmuxedo secret exec --drop NAME [--drop NAME2…] -- cmd …` — the same
+//!   with a key handed to this pane or chat for a few minutes instead of a
+//!   vault secret (docs/design/secret-drop.md §9.2, secrets/drop.rs).
+//! - `tmuxedo secret drop NAME --to <pane|chat:ID> [--ttl 5m]` — give a key read
+//!   from stdin to one pane or chat for a few minutes (cli/secret_drop.rs).
 //! - `tmuxedo secret git-credential get` — git's credential helper protocol
 //!   (the runner sets `credential.helper` in panes when a secret is bound to
 //!   git hosts).
@@ -23,6 +28,7 @@ pub fn run(args: &[String]) -> i32 {
     let res = match args.first().map(String::as_str) {
         Some("list") => list(),
         Some("exec") => return exec(&args[1..]),
+        Some("drop") => return super::secret_drop::run(&args[1..]),
         Some("git-credential") => git_credential(args.get(1).map(String::as_str).unwrap_or("")),
         // `--json`: an object of variable → value, for the Windows shim (no `eval` there).
         Some("agent-env") => {
@@ -33,7 +39,7 @@ pub fn run(args: &[String]) -> i32 {
             let (json, rest) = json_flag(&args[1..]);
             addon_env(rest, json)
         }
-        _ => Err("secret list | exec NAME… -- cmd | git-credential get | agent-env <plugin> | addon-env <file>".into()),
+        _ => Err("secret list | exec NAME… -- cmd | exec --drop NAME -- cmd | drop NAME --to <pane|chat:ID> [--ttl 5m] < key | git-credential get | agent-env <plugin> | addon-env <file>".into()),
     };
     match res {
         Ok(()) => 0,
@@ -69,11 +75,51 @@ fn result(v: Value) -> Result<Value, String> {
     }
 }
 
+/// `secret list`'s lines for the keys handed to this pane or chat (drops),
+/// with the time each has left. Never a value: the runner sends none.
+pub fn drop_lines(drops: &[Value]) -> Vec<String> {
+    if drops.is_empty() {
+        return vec![];
+    }
+    let mut out = vec!["Keys handed to you (use: tmuxedo secret exec --drop NAME -- <program> <args>):".to_string()];
+    for d in drops {
+        let left = crate::secrets::drop_note::left(std::time::Duration::from_secs(d["leftS"].as_u64().unwrap_or(0)));
+        let uses = match d["uses"].as_str() {
+            Some("once") => "once".to_string(),
+            _ => format!("until expiry, used {}", d["used"].as_u64().unwrap_or(0)),
+        };
+        let progs: Vec<&str> = d["programs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let progs = if progs.is_empty() {
+            "any program".to_string()
+        } else {
+            progs.join(", ")
+        };
+        out.push(format!(
+            "  {:<24} {left} left, {uses}, {progs}, {} {}",
+            d["name"].as_str().unwrap_or("?"),
+            d["target"]["kind"].as_str().unwrap_or("?"),
+            d["target"]["id"].as_str().unwrap_or("?"),
+        ));
+    }
+    out
+}
+
 fn list() -> Result<(), String> {
     let r = result(call_local("secret.list", json!({}))?)?;
     let rows = r["secrets"].as_array().cloned().unwrap_or_default();
+    let drops = r["drops"].as_array().cloned().unwrap_or_default();
+    for l in drop_lines(&drops) {
+        println!("{l}");
+    }
     if rows.is_empty() {
         println!("No secrets are bound to this machine (Settings → Secrets).");
+    } else if !drops.is_empty() {
+        println!("Secrets bound to this machine:");
     }
     for s in rows {
         let uses: Vec<&str> = s["uses"]
@@ -87,22 +133,44 @@ fn list() -> Result<(), String> {
     Ok(())
 }
 
-/// `[--mcp p/s] NAME… -- cmd …` → (names, argv, mcp).
-/// Secret names, the command, and the MCP server it is for.
-pub type ExecArgs = (Vec<String>, Vec<String>, Option<(String, String)>);
+/// `[--mcp p/s] NAME… -- cmd …` or `--drop NAME… -- cmd …`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecArgs {
+    /// Vault secret names.
+    pub names: Vec<String>,
+    /// Dropped keys (`--drop NAME`, repeatable).
+    pub drops: Vec<String>,
+    /// `--file`: the drops as `/dev/fd/N` (`@drop:NAME` in the arguments,
+    /// `NAME_FILE` in the env) instead of `NAME` in the env.
+    pub file: bool,
+    pub argv: Vec<String>,
+    /// The MCP server it is for.
+    pub mcp: Option<(String, String)>,
+}
+
+const EXEC_USAGE: &str = "usage: tmuxedo secret exec NAME… -- command [args…]\n       tmuxedo secret exec --drop NAME [--drop NAME2…] [--file] -- command [args… @drop:NAME …]";
 
 pub fn parse_exec(args: &[String]) -> Result<ExecArgs, String> {
     let Some(dd) = args.iter().position(|a| a == "--") else {
-        return Err("usage: tmuxedo secret exec NAME… -- command [args…]".into());
+        return Err(EXEC_USAGE.into());
     };
     let mut names = vec![];
+    let mut drops = vec![];
     let mut mcp = None;
+    let mut file = false;
     let mut it = args[..dd].iter();
     while let Some(a) = it.next() {
         if a == "--mcp" {
             let v = it.next().ok_or("--mcp needs <plugin>/<server>")?;
             let (p, s) = v.split_once('/').ok_or("--mcp needs <plugin>/<server>")?;
             mcp = Some((p.to_string(), s.to_string()));
+        } else if a == "--drop" {
+            drops.push(it.next().ok_or("--drop needs the key's NAME")?.clone());
+        } else if let Some(n) = a.strip_prefix("--drop=") {
+            drops.push(n.to_string());
+        } else if a == "--file" {
+            // The pipe form (§9.3): the runner answers `unknown_field` if it has no `secret_drop_file`.
+            file = true;
         } else if a.starts_with('-') {
             return Err(format!("unknown option {a}"));
         } else {
@@ -110,30 +178,67 @@ pub fn parse_exec(args: &[String]) -> Result<ExecArgs, String> {
         }
     }
     let argv = args[dd + 1..].to_vec();
-    if names.is_empty() || argv.is_empty() {
-        return Err("usage: tmuxedo secret exec NAME… -- command [args…]".into());
+    if !drops.is_empty() && !names.is_empty() {
+        return Err("--drop and vault secret names do not mix in one call; run them separately".into());
     }
-    Ok((names, argv, mcp))
+    if !drops.is_empty() && mcp.is_some() {
+        return Err("--drop is not for --mcp".into());
+    }
+    if file && drops.is_empty() {
+        return Err("--file is for dropped keys: --drop NAME --file".into());
+    }
+    if file && cfg!(windows) {
+        return Err("--file is not supported on Windows; use the key from the environment".into());
+    }
+    if let Some(d) = drops.iter().find(|d| !tmuxedo_protocol::drop::valid_name(d)) {
+        return Err(format!("--drop {d}: not a key name ([A-Z_][A-Z0-9_]*)"));
+    }
+    if (names.is_empty() && drops.is_empty()) || argv.is_empty() {
+        return Err(EXEC_USAGE.into());
+    }
+    Ok(ExecArgs {
+        names,
+        drops,
+        file,
+        argv,
+        mcp,
+    })
+}
+
+/// The words for a failed `secret exec`: a runner from before drops answers
+/// a `--drop` call as if no names were given.
+pub fn exec_error(e: &str, drops: bool) -> String {
+    if drops && e == crate::secrets::exec::OLD_RUNNER_ANSWER {
+        return "this machine's runner does not support secret drops; update it".into();
+    }
+    // A runner with drops but without the file mode reads the request strictly.
+    if drops && e == "unknown_field: unknown field: file" {
+        return "this machine's runner does not support --file; update it, or use the key from the environment".into();
+    }
+    e.to_string()
 }
 
 fn exec(args: &[String]) -> i32 {
-    let (names, argv, mcp) = match parse_exec(args) {
+    let a = match parse_exec(args) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("tmuxedo: {e}");
             return 2;
         }
     };
+    let drops = !a.drops.is_empty();
     let sock = crate::secrets::exec::socket_path(&super::socket_path());
     match crate::secrets::exec::client(
         &sock,
-        &names,
-        &argv,
-        mcp.as_ref().map(|(p, s)| (p.as_str(), s.as_str())),
+        if drops { &a.drops } else { &a.names },
+        drops,
+        a.file,
+        &a.argv,
+        a.mcp.as_ref().map(|(p, s)| (p.as_str(), s.as_str())),
     ) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("tmuxedo secret exec: {e}");
+            eprintln!("tmuxedo secret exec: {}", exec_error(&e, drops));
             126
         }
     }
@@ -316,6 +421,31 @@ pub fn addon_exports(doc: &Value, values: &Value) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn secret_list_shows_drops_with_the_time_left_proof_secret_drop_tell() {
+        let rows = vec![
+            json!({"name": "GITHUB_TOKEN", "target": {"kind": "pane", "id": "w1:p2"}, "uses": "once", "used": 0,
+                   "programs": ["gh"], "expiresAt": 1, "leftS": 252, "use": "x"}),
+            json!({"name": "NPM_TOKEN", "target": {"kind": "chat", "id": "abcdefgh12"}, "uses": "until_expiry",
+                   "used": 2, "programs": [], "expiresAt": 1, "leftS": 40, "use": "x"}),
+        ];
+        let l = drop_lines(&rows);
+        assert_eq!(l.len(), 3);
+        assert!(l[0].contains("tmuxedo secret exec --drop NAME"), "{l:?}");
+        assert!(
+            l[1].contains("GITHUB_TOKEN") && l[1].contains("4 min 12 s left, once, gh, pane w1:p2"),
+            "{l:?}"
+        );
+        assert!(
+            l[2].contains("40 s left, until expiry, used 2, any program, chat abcdefgh12"),
+            "{l:?}"
+        );
+        assert!(
+            drop_lines(&[]).is_empty(),
+            "an old runner sends no drops: nothing is printed"
+        );
+    }
+
     fn a(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
     }
@@ -336,14 +466,68 @@ mod tests {
 
     #[test]
     fn exec_arguments() {
-        let (n, argv, mcp) = parse_exec(&a("GH_TOKEN NPM -- gh api user")).unwrap();
-        assert_eq!((n, argv, mcp), (a("GH_TOKEN NPM"), a("gh api user"), None));
-        let (_, _, mcp) = parse_exec(&a("--mcp claude/github GH_TOKEN -- npx server")).unwrap();
-        assert_eq!(mcp, Some(("claude".into(), "github".into())));
+        let e = parse_exec(&a("GH_TOKEN NPM -- gh api user")).unwrap();
+        assert_eq!(
+            (e.names, e.drops, e.argv, e.mcp),
+            (a("GH_TOKEN NPM"), vec![], a("gh api user"), None)
+        );
+        let e = parse_exec(&a("--mcp claude/github GH_TOKEN -- npx server")).unwrap();
+        assert_eq!(e.mcp, Some(("claude".into(), "github".into())));
         assert!(parse_exec(&a("GH_TOKEN gh")).is_err());
         assert!(parse_exec(&a("-- gh")).is_err());
         assert!(parse_exec(&a("X --")).is_err());
         assert!(parse_exec(&a("--mcp nope X -- y")).is_err());
         assert!(parse_exec(&a("--weird X -- y")).is_err());
+    }
+
+    // proof:secret-drop/use
+    #[test]
+    fn exec_drop_file_arguments_proof_secret_drop_use() {
+        let e = parse_exec(&a("--drop SA_JSON --file -- gcloud auth --key-file=@drop:SA_JSON")).unwrap();
+        assert!(e.file);
+        assert_eq!(e.drops, a("SA_JSON"));
+        assert_eq!(
+            e.argv,
+            a("gcloud auth --key-file=@drop:SA_JSON"),
+            "the runner rewrites, not the CLI"
+        );
+        assert!(!parse_exec(&a("--drop SA_JSON -- x")).unwrap().file);
+        if cfg!(windows) {
+            assert!(parse_exec(&a("--drop A --file -- x")).unwrap_err().contains("Windows"));
+        }
+        // A runner with drops but no file mode refuses `file` by name: worded as "update it".
+        let e = "unknown_field: unknown field: file";
+        assert!(exec_error(e, true).contains("does not support --file; update it"));
+        assert_eq!(exec_error(e, false), e);
+    }
+
+    // proof:secret-drop/use
+    #[test]
+    fn exec_drop_arguments_and_the_old_runner_answer() {
+        let e = parse_exec(&a("--drop API_KEY --drop=OTHER -- curl -H x")).unwrap();
+        assert_eq!(e.drops, a("API_KEY OTHER"));
+        assert!(e.names.is_empty());
+        assert_eq!(e.argv, a("curl -H x"));
+        assert!(parse_exec(&a("--drop -- x")).is_err(), "-- is not a name");
+        assert!(parse_exec(&a("--drop")).is_err());
+        assert!(parse_exec(&a("--drop A GH_TOKEN -- x"))
+            .unwrap_err()
+            .contains("do not mix"));
+        assert!(parse_exec(&a("--drop A --mcp p/s -- x")).is_err());
+        assert!(parse_exec(&a("--drop lower -- x"))
+            .unwrap_err()
+            .contains("not a key name"));
+        assert!(parse_exec(&a("A --file -- x"))
+            .unwrap_err()
+            .contains("--file is for dropped keys"));
+        assert!(parse_exec(&a("--drop A --")).is_err());
+        // An old runner's answer to `drops` is worded as "update it"; the vault path is untouched.
+        let old = crate::secrets::exec::OLD_RUNNER_ANSWER;
+        assert!(exec_error(old, true).contains("does not support secret drops; update it"));
+        assert_eq!(exec_error(old, false), old);
+        assert_eq!(
+            exec_error("drop_expired: K expired 2 min ago; ask the owner for a new one", true),
+            "drop_expired: K expired 2 min ago; ask the owner for a new one"
+        );
     }
 }

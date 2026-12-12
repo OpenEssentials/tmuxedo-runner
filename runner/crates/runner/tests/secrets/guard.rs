@@ -17,6 +17,9 @@ fn hook(sock: &std::path::Path, ev: Value) -> String {
         .arg("hook")
         .env("TMUXEDO_SOCKET_PATH", sock)
         .env("TMUXEDO_PANE_ID", "w1:p1")
+        // A test run from inside a tmuxedo chat would route the hook as that chat's.
+        .env_remove("TMUXEDO_CHAT_ID")
+        .env_remove("AIMUX_CHAT_ID")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -51,11 +54,13 @@ async fn guard_rewrite_and_transcript_scan() {
     let _h = H::attach_to(&sock).await;
     let pre = |cmd: &str| json!({"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Bash","tool_input":{"command": cmd}});
 
-    // No secrets on the machine: the guard stays out of the way.
+    // No secrets on the machine: the guard stays out of the way. Its hook is
+    // registered anyway, because the runner takes drops (`secret_drop_guard`):
+    // a key can be given to an agent that is already running.
     assert_eq!(hook(&sock, pre("printenv")), "");
     let settings = dir.path().join("state/claude-settings.json");
     let before: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
-    assert!(before["hooks"].get("PreToolUse").is_none());
+    assert_eq!(before["hooks"]["PreToolUse"][0]["matcher"], "Bash", "{before}");
 
     let mask = seal::seal(
         &key,
@@ -146,6 +151,78 @@ async fn guard_rewrite_and_transcript_scan() {
     assert_eq!(hook(&sock, pre("printenv")), "");
     let shim = std::fs::read_to_string(dir.path().join("state/shim/claude")).unwrap();
     assert!(!shim.contains("cli secret agent-env"), "no agent binding, no line");
+    c.close(4003).await;
+    let _ = tokio::time::timeout(crate::common::patience(S), task).await;
+}
+
+// proof:secret-drop/guard
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pane_holding_a_drop_has_its_env_dumps_and_drop_file_reads_denied() {
+    use tmuxedo_protocol::drop::{drop_context, FEATURE_SECRET_DROP_GUARD};
+    let mut b = [0u8; 12];
+    getrandom::getrandom(&mut b).unwrap();
+    let value = format!("fake-dropguard-{}", hex::encode(b));
+    let dir = crate::common::tempdir();
+    let holder = start_holder(dir.path());
+    let gw = FakeGateway::start().await;
+    let o = options(dir.path(), &gw.url, holder);
+    let sock = o.runner_socket.clone();
+    let task = tokio::spawn(daemon::run(o));
+    let mut c = gw.accept(S).await.unwrap();
+    let hello = c.hello(S).await;
+    // The capability a caller built ahead reads.
+    let features = hello["runner"]["features"].as_array().cloned().unwrap_or_default();
+    assert!(features.contains(&json!(FEATURE_SECRET_DROP_GUARD)), "{features:?}");
+    let key = c.text(S, |v| v["t"] == "secret_key").await["publicKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let h = H::attach_to(&sock).await;
+    h.wait_alive("w1:p1").await;
+    let pre = |cmd: &str| json!({"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Bash","tool_input":{"command": cmd}});
+    // No vault secrets and no drop yet: nothing is denied.
+    assert_eq!(hook(&sock, pre("printenv")), "");
+    assert_eq!(hook(&sock, pre("cat $TMUXEDO_SECRETS_DIR/API_KEY")), "");
+
+    let p = json!({"v": 1, "name": "API_KEY", "value": value, "target": {"pane": "w1:p1"}, "uses": "until_expiry",
+        "ttl_s": 300, "modes": ["exec"], "programs": []});
+    let sealed = seal::seal(&key, p.to_string().as_bytes(), &drop_context("m1", "d_guardtest01")).unwrap();
+    c.send(json!({"t": "req", "id": "g1", "method": "secret.drop", "params": {"id": "d_guardtest01", "name": "API_KEY",
+        "target": {"pane": "w1:p1"}, "uses": "until_expiry", "ttl_s": 300, "modes": ["exec"], "programs": [], "sealed": sealed}}))
+        .await;
+    let r = c.res("g1").await;
+    assert!(r["result"]["expiresAt"].as_u64().unwrap() > 0, "{r}");
+
+    let drops_dir = dir.path().join("state/drops/w1:p1/API_KEY").display().to_string();
+    for cmd in [
+        "printenv".to_string(),
+        "env | sort".to_string(),
+        "echo $API_KEY".to_string(),
+        "cat $TMUXEDO_SECRETS_DIR/API_KEY".to_string(),
+        format!("head -c 64 {drops_dir}"),
+        "tmuxedo secret exec --drop API_KEY -- env".to_string(),
+    ] {
+        let out: Value = serde_json::from_str(&hook(&sock, pre(&cmd))).unwrap_or(Value::Null);
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny", "{cmd}");
+        let why = out.to_string();
+        assert!(why.contains("tmuxedo secret exec --drop API_KEY"), "{why}");
+        assert!(!why.contains(&value), "names only");
+    }
+    assert_eq!(hook(&sock, pre("git status")), "");
+    assert_eq!(
+        hook(
+            &sock,
+            pre("tmuxedo secret exec --drop API_KEY -- curl https://example.invalid")
+        ),
+        ""
+    );
+    assert_eq!(hook(&sock, pre("mytool --key-file $TMUXEDO_SECRETS_DIR/API_KEY")), "");
+
+    // Revoked: the pane holds no drop, so the guard is out of the way again.
+    c.send(json!({"t": "drop_revoke", "id": "d_guardtest01"})).await;
+    c.text(S, |v| v["t"] == "drop_ended" && v["id"] == "d_guardtest01")
+        .await;
+    assert_eq!(hook(&sock, pre("printenv")), "");
     c.close(4003).await;
     let _ = tokio::time::timeout(crate::common::patience(S), task).await;
 }

@@ -10,6 +10,10 @@
 //!   tests run several daemons in one process).
 
 pub mod delivery;
+pub mod drop;
+#[cfg(unix)]
+pub mod drop_fifo;
+pub mod drop_note;
 pub mod exec;
 pub mod guard;
 pub mod mask;
@@ -104,6 +108,11 @@ pub enum Source {
     ChatEnv,
     /// Private key material handed to the ssh agent.
     SshKey,
+    /// A secret drop accepted in this process (crate::secrets::drop), id
+    /// `NAME@drop:<id>`: masked from before `drop_ack` for 30 days.
+    Drop,
+    /// Web's mask copies of the drops of the last 30 days (`secrets {dropMasks}`).
+    DropMask,
 }
 
 #[derive(Default)]

@@ -144,15 +144,9 @@ impl Backoff {
     }
 }
 
+/// The gateway's TLS: webpki roots plus any extra CA (crate::tls).
 pub fn tls_connector() -> Connector {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Connector::Rustls(Arc::new(config))
+    Connector::Rustls(crate::tls::client_config())
 }
 
 enum End {

@@ -41,10 +41,17 @@ const out = {
       { t: 'secret_res', id: 's3', error: { code: 'not_allowed', message: 'GH_TOKEN is not bound to exec /usr/bin/env' } },
       { t: 'secrets', mask: vectors[1]!.sealed, policy: { names: [{ name: 'GH_TOKEN', bindings: [{ kind: 'exec', programs: ['gh'] }, { kind: 'git', hosts: ['github.com'] }] }], offlineCache: false }, revoked: ['OLD'] },
       { t: 'secrets', revoked: [] },
+      // Secret drop (docs/protocol.md "Secret drop"): the clear policy equals the sealed one.
+      { t: 'drop', id: 'd_fixture123', ...dropPolicy, sealed: vectors[4]!.sealed },
+      { t: 'drop_revoke', id: 'd_fixture123' },
+      { t: 'secrets', dropMasks: [{ id: 'd_fixture123', sealed: vectors[5]!.sealed }] },
     ],
     runnerToGateway: [
       { t: 'secret_key', id: 'key', alg: 'x25519-hkdf-sha256-chacha20poly1305', publicKey: runnerPublic },
       { t: 'secret_req', id: 's1', names: ['GH_TOKEN'], purpose: { kind: 'exec', program: '/usr/bin/gh', paneId: 'w1:p1' } },
+      { t: 'drop_ack', id: 'd_fixture123', expiresAt: 1_900_000_300_000 },
+      { t: 'drop_ack', id: 'd_fixture123', error: { code: 'unknown_field', message: 'unknown field: asVar', field: 'asVar' } },
+      { t: 'drop_ended', id: 'd_fixture123', reason: 'used', uses: 1 },
     ],
     invalid: [
       '{"t":"secret_res"}',

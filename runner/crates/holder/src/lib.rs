@@ -6,6 +6,7 @@ pub mod client;
 pub mod platform;
 pub mod queries;
 pub mod server;
+pub mod state;
 pub mod wire;
 
 pub use client::{HolderClient, HolderEvent};

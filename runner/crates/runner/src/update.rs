@@ -45,7 +45,7 @@ pub fn npm_managed(exe: &Path) -> bool {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    crate::tls::agent_builder()
         .timeout(Duration::from_secs(300))
         .user_agent(&format!("tmuxedo-runner/{}", crate::VERSION))
         .build()

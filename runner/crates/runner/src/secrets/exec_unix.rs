@@ -55,22 +55,17 @@ fn handle(mut s: UnixStream, ask: tokio::sync::mpsc::UnboundedSender<ExecAsk>) {
             json!({"error": {"code": "invalid_request", "message": "stdio not passed"}}),
         );
     }
-    let names: Vec<String> = req["names"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    let argv: Vec<String> = req["argv"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    let Asked {
+        names,
+        drops,
+        file,
+        argv,
+    } = match parse_asked(&req) {
+        Ok(a) => a,
+        Err((code, message)) => return reply(&mut s, json!({"error": {"code": code, "message": message}})),
+    };
     let cwd = PathBuf::from(req["cwd"].as_str().unwrap_or("/"));
     let path = req["path"].as_str().unwrap_or("/usr/bin:/bin");
-    if names.is_empty() || argv.is_empty() || names.len() > 32 {
-        return reply(
-            &mut s,
-            json!({"error": {"code": "invalid_request", "message": "names and a command are required"}}),
-        );
-    }
     let Some(program) = resolve_program(&argv[0], path, &cwd) else {
         return reply(
             &mut s,
@@ -85,6 +80,8 @@ fn handle(mut s: UnixStream, ask: tokio::sync::mpsc::UnboundedSender<ExecAsk>) {
     let _ = ask.send(ExecAsk {
         pid,
         names,
+        drops,
+        file,
         program: program.display().to_string(),
         mcp,
         reply: tx,
@@ -99,6 +96,27 @@ fn handle(mut s: UnixStream, ask: tokio::sync::mpsc::UnboundedSender<ExecAsk>) {
             )
         }
     };
+    // `--file` (§9.3): each key on its own pipe, written and closed before
+    // the program starts; only the read end reaches it, as `/dev/fd/N`.
+    let mut pipes: Vec<OwnedFd> = vec![];
+    let mut paths: Vec<(String, String)> = vec![];
+    if file {
+        for (k, v) in &values {
+            match value_pipe(v) {
+                Ok(r) => {
+                    paths.push((k.clone(), fd_path(r.as_raw_fd())));
+                    pipes.push(r);
+                }
+                Err(e) => {
+                    return reply(
+                        &mut s,
+                        json!({"error": {"code": "spawn_failed", "message": format!("{k} as a file: {e}")}}),
+                    )
+                }
+            }
+        }
+    }
+    let argv = if file { rewrite_drop_args(&argv, &paths) } else { argv };
     let mut fds = fds.into_iter();
     let (i, o, e) = (fds.next().unwrap(), fds.next().unwrap(), fds.next().unwrap());
     let mut cmd = std::process::Command::new(&program);
@@ -114,8 +132,27 @@ fn handle(mut s: UnixStream, ask: tokio::sync::mpsc::UnboundedSender<ExecAsk>) {
             }
         }
     }
-    for (k, v) in &values {
-        cmd.env(k, std::ffi::OsStr::from_bytes(v));
+    if file {
+        // NAME_FILE, not NAME: a program that needs the file does not also get the value.
+        for (k, p) in &paths {
+            cmd.env(format!("{k}_FILE"), p);
+        }
+        let keep: Vec<RawFd> = pipes.iter().map(|p| p.as_raw_fd()).collect();
+        // SAFETY: only fcntl, async-signal-safe, between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                for &fd in &keep {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    } else {
+        for (k, v) in &values {
+            cmd.env(k, std::ffi::OsStr::from_bytes(v));
+        }
     }
     drop(values);
     // Its own process group, so a forwarded signal reaches what it starts too.
@@ -129,6 +166,8 @@ fn handle(mut s: UnixStream, ask: tokio::sync::mpsc::UnboundedSender<ExecAsk>) {
             )
         }
     };
+    // The runner's copies of the read ends: only the program holds them now.
+    drop(pipes);
     let cpid = child.id() as i32;
     reply(&mut s, json!({"started": cpid}));
     // Forward signals the caller relays.
@@ -158,6 +197,45 @@ fn handle(mut s: UnixStream, ask: tokio::sync::mpsc::UnboundedSender<ExecAsk>) {
         },
         Err(_) => reply(&mut s, json!({"exit": 1})),
     }
+}
+
+/// A pipe holding `value`, its write end closed: the read end (close-on-exec,
+/// numbered 3 or above so the program's stdio cannot replace it). A value
+/// fits a pipe's buffer on every platform (at most 8 KiB), so the write never
+/// waits for a reader.
+pub(super) fn value_pipe(value: &[u8]) -> std::io::Result<OwnedFd> {
+    use std::io::Write as _;
+    if value.len() > tmuxedo_protocol::drop::MAX_VALUE_BYTES {
+        return Err(std::io::Error::other("too large for a pipe"));
+    }
+    let mut p = [0 as RawFd; 2];
+    // SAFETY: pipe(2) into a local array. Linux makes both ends
+    // close-on-exec atomically; macOS (no pipe2) right after.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let rc = unsafe { libc::pipe(p.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just gave us these two descriptors.
+    let (mut r, w) = unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) };
+    for fd in [r.as_raw_fd(), w.as_raw_fd()] {
+        // SAFETY: plain fcntl on our own descriptors.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    if r.as_raw_fd() < 3 {
+        // SAFETY: F_DUPFD_CLOEXEC gives a new descriptor we own.
+        let d = unsafe { libc::fcntl(r.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if d < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        r = unsafe { OwnedFd::from_raw_fd(d) };
+    }
+    let mut w = std::fs::File::from(w);
+    w.write_all(value)?;
+    drop(w);
+    Ok(r)
 }
 
 use crate::platform::fs::OsStrExt;
@@ -267,7 +345,15 @@ fn sendmsg_fds(s: &UnixStream, data: &[u8], fds: &[RawFd]) -> std::io::Result<us
 
 /// Run `argv` with secrets `names` through the runner; returns the exit code
 /// to exit with (128+n for a signal, as a shell reports it).
-pub fn client(socket: &Path, names: &[String], argv: &[String], mcp: Option<(&str, &str)>) -> Result<i32, String> {
+/// `drops`: `names` are dropped keys (`--drop`), sent as `drops`.
+pub fn client(
+    socket: &Path,
+    names: &[String],
+    drops: bool,
+    file: bool,
+    argv: &[String],
+    mcp: Option<(&str, &str)>,
+) -> Result<i32, String> {
     let s = UnixStream::connect(socket).map_err(|e| {
         format!(
             "the runner is not reachable at {} ({e}); run this in a tmuxedo pane",
@@ -279,9 +365,13 @@ pub fn client(socket: &Path, names: &[String], argv: &[String], mcp: Option<(&st
         .unwrap_or_else(|_| "/".into());
     let env: serde_json::Map<String, Value> = std::env::vars().map(|(k, v)| (k, Value::String(v))).collect();
     let mut req = json!({
-        "names": names, "argv": argv, "cwd": cwd,
+        "argv": argv, "cwd": cwd,
         "path": std::env::var("PATH").unwrap_or_default(), "env": env,
     });
+    req[if drops { "drops" } else { "names" }] = json!(names);
+    if file {
+        req["file"] = json!(true);
+    }
     if let Some((p, sv)) = mcp {
         req["mcp"] = json!({"plugin": p, "server": sv});
     }

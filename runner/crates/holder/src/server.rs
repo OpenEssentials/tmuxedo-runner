@@ -67,6 +67,8 @@ struct Pane {
     /// The child's terminal (or pipes) and process group (or job object).
     control: Box<dyn Control>,
     pipe: bool,
+    /// The spawn's `keep_env` names (kept for the hand-off state).
+    keep_env: Vec<String>,
     exited: Mutex<Option<ExitInfo>>,
 }
 
@@ -192,6 +194,7 @@ fn serve_conn(shared: Arc<Shared>, stream: Stream) {
                     pid: std::process::id(),
                     build: Some(crate::BUILD.into()),
                     features: wire::HOLDER_FEATURES.iter().map(|f| f.to_string()).collect(),
+                    state_version: Some(crate::state::STATE_VERSION),
                 });
             }
             Ok(Request::Hello { proto, .. }) => {
@@ -201,7 +204,12 @@ fn serve_conn(shared: Arc<Shared>, stream: Stream) {
                 });
                 return;
             }
-            _ => return,
+            Ok(_) => return,
+            Err(e) => {
+                // A hello with a field this holder does not know: say which.
+                conn.event(&refusal(&j, &e));
+                return;
+            }
         },
         _ => return,
     }
@@ -211,7 +219,12 @@ fn serve_conn(shared: Arc<Shared>, stream: Stream) {
         match wire::read_msg(&mut rd) {
             Ok(Msg::Json(j)) => match serde_json::from_slice::<Request>(&j) {
                 Ok(req) => handle(&shared, &conn, req),
-                Err(_) => continue, // unknown or malformed op: ignored
+                // An op or a field this holder does not know is refused,
+                // naming it, never ignored: a caller built for a newer holder
+                // then fails loudly here instead of getting the old behaviour.
+                Err(e) => {
+                    conn.event(&refusal(&j, &e));
+                }
             },
             Ok(Msg::Data { id, bytes, .. }) => {
                 let pane = shared.panes.lock().unwrap().get(&id).cloned();
@@ -226,6 +239,28 @@ fn serve_conn(shared: Arc<Shared>, stream: Stream) {
     let panes = shared.panes.lock().unwrap().clone();
     conn.cancel_all(&panes);
     shared.conns.lock().unwrap().retain(|c| !Arc::ptr_eq(c, &conn));
+}
+
+/// The error a request this holder cannot read gets: serde's message names
+/// the unknown op (`unknown variant`) or field (`unknown field`). The `rid`
+/// is read from the raw JSON so the caller's waiter gets the answer.
+fn refusal(raw: &[u8], e: &serde_json::Error) -> Event {
+    let v: Option<serde_json::Value> = serde_json::from_slice(raw).ok();
+    let rid = v
+        .as_ref()
+        .and_then(|v| v.get("rid"))
+        .and_then(|r| r.as_u64())
+        .unwrap_or(0);
+    let op = v
+        .as_ref()
+        .and_then(|v| v.get("op"))
+        .and_then(|o| o.as_str())
+        .unwrap_or("?")
+        .to_string();
+    Event::Error {
+        rid,
+        message: format!("holder refused op {op}: {e}"),
+    }
 }
 
 fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req: Request) {
@@ -491,6 +526,34 @@ fn spawn(shared: &Arc<Shared>, spec: SpawnSpec) -> io::Result<u32> {
 /// Register a started child as a pane and run its threads: input, output
 /// into the ring (a terminal's queries answered), and the exit broadcast.
 fn start(shared: &Arc<Shared>, spec: SpawnSpec, size: (u16, u16), child: Spawned, pipe: bool) -> u32 {
+    let meta = Meta {
+        id: spec.id,
+        argv: spec.argv,
+        cwd: spec.cwd,
+        keep_env: spec.keep_env,
+        size,
+        pipe,
+    };
+    let ring = Ring {
+        buf: VecDeque::with_capacity(64 * 1024),
+        end: 0,
+        closed: false,
+    };
+    start_with(shared, meta, child, ring)
+}
+
+/// What a pane is, apart from its child and its ring.
+struct Meta {
+    id: String,
+    argv: Vec<String>,
+    cwd: Option<String>,
+    keep_env: Vec<String>,
+    size: (u16, u16),
+    pipe: bool,
+}
+
+/// [`start`] with a ring that may already hold output (a resumed pane).
+fn start_with(shared: &Arc<Shared>, meta: Meta, child: Spawned, ring: Ring) -> u32 {
     let Spawned {
         pid,
         mut reader,
@@ -499,22 +562,20 @@ fn start(shared: &Arc<Shared>, spec: SpawnSpec, size: (u16, u16), child: Spawned
         wait,
     } = child;
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+    let pipe = meta.pipe;
 
     let pane = Arc::new(Pane {
-        id: spec.id.clone(),
+        id: meta.id.clone(),
         pid,
-        argv: spec.argv.clone(),
-        cwd: spec.cwd.clone(),
-        size: Mutex::new(size),
-        ring: Mutex::new(Ring {
-            buf: VecDeque::with_capacity(64 * 1024),
-            end: 0,
-            closed: false,
-        }),
+        argv: meta.argv,
+        cwd: meta.cwd,
+        size: Mutex::new(meta.size),
+        ring: Mutex::new(ring),
         cv: Condvar::new(),
         input: Mutex::new(in_tx.clone()),
         control,
         pipe,
+        keep_env: meta.keep_env,
         exited: Mutex::new(None),
     });
 
@@ -583,8 +644,160 @@ fn start(shared: &Arc<Shared>, spec: SpawnSpec, size: (u16, u16), child: Spawned
         });
     }
 
-    shared.panes.lock().unwrap().insert(spec.id, pane);
+    shared.panes.lock().unwrap().insert(meta.id, pane);
     pid
+}
+
+// ---- hand-off: the state a re-exec carries (crate::state) ----
+
+/// The control of a pane that had exited before a hand-off: nothing to
+/// resize, signal or contain.
+struct Gone;
+
+impl Control for Gone {
+    fn resize(&self, _cols: u16, _rows: u16) -> io::Result<()> {
+        Ok(())
+    }
+    fn signal(&self, _sig: i32) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::NotFound, "the pane has exited"))
+    }
+    fn contains(&self, _pid: u32) -> bool {
+        false
+    }
+}
+
+/// The holder's tables as a hand-off state: every pane with its ring, its
+/// child's pid and group, and the fd numbers a re-exec must keep open (each
+/// running pane's PTY master or pipes, the listening socket and the lock).
+/// An exited pane hands over no fds. The caller stops new ops first (rx-linux).
+#[cfg(unix)]
+pub fn snapshot(bound: &Bound) -> crate::state::HolderState {
+    use crate::state::{HolderState, PaneFds, PaneState};
+    let (listener_fd, lock_fd) = platform::handoff_fds(&bound.listener, &bound._lock);
+    let mut panes: Vec<PaneState> = bound
+        .shared
+        .panes
+        .lock()
+        .unwrap()
+        .values()
+        .map(|p| {
+            let exited = p.exited.lock().unwrap().clone();
+            let (cols, rows) = *p.size.lock().unwrap();
+            let r = p.ring.lock().unwrap();
+            let ring: Vec<u8> = r.buf.iter().copied().collect();
+            PaneState {
+                id: p.id.clone(),
+                pid: p.pid,
+                pgid: if exited.is_some() {
+                    0
+                } else {
+                    platform::process_group(p.pid)
+                },
+                argv: p.argv.clone(),
+                cwd: p.cwd.clone(),
+                cols,
+                rows,
+                pipe: p.pipe,
+                keep_env: p.keep_env.clone(),
+                start: r.start(),
+                end: r.end,
+                closed: r.closed || exited.is_some(),
+                fds: if exited.is_some() {
+                    PaneFds::default()
+                } else {
+                    p.control.handoff_fds()
+                },
+                exited,
+                ring,
+            }
+        })
+        .collect();
+    panes.sort_by(|a, b| a.id.cmp(&b.id));
+    HolderState {
+        proto: HOLDER_PROTO,
+        build: crate::BUILD.into(),
+        ring_capacity: bound.shared.ring_capacity as u64,
+        listener_fd,
+        lock_fd,
+        panes,
+    }
+}
+
+/// `holder --resume-state <fd>`: read the state from `fd` and [`resume`].
+#[cfg(unix)]
+pub fn resume_fd(fd: i32) -> Result<Bound, crate::state::ResumeError> {
+    let bytes = crate::state::read_fd(fd)?;
+    resume(crate::state::decode(&bytes)?)
+}
+
+/// Rebuild a holder from a hand-off state and the fds it names, which this
+/// process inherited: the listening socket and its lock, and per running
+/// pane its PTY master or pipes. Each running pane gets its reader, writer
+/// and waiter threads back and its ring as it was; an exited pane comes back
+/// exited. Then [`run`] serves as before. Every fd is checked to be open
+/// before any is taken, so a bad state takes nothing.
+#[cfg(unix)]
+pub fn resume(state: crate::state::HolderState) -> Result<Bound, crate::state::ResumeError> {
+    use crate::state::ResumeError;
+    let mut want = vec![state.listener_fd, state.lock_fd];
+    for p in state.panes.iter().filter(|p| p.exited.is_none()) {
+        want.extend([p.fds.master, p.fds.stdin, p.fds.stdout].into_iter().flatten());
+    }
+    if let Some(fd) = want.iter().find(|fd| !platform::fd_open(**fd)) {
+        return Err(ResumeError::Io(io::Error::other(format!(
+            "fd {fd} named in the state is not open"
+        ))));
+    }
+    let (listener, lock) = platform::restore_listener(state.listener_fd, state.lock_fd)?;
+    let shared = Arc::new(Shared {
+        panes: Mutex::new(HashMap::new()),
+        conns: Mutex::new(Vec::new()),
+        ring_capacity: state.ring_capacity as usize,
+    });
+    for p in state.panes {
+        let ring = Ring {
+            buf: VecDeque::from(p.ring),
+            end: p.end,
+            closed: p.closed,
+        };
+        let meta = Meta {
+            id: p.id,
+            argv: p.argv,
+            cwd: p.cwd,
+            keep_env: p.keep_env,
+            size: (p.cols, p.rows),
+            pipe: p.pipe,
+        };
+        match p.exited {
+            None => {
+                let child = platform::restore_child(p.pid, p.fds, p.pipe)?;
+                start_with(&shared, meta, child, ring);
+            }
+            Some(info) => {
+                let (in_tx, _) = mpsc::channel::<Vec<u8>>();
+                let pane = Arc::new(Pane {
+                    id: meta.id.clone(),
+                    pid: p.pid,
+                    argv: meta.argv,
+                    cwd: meta.cwd,
+                    size: Mutex::new(meta.size),
+                    ring: Mutex::new(ring),
+                    cv: Condvar::new(),
+                    input: Mutex::new(in_tx),
+                    control: Box::new(Gone),
+                    pipe: meta.pipe,
+                    keep_env: meta.keep_env,
+                    exited: Mutex::new(Some(info)),
+                });
+                shared.panes.lock().unwrap().insert(meta.id, pane);
+            }
+        }
+    }
+    Ok(Bound {
+        listener,
+        _lock: lock,
+        shared,
+    })
 }
 
 #[cfg(test)]

@@ -36,6 +36,10 @@ pub fn version_json() -> String {
         "holderBuild": tmuxedo_holder::BUILD,
         "protocol": tmuxedo_protocol::PROTOCOL_VERSION,
         "holderProto": tmuxedo_holder::HOLDER_PROTO,
+        // What this binary's holder can do, and the hand-off state version
+        // it reads: the runner checks them before re-execing into it.
+        "holderFeatures": tmuxedo_holder::wire::HOLDER_FEATURES,
+        "holderStateVersion": tmuxedo_holder::state::STATE_VERSION,
         "platform": crate::util::platform_key(),
         "features": FEATURES,
     })
@@ -68,10 +72,18 @@ pub fn holder_info(socket: &Path) -> String {
                 version,
                 pid,
                 build,
-                ..
-            }) => {
-                json!({ "running": true, "proto": proto, "version": version, "pid": pid, "build": build }).to_string()
-            }
+                features,
+                state_version,
+            }) => json!({
+                "running": true,
+                "proto": proto,
+                "version": version,
+                "pid": pid,
+                "build": build,
+                "features": features,
+                "stateVersion": state_version,
+            })
+            .to_string(),
             Ok(Event::Error { message, .. }) => json!({ "running": true, "error": message }).to_string(),
             _ => none(),
         },
@@ -97,7 +109,7 @@ pub fn qr_lines(text: &str) -> Vec<String> {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    crate::tls::agent_builder()
         .timeout(Duration::from_secs(30))
         .user_agent(&format!("tmuxedo-runner/{}", crate::VERSION))
         .build()
@@ -253,6 +265,7 @@ pub fn pair_with(
         automation_labels: Vec::new(),
         isolation: Default::default(),
         max_sessions: None,
+        ca_file: crate::tls::ca_file_for_enrol(config_path),
     };
     cfg.save(config_path)?;
     let _ = writeln!(

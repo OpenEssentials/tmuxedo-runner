@@ -8,7 +8,9 @@
 //! when `holderBuild` changes: an app update never touches the running copy
 //! (Windows will not replace a running executable), and the holder is
 //! restarted only when its build changes (the Mac's rule), which ends the
-//! terminals once.
+//! terminals once. The app does not do that restart: it points the task at
+//! the new copy and leaves the old holder running; the runner restarts it
+//! once the machine is idle (runner holder_update, `TMUXEDO_HOLDER_RESTART=task`).
 //!
 //! The task is the same definition `tmuxedo-runner install-service` writes
 //! (`service::logon_task_xml`): at this user's logon, their own token, no
@@ -169,6 +171,11 @@ pub enum Step {
     EndHolder(u32),
     /// Start the task now.
     Run,
+    /// An older build's holder (its pid) keeps the terminals: nothing to do
+    /// now. The runner (`TMUXEDO_HOLDER_RESTART=task`) ends it and runs the
+    /// task, now pointed at the new copy, once no agent or chat turn is
+    /// running and nobody used the machine for a while.
+    WaitIdle(u32),
 }
 
 /// What the app does at start (full-access mode) to have the holder of this
@@ -186,8 +193,10 @@ pub fn plan(want: &Path, copy_present: bool, registered: Option<&str>, running: 
     match running {
         Some((_, exe)) if same_path(exe, want) => {}
         Some((pid, _)) => {
-            // Another build holds the pipe: its terminals end once (the Mac's rule).
-            steps.extend([Step::EndTask, Step::EndHolder(pid), Step::Run]);
+            // Another build holds the pipe. Ending it now would end every
+            // terminal, an agent's turn included: it stays until the machine
+            // is idle, when the runner restarts it into the new copy.
+            steps.push(Step::WaitIdle(pid));
         }
         None => steps.push(Step::Run),
     }
@@ -277,22 +286,38 @@ mod tests {
         assert!(plan(want, true, Some(&format!(r"\\?\{w}")), Some((40, w))).is_empty());
         // Holder stopped (logged off and on again without the task, say).
         assert_eq!(plan(want, true, Some(w), None), [Step::Run]);
-        // A new holder build: the old one ends once.
+        // A new holder build: the task moves to the new copy, and the old
+        // holder keeps the terminals until the runner finds the machine idle.
         assert_eq!(
             plan(want, false, Some(old), Some((40, old))),
-            [
-                Step::Copy,
-                Step::Register,
-                Step::EndTask,
-                Step::EndHolder(40),
-                Step::Run
-            ]
+            [Step::Copy, Step::Register, Step::WaitIdle(40)]
         );
         // The task points at the new copy but an old holder still runs.
-        assert_eq!(
-            plan(want, true, Some(w), Some((41, old))),
-            [Step::EndTask, Step::EndHolder(41), Step::Run]
-        );
+        assert_eq!(plan(want, true, Some(w), Some((41, old))), [Step::WaitIdle(41)]);
+    }
+
+    #[test]
+    fn an_app_start_never_ends_a_running_holder_of_another_build() {
+        // proof:tmuxedo-runner-releases/holder-idle-restart-apps
+        // An agent may be mid-turn in it: only the runner restarts it, when idle.
+        let want = Path::new(r"C:\L\tmuxedo\holder\2\tmuxedo-runner.exe");
+        let old = r"C:\L\tmuxedo\holder\1\tmuxedo-runner.exe";
+        for (copy, reg) in [
+            (false, None),
+            (false, Some(old)),
+            (true, Some(old)),
+            (true, want.to_str()),
+        ] {
+            let steps = plan(want, copy, reg, Some((40, old)));
+            assert!(
+                !steps
+                    .iter()
+                    .any(|s| matches!(s, Step::EndTask | Step::EndHolder(_) | Step::Run)),
+                "{steps:?}"
+            );
+            assert_eq!(steps.last(), Some(&Step::WaitIdle(40)));
+            assert!(steps.contains(&Step::Register) == !reg.is_some_and(|r| same_path(r, want)));
+        }
     }
 
     #[test]

@@ -85,6 +85,16 @@ FROM toolchain AS src
 COPY packages/protocol/fixtures /w/packages/protocol/fixtures
 COPY runner /w/runner
 WORKDIR /w/runner
+# Every cargo RUN below that keeps target/ in a cache mount first touches the sources and holds the
+# mount alone (sharing=locked). cargo judges a workspace crate fresh by mtime: a source older than
+# its last build is "unchanged". The COPY above is a cached layer whenever the same runner/ tree was
+# seen before, so its files carry the time that layer was first made, and the cache mount is shared
+# by every build on the BuildKit daemon. So a newer build of a different tree (main, another PR)
+# leaves artifacts that look newer than this tree's sources, and cargo reuses them: 12-10, PR #483's
+# merge groups compiled against a holder crate without its own new Request::Reexec (E0599) four
+# times running, and a release build could ship a binary of someone else's sources the same way.
+# Touching costs a rebuild of the workspace crates (registry crates stay cached); locked stops another
+# build writing newer artifacts in between (cargo serialises a shared target dir anyway).
 
 FROM src AS test
 # Every "wait until it happens" in the runner's integration tests is multiplied by this
@@ -106,8 +116,8 @@ RUN set -eux; case "$(uname -m)" in aarch64) p=linux-arm;; *) p=linux;; esac; \
     curl -fsSL "https://get.nexte.st/${NEXTEST_VERSION}/$p" | tar -xz -C /usr/local/cargo/bin; \
     cargo nextest --version
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=tmuxedo-cargo-registry \
-    --mount=type=cache,target=/w/runner/target,id=tmuxedo-runner-target-test \
-    set -e; mkdir -p /test-out; \
+    --mount=type=cache,target=/w/runner/target,id=tmuxedo-runner-target-test,sharing=locked \
+    set -e; find . -path ./target -prune -o -type f -exec touch -c {} +; mkdir -p /test-out; \
     junit() { cp target/nextest/ci/junit.xml "/test-out/$1.xml"; }; \
     cargo fmt --all --check; \
     cargo clippy --locked --workspace --all-targets -- -D warnings; \
@@ -136,8 +146,9 @@ RUN rustup toolchain install "$COVERAGE_TOOLCHAIN" --profile minimal --component
 USER cov
 ENV CARGO_HOME=/home/cov/.cargo PATH=/usr/local/cargo/bin:$PATH DETECT_COVERAGE_TOOLCHAIN=${COVERAGE_TOOLCHAIN}
 RUN --mount=type=cache,target=/home/cov/.cargo/registry,id=tmuxedo-cargo-registry-cov,uid=1000 \
-    --mount=type=cache,target=/w/runner/target,id=tmuxedo-runner-target-cov,uid=1000 \
-    sh scripts/detect-coverage.sh \
+    --mount=type=cache,target=/w/runner/target,id=tmuxedo-runner-target-cov,uid=1000,sharing=locked \
+    find . -path ./target -prune -o -type f -exec touch -c {} + \
+ && sh scripts/detect-coverage.sh \
  && cp target/detect-coverage.json /home/cov/detect-coverage.json
 
 FROM src AS build
@@ -149,8 +160,8 @@ COPY --from=vpx /opt/vpx /opt/vpx
 ENV TMUXEDO_VERSION=${TMUXEDO_VERSION} CARGO_TERM_COLOR=never \
     TMUXEDO_REQUIRE_VPX=1 PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_ALL_STATIC=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=tmuxedo-cargo-registry \
-    --mount=type=cache,target=/w/runner/target,id=tmuxedo-runner-target-release \
-    set -eu; mkdir -p /dist; \
+    --mount=type=cache,target=/w/runner/target,id=tmuxedo-runner-target-release,sharing=locked \
+    set -eu; find . -path ./target -prune -o -type f -exec touch -c {} +; mkdir -p /dist; \
     for pair in x86_64-unknown-linux-musl:linux-x86_64 aarch64-unknown-linux-musl:linux-aarch64 \
                 x86_64-apple-darwin:darwin-x86_64 aarch64-apple-darwin:darwin-aarch64; do \
       target="${pair%%:*}"; key="${pair##*:}"; \

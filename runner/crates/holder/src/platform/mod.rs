@@ -49,6 +49,11 @@ pub trait Control: Send + Sync {
     /// Whether process `pid` is in this child's group: its job object on
     /// Windows, its session on Unix.
     fn contains(&self, pid: u32) -> bool;
+    /// The fds a re-exec must keep open for this child (PTY master, or
+    /// stdin and stdout), by number. None where the platform has no such fds.
+    fn handoff_fds(&self) -> crate::state::PaneFds {
+        crate::state::PaneFds::default()
+    }
 }
 
 /// A started child: its output, its input, control and a blocking wait

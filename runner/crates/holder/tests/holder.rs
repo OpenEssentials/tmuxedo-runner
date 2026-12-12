@@ -548,3 +548,332 @@ fn pipe_child_has_pipes_a_ring_and_survives_its_client() {
         c2.pump();
     }
 }
+
+// ---- hand-off state (plan holder-reexec, item rx-state) ----
+
+use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
+use tmuxedo_holder::state::{self, HolderState, PaneFds, PaneState, ResumeError, STATE_VERSION};
+
+fn cloexec(fd: RawFd) {
+    // SAFETY: plain fcntl on an fd we own.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+}
+
+fn fd_open(fd: RawFd) -> bool {
+    // SAFETY: F_GETFD only reads.
+    unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
+}
+
+/// A child in its own session on a fresh PTY's slave; returns (pid, master fd).
+/// The resumed holder reaps it (waitpid), as it would after a re-exec.
+#[allow(clippy::zombie_processes)]
+fn pty_child(argv: &[&str]) -> (u32, RawFd) {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let (mut master, mut slave) = (0, 0);
+    let ws = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty writes two fds; the other pointers may be null / read-only.
+    let r = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &ws) };
+    assert_eq!(r, 0);
+    cloexec(master);
+    cloexec(slave);
+    // SAFETY: each Stdio takes its own dup of the slave.
+    let io = || unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+    let mut cmd = Command::new(argv[0]);
+    cmd.args(&argv[1..]).stdin(io()).stdout(io()).stderr(io());
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    // SAFETY: closing our copy of the slave.
+    unsafe { libc::close(slave) };
+    (child.id(), master)
+}
+
+fn pane_state(id: &str, pid: u32, pipe: bool, fds: PaneFds, start: u64, ring: &[u8]) -> PaneState {
+    PaneState {
+        id: id.into(),
+        pid,
+        pgid: pid,
+        argv: vec!["cat".into()],
+        cwd: None,
+        cols: 80,
+        rows: 24,
+        pipe,
+        keep_env: if pipe {
+            vec!["CLAUDE_CODE_OAUTH_TOKEN".into()]
+        } else {
+            vec![]
+        },
+        start,
+        end: start + ring.len() as u64,
+        closed: false,
+        exited: None,
+        fds,
+        ring: ring.to_vec(),
+    }
+}
+
+/// A listening socket and lock as a holder holds them, by fd.
+fn listener_fds(dir: &std::path::Path) -> (PathBuf, RawFd, RawFd) {
+    let sock = dir.join("h.sock");
+    let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let lock = std::fs::File::create(dir.join("h.lock")).unwrap();
+    let (l, lock) = (l.into_raw_fd(), lock.into_raw_fd());
+    cloexec(l);
+    cloexec(lock);
+    (sock, l, lock)
+}
+
+/// The state is passed through an fd, as `holder --resume-state <fd>` gets it.
+fn state_fd(bytes: &[u8]) -> RawFd {
+    use std::io::Write;
+    let mut f = tempfile::tempfile().unwrap();
+    f.write_all(bytes).unwrap();
+    f.into_raw_fd()
+}
+
+#[test]
+#[allow(clippy::zombie_processes)] // the resumed holder reaps the chat child
+fn three_panes_and_a_pipe_child_resume_byte_for_byte_proof_holder_reexec_rx_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, listener_fd, lock_fd) = listener_fds(dir.path());
+    let (pa, ma) = pty_child(&["cat"]);
+    let (pb, mb) = pty_child(&["sleep", "60"]);
+    let (pc, mc) = pty_child(&["sleep", "60"]);
+    let mut chat = {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("cat");
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.spawn().unwrap()
+    };
+    let chat_pid = chat.id();
+    let (cin, cout) = (
+        chat.stdin.take().unwrap().into_raw_fd(),
+        chat.stdout.take().unwrap().into_raw_fd(),
+    );
+    let master = |m| PaneFds {
+        master: Some(m),
+        ..Default::default()
+    };
+    let every_byte: Vec<u8> = (0..=255).collect();
+    let st = HolderState {
+        proto: HOLDER_PROTO,
+        build: tmuxedo_holder::BUILD.into(),
+        ring_capacity: 1 << 20,
+        listener_fd,
+        lock_fd,
+        panes: vec![
+            pane_state("a", pa, false, master(ma), 100, b"before\r\n"),
+            pane_state("b", pb, false, master(mb), 1 << 32, &every_byte),
+            pane_state("c", pc, false, master(mc), 0, b""),
+            pane_state(
+                "chat",
+                chat_pid,
+                true,
+                PaneFds {
+                    master: None,
+                    stdin: Some(cin),
+                    stdout: Some(cout),
+                },
+                7,
+                b"{\"t\":1}\n",
+            ),
+        ],
+    };
+    let blob = state::encode(&st);
+
+    let bound = server::resume_fd(state_fd(&blob)).unwrap();
+    // The rebuilt tables write the same state back, byte for byte.
+    assert_eq!(state::encode(&server::snapshot(&bound)), blob);
+    std::thread::spawn(move || server::run(bound));
+
+    // And they work: the listening socket it inherited serves, the rings
+    // carry on from their offsets, input reaches the children, exits are seen.
+    let mut c = C::new(&sock);
+    assert_eq!(attach(&mut c, "a", 0), (100, true));
+    c.wait_for("a", "before", Duration::from_secs(5));
+    c.input("a", b"ping\n");
+    c.wait_for("a", "ping", Duration::from_secs(5));
+    assert!(c.data.iter().filter(|d| d.0 == "a").all(|d| d.1 >= 100));
+    assert_eq!(c.list_end("a").0, 100);
+
+    assert_eq!(attach(&mut c, "b", 1 << 32), (1 << 32, false));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while c.bytes("b").len() < 256 && Instant::now() < deadline {
+        c.pump();
+    }
+    assert_eq!(c.bytes("b"), every_byte);
+
+    attach(&mut c, "chat", 7);
+    c.input("chat", b"{\"t\":2}\n");
+    let out = c.wait_for("chat", "{\"t\":2}", Duration::from_secs(5));
+    assert_eq!(out, "{\"t\":1}\n{\"t\":2}\n");
+
+    c.send(&Request::Resize {
+        id: "c".into(),
+        cols: 100,
+        rows: 30,
+    });
+    match c.call(|rid| Request::Kill {
+        rid,
+        id: "c".into(),
+        signal: libc::SIGTERM,
+    }) {
+        Event::Ok { .. } => {}
+        e => panic!("{e:?}"),
+    }
+    loop {
+        match c.next_event(Duration::from_secs(10)) {
+            Some(Event::Exit { id, info }) if id == "c" => {
+                assert_eq!(info.signal.as_deref(), Some("SIGTERM"));
+                break;
+            }
+            Some(_) => {}
+            None => panic!("no exit for c"),
+        }
+    }
+    for id in ["a", "b", "chat"] {
+        let _ = c.call(|rid| Request::Kill {
+            rid,
+            id: id.into(),
+            signal: libc::SIGKILL,
+        });
+    }
+}
+
+#[test]
+fn another_state_version_is_the_fallback_and_takes_no_fd_proof_holder_reexec_rx_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_sock, listener_fd, lock_fd) = listener_fds(dir.path());
+    let st = HolderState {
+        proto: HOLDER_PROTO,
+        build: tmuxedo_holder::BUILD.into(),
+        ring_capacity: 1 << 20,
+        listener_fd,
+        lock_fd,
+        panes: vec![],
+    };
+    let mut blob = state::encode(&st);
+    blob[4..8].copy_from_slice(&(STATE_VERSION + 1).to_be_bytes());
+    let Err(e) = server::resume_fd(state_fd(&blob)) else {
+        panic!("a newer state resumed")
+    };
+    assert!(matches!(e, ResumeError::Version { .. }), "{e}");
+    assert!(e.fallback());
+    assert!(e.to_string().contains("fall back to restarting the holder"), "{e}");
+    assert!(fd_open(listener_fd) && fd_open(lock_fd), "a refused state took fds");
+    // SAFETY: still ours.
+    unsafe {
+        libc::close(listener_fd);
+        libc::close(lock_fd);
+    }
+}
+
+#[test]
+fn an_exited_pane_comes_back_exited_with_its_ring() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, listener_fd, lock_fd) = listener_fds(dir.path());
+    let mut p = pane_state("gone", 1, false, PaneFds::default(), 3, b"bye\r\n");
+    p.closed = true;
+    p.pgid = 0;
+    p.exited = Some(wire::ExitInfo {
+        code: Some(0),
+        signal: None,
+    });
+    let st = HolderState {
+        proto: HOLDER_PROTO,
+        build: tmuxedo_holder::BUILD.into(),
+        ring_capacity: 1 << 20,
+        listener_fd,
+        lock_fd,
+        panes: vec![p],
+    };
+    let bound = server::resume(st.clone()).unwrap();
+    assert_eq!(server::snapshot(&bound), st);
+    std::thread::spawn(move || server::run(bound));
+    let mut c = C::new(&sock);
+    attach(&mut c, "gone", 3);
+    c.wait_for("gone", "bye", Duration::from_secs(5));
+    match c.call(|rid| Request::Kill {
+        rid,
+        id: "gone".into(),
+        signal: libc::SIGTERM,
+    }) {
+        Event::Error { .. } => {}
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn hello_reports_resume_and_an_unknown_field_is_refused_by_name_proof_holder_reexec_rx_state() {
+    let (_d, sock) = start(1 << 20);
+    let mut s = UnixStream::connect(&sock).unwrap();
+    wire::write_all(
+        &mut s,
+        &wire::encode_json(&Request::Hello {
+            proto: HOLDER_PROTO,
+            client: "t".into(),
+        }),
+    )
+    .unwrap();
+    let mut rd = BufReader::new(s.try_clone().unwrap());
+    let next = |rd: &mut BufReader<UnixStream>| match wire::read_msg(rd).unwrap() {
+        Msg::Json(j) => serde_json::from_slice::<Event>(&j).unwrap(),
+        m => panic!("{m:?}"),
+    };
+    match next(&mut rd) {
+        Event::Hello {
+            features,
+            state_version,
+            ..
+        } => {
+            assert_eq!(state_version, Some(STATE_VERSION));
+            assert!(features.iter().any(|f| f == wire::FEATURE_RESUME_STATE));
+            assert!(features.iter().any(|f| f == wire::FEATURE_STRICT_REQUESTS));
+        }
+        e => panic!("{e:?}"),
+    }
+    let send = |s: &mut UnixStream, j: &str| {
+        let mut b = ((j.len() + 1) as u32).to_be_bytes().to_vec();
+        b.push(1);
+        b.extend_from_slice(j.as_bytes());
+        wire::write_all(s, &b).unwrap();
+    };
+    send(&mut s, r#"{"op":"list","rid":7,"from_the_future":1}"#);
+    match next(&mut rd) {
+        Event::Error { rid, message } => {
+            assert_eq!(rid, 7);
+            assert!(message.contains("from_the_future"), "{message}");
+        }
+        e => panic!("{e:?}"),
+    }
+    send(&mut s, r#"{"op":"reexec","rid":8}"#);
+    match next(&mut rd) {
+        Event::Error { rid, message } => {
+            assert_eq!(rid, 8);
+            assert!(message.contains("reexec"), "{message}");
+        }
+        e => panic!("{e:?}"),
+    }
+    // The connection still serves known ops after a refusal.
+    send(&mut s, r#"{"op":"list","rid":9}"#);
+    assert!(matches!(next(&mut rd), Event::Ok { rid: 9, .. }));
+}

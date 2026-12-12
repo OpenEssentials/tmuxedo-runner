@@ -628,6 +628,17 @@ impl Daemon {
                 self,
             );
         }
+        if method == tmuxedo_protocol::drop::METHOD {
+            // From web only: a pane's agent must not hand itself keys.
+            let r = if matches!(reply, ReplyTo::Gateway(_)) {
+                self.drop_call(&params)
+            } else {
+                Err(err("forbidden", "secret.drop comes from tmuxedo (web) only"))
+            };
+            respond(reply, r, self);
+            // The ack first, then the note (item `tell`).
+            return self.drops_tell().await;
+        }
         if crate::device_lease::METHODS.contains(&method) {
             return self.devices_request(method, &params, reply);
         }

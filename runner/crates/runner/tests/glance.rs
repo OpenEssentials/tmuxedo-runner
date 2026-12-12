@@ -48,6 +48,8 @@ async fn glances_follow_changes_at_most_hz() {
     let _task = tokio::spawn(daemon::run(options(dir.path(), &gw.url, holder)));
     let mut c = gw.accept(S).await.expect("runner dials out");
     let hello = c.hello(S).await;
+    // proof:ci-queue-gate/main-green — this list is the runner's whole hello: a feature added to
+    // daemon::RUNNER_FEATURES is added here in the same change, or runner `test` goes red on main.
     assert_eq!(
         hello["runner"]["features"],
         json!([
@@ -55,7 +57,9 @@ async fn glances_follow_changes_at_most_hz() {
             "login_callback",
             "names",
             "profiles",
+            "otlp-relay",
             "chat",
+            "chat_env",
             "chat_offer",
             "files",
             "needs",
@@ -72,6 +76,10 @@ async fn glances_follow_changes_at_most_hz() {
             "tab_merge",
             "tab_rename_sync",
             "refit",
+            "secret_drop",
+            "secret_drop_file",
+            "secret_drop_guard",
+            "secret_drop_note",
             "preview"
         ])
     );

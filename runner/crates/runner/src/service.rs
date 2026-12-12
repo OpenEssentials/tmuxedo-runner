@@ -649,6 +649,21 @@ pub fn uninstall() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a service installed by `tmuxedo-runner install` keeps the holder
+/// (so a restart brings it back from the installed binary, and the runner
+/// with it): the systemd user unit or the launch agent. Windows' holder task
+/// runs a per-build copy that the app replaces (windows/core holdertask), so
+/// it is left to the app.
+pub fn holder_restartable() -> bool {
+    if cfg!(windows) {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        return launch_agents_dir().join(format!("{HOLDER_LABEL}.plist")).exists();
+    }
+    systemd_dir().join(HOLDER_UNIT).exists()
+}
+
 /// Restart the holder (ends every session). Used by `update --holder`. An
 /// aimux-era holder that is still serving is stopped too, so the restarted
 /// tmuxedo holder is the only one.
@@ -686,9 +701,67 @@ pub fn restart_holder(holder_pid: Option<u32>) -> Result<(), String> {
     }
 }
 
+/// End a holder an app keeps (holder_update::Restart::Signal): launchd's
+/// KeepAlive starts it again from the app's current binary (or this runner's
+/// next start does, for a profile copy). The runner loses its holder and
+/// exits; the app starts the runner again.
+pub fn end_app_holder(holder_pid: u32) -> Result<(), String> {
+    if crate::platform::signal(holder_pid as i32, crate::platform::sig::SIGTERM) {
+        Ok(())
+    } else {
+        Err(format!("could not end the holder (pid {holder_pid})"))
+    }
+}
+
+/// Whether the holder task's program (`<Command>`) is this build's holder
+/// copy, `…\holder\<build>\tmuxedo-runner.exe` (windows/core holdertask).
+pub fn task_runs_build(command: &str, build: &str) -> bool {
+    let c = command.trim().trim_matches('"').replace('/', "\\").to_lowercase();
+    let want = format!("\\holder\\{}\\tmuxedo-runner.exe", build.to_lowercase());
+    !build.is_empty() && c.ends_with(&want)
+}
+
+/// The Windows app's holder task (holder_update::Restart::Task): only once
+/// the app has pointed it at this build's copy (else the task would start the
+/// old build again), end the task and the holder, then run the task.
+pub fn restart_holder_task(holder_pid: u32, build: &str) -> Result<(), String> {
+    let out = Command::new("schtasks")
+        .args(["/Query", "/TN", HOLDER_TASK, "/XML"])
+        .output()
+        .map_err(|e| format!("schtasks: {e}"))?;
+    let xml = decode_output(&out.stdout);
+    let cmd = task_command(&xml).ok_or_else(|| format!("no holder task {HOLDER_TASK}"))?;
+    if !task_runs_build(&cmd, build) {
+        return Err(format!(
+            "the holder task still starts {cmd}, not build {build}; the app moves it at its next start"
+        ));
+    }
+    let _ = run("schtasks", &["/End", "/TN", HOLDER_TASK]);
+    crate::platform::signal(holder_pid as i32, crate::platform::sig::SIGTERM);
+    run("schtasks", &["/Run", "/TN", HOLDER_TASK])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_holder_task_restarts_only_into_this_builds_copy() {
+        // proof:tmuxedo-runner-releases/holder-idle-restart-apps
+        let xml = "<Task><Actions><Exec><Command>C:\\Users\\a &amp; b\\AppData\\Local\\tmuxedo\\holder\\0.9.1-ab12\\tmuxedo-runner.exe</Command>\
+                   <Arguments>supervise -- holder --wait</Arguments></Exec></Actions></Task>";
+        let cmd = task_command(xml).unwrap();
+        assert!(cmd.starts_with("C:\\Users\\a & b\\"), "{cmd}");
+        assert!(task_runs_build(&cmd, "0.9.1-ab12"));
+        assert!(task_runs_build(&format!("\"{}\"", cmd.to_uppercase()), "0.9.1-AB12"));
+        // The app has not moved the task to the new copy yet: no restart.
+        assert!(!task_runs_build(&cmd, "0.9.2-cd34"));
+        assert!(!task_runs_build(&cmd, ""));
+        assert!(!task_runs_build(
+            "C:\\Program Files\\tmuxedo\\tmuxedo-runner.exe",
+            "0.9.1-ab12"
+        ));
+    }
 
     #[test]
     fn units_reference_the_binary_and_each_other() {

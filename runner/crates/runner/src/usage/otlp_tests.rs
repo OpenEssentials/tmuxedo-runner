@@ -212,7 +212,7 @@ async fn the_receiver_wants_its_token_json_and_sane_sizes() {
         & 0o777;
     assert_eq!(mode, 0o600);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    serve(b, move |p| {
+    serve(b, crate::usage::relay::Relay::default(), move |p| {
         let _ = tx.send(p);
     })
     .unwrap();

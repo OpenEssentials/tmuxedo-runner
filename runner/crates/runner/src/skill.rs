@@ -47,6 +47,12 @@ pub struct Facts {
     pub ssh_keys: bool,
     /// Live previews are on here (`preview`): the agent may ask the person to look at a port.
     pub previews: bool,
+    /// Keys can be handed to this pane or chat for a few minutes (`secret_drop`).
+    pub secret_drop: bool,
+    /// The agent is told when a key arrives, and `secret list` shows them (`secret_drop_note`).
+    pub secret_drop_note: bool,
+    /// Such a key can also be a file (`secret_drop_file`: `--file`, `$TMUXEDO_SECRETS_DIR`).
+    pub secret_drop_file: bool,
     /// Files and uploads are on here (`files`, Phase 15), and the largest upload.
     pub files: bool,
     pub files_max: u64,
@@ -81,6 +87,9 @@ pub fn facts(
         // Filled in by the daemon from its secrets policy (Daemon::skill_facts).
         secret_names: vec![],
         ssh_keys: false,
+        secret_drop: has(tmuxedo_protocol::drop::FEATURE_SECRET_DROP),
+        secret_drop_note: has(tmuxedo_protocol::drop::FEATURE_SECRET_DROP_NOTE),
+        secret_drop_file: has(tmuxedo_protocol::drop::FEATURE_SECRET_DROP_FILE),
         files: has(tmuxedo_protocol::files::FEATURE_FILES),
         previews: has(tmuxedo_protocol::preview::FEATURE),
         files_max: crate::files::Limits::from_env().max_file,
@@ -145,6 +154,12 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability {
         id: "feature:profiles",
         skill: Teach::NotForAgents("setup profiles are applied by the runner from web; nothing for the agent to do"),
+    },
+    Capability {
+        id: "feature:otlp-relay",
+        skill: Teach::NotForAgents(
+            "the runner forwards the agent's own telemetry to the team's collector; nothing for the agent to do",
+        ),
     },
     Capability {
         id: "feature:glance",
@@ -292,6 +307,22 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability {
         id: "cli:secret",
         skill: Teach::Section("secrets"),
+    },
+    Capability {
+        id: "feature:secret_drop",
+        skill: Teach::Section("secret-drop"),
+    },
+    Capability {
+        id: "feature:secret_drop_file",
+        skill: Teach::Section("secret-drop"),
+    },
+    Capability {
+        id: "feature:secret_drop_guard",
+        skill: Teach::NotForAgents("a hook that denies env dumps and drop-file reads on its own; its denial names the way forward"),
+    },
+    Capability {
+        id: "feature:secret_drop_note",
+        skill: Teach::Section("secret-drop"),
     },
     Capability {
         id: "cli:keys",
@@ -635,6 +666,38 @@ pub const SECTIONS: &[Section] = &[
                 );
             }
             Some(s.trim_end().to_string())
+        },
+    },
+    Section {
+        id: "secret-drop",
+        capability: "feature:secret_drop",
+        title: "Keys handed to you for a few minutes",
+        body: |f| {
+            f.secret_drop.then(|| {
+                let mut s = "The person may hand you a key (an API token) for a few minutes without you seeing it; you are told \
+                 its NAME, never its value. Never print or store it.\n\n\
+                 - Use it: `tmuxedo secret exec --drop NAME -- <program> <args>` starts the program with `NAME` in \
+                 its environment only (a key given \"once\" works for one program start).\n"
+                    .to_string();
+                if f.secret_drop_file {
+                    s.push_str(
+                        "- A program that wants a file (`--token-file`, a key file): when the person gave the key as a \
+                         file too, `tmuxedo secret exec --drop NAME --file -- <program> --token-file @drop:NAME` puts a \
+                         path that can be read once where `@drop:NAME` is (and in `NAME_FILE`). For a tool you cannot \
+                         start that way, the key may also be at `$TMUXEDO_SECRETS_DIR/NAME`: each read is one use.\n",
+                    );
+                }
+                s.push_str(
+                    "- When it says the key expired or was used, ask the person for a new one; do not look for it elsewhere.",
+                );
+                if f.secret_drop_note {
+                    s.push_str(
+                        "\n- A note starting `[tmuxedo]` tells you when a key arrives: its name, how to use it and the \
+                         time it has. `tmuxedo secret list` shows the keys handed to you and the time each has left.",
+                    );
+                }
+                s
+            })
         },
     },
     Section {

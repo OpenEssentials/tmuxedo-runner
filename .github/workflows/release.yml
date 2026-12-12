@@ -47,8 +47,14 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    # Native builds, one per architecture.
+    # Native builds, one per architecture. A failure here blocks the whole
+    # release, Linux included (publish needs both build jobs): one tag is one
+    # release of all four platforms, the npm launcher pins all four platform
+    # packages, and a published npm version can never be replaced. Recover with
+    # `gh run rerun <run> --failed`; fail-fast is off so the healthy leg keeps
+    # its artifact and only the broken one runs again.
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: macos-15-intel # Intel (macos-13 is retired on GitHub-hosted runners)

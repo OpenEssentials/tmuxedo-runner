@@ -932,6 +932,8 @@ mod alerts_daemon;
 pub mod lazy;
 pub mod otlp;
 pub(crate) mod otlp_daemon;
+pub mod relay;
+pub(crate) mod relay_daemon;
 
 // Unix: the reports come over a Unix socket.
 #[cfg(all(test, unix))]

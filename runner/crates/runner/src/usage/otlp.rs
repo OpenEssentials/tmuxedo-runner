@@ -6,11 +6,18 @@
 //! - Bound to 127.0.0.1 only, on a port picked at random the first time and
 //!   kept (with the token) in `<state>/otlp.json` (mode 0600), so an agent
 //!   started before a runner restart still reaches it.
-//! - Every request needs `Authorization: Bearer <token>`; without it nothing
-//!   is read past the request head.
-//! - OTLP/HTTP with JSON bodies only (`http/json`); protobuf is refused with
-//!   415. `POST /v1/metrics` only. A head over [`HEAD_MAX`] or a body over
-//!   [`BODY_MAX`] is refused, at most [`CONNS_MAX`] connections at once.
+//! - Two classes of request on the one listener (docs/design/setup-profiles.md
+//!   §10, D-SP6):
+//!   - with `Authorization: Bearer <token>`: metered (OTLP/HTTP JSON,
+//!     `POST /v1/metrics`), and forwarded too while the setup profile has
+//!     telemetry (crate::usage::relay);
+//!   - without any `Authorization`: forwarded only, never metered, and only
+//!     while telemetry is configured (else 401, as before the relay).
+//!
+//!   A wrong token is always 401, and nothing is read past the head.
+//! - The metering path reads JSON only (protobuf is 415 unless the export is
+//!   forwarded). A head over [`HEAD_MAX`] or a body over [`BODY_MAX`] is
+//!   refused, at most [`CONNS_MAX`] connections at once.
 //! - Only counters (`sum`) are read; only string attributes are kept. Nothing
 //!   from a request is logged.
 
@@ -99,8 +106,13 @@ pub fn bind(state_dir: &Path) -> std::io::Result<Bound> {
     })
 }
 
-/// Serve the receiver: every accepted export's data points go to `sink`.
-pub fn serve(b: Bound, sink: impl Fn(Vec<Point>) + Send + Sync + 'static) -> std::io::Result<()> {
+/// Serve the receiver: every accepted export's data points go to `sink`,
+/// and what may be forwarded goes to `relay`.
+pub fn serve(
+    b: Bound,
+    relay: super::relay::Relay,
+    sink: impl Fn(Vec<Point>) + Send + Sync + 'static,
+) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::from_std(b.listener)?;
     let token = Arc::new(b.target.token);
     let sink = Arc::new(sink);
@@ -117,10 +129,10 @@ pub fn serve(b: Bound, sink: impl Fn(Vec<Point>) + Send + Sync + 'static) -> std
             let Ok(slot) = slots.clone().try_acquire_owned() else {
                 continue;
             };
-            let (token, sink) = (token.clone(), sink.clone());
+            let (token, sink, relay) = (token.clone(), sink.clone(), relay.clone());
             tokio::spawn(async move {
                 let _slot = slot;
-                connection(s, &token, &*sink).await;
+                connection(s, &token, &relay, &*sink).await;
             });
         }
     });
@@ -241,9 +253,17 @@ struct Head {
     close: bool,
     chunked: bool,
     length: Option<usize>,
+    /// `metrics`, `logs` or `traces`.
+    signal: &'static str,
+    /// Read for usage (the token was sent; JSON metrics).
+    meter: bool,
+    /// Handed to the relay.
+    forward: bool,
+    content_type: Option<String>,
+    encoding: Option<String>,
 }
 
-fn check_head(head: &[u8], token: &str) -> Result<Head, (u16, bool)> {
+fn check_head(head: &[u8], token: &str, relay: &super::relay::Relay) -> Result<Head, (u16, bool)> {
     let text = std::str::from_utf8(head).map_err(|_| (400u16, true))?;
     let mut lines = text.split("\r\n");
     let mut first = lines.next().unwrap_or("").split(' ');
@@ -263,16 +283,22 @@ fn check_head(head: &[u8], token: &str) -> Result<Head, (u16, bool)> {
         h.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
     }
     let close = version == "HTTP/1.0" || h.get("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
-    let want = format!("Bearer {token}");
-    if !h
-        .get("authorization")
-        .is_some_and(|a| same(a.as_bytes(), want.as_bytes()))
-    {
+    // A token is right or the request is refused; no token at all is the relay's class.
+    let tokened = match h.get("authorization") {
+        Some(a) if same(a.as_bytes(), format!("Bearer {token}").as_bytes()) => true,
+        Some(_) => return Err((401, true)),
+        None => false,
+    };
+    let forwarding = relay.accepting();
+    if !tokened && !forwarding {
         return Err((401, true));
     }
-    if target.split('?').next() != Some("/v1/metrics") {
-        return Err((404, true));
-    }
+    let signal = match target.split('?').next() {
+        Some("/v1/metrics") => "metrics",
+        Some("/v1/logs") if forwarding => "logs",
+        Some("/v1/traces") if forwarding => "traces",
+        _ => return Err((404, true)),
+    };
     if method != "POST" {
         return Err((405, true));
     }
@@ -284,7 +310,8 @@ fn check_head(head: &[u8], token: &str) -> Result<Head, (u16, bool)> {
     let plain = h
         .get("content-encoding")
         .is_none_or(|e| e.eq_ignore_ascii_case("identity"));
-    if !json || !plain {
+    let meter = tokened && signal == "metrics" && json && plain;
+    if !meter && !forwarding {
         return Err((415, true));
     }
     let chunked = h
@@ -300,10 +327,28 @@ fn check_head(head: &[u8], token: &str) -> Result<Head, (u16, bool)> {
     if !chunked && length.is_none() {
         return Err((411, true));
     }
-    Ok(Head { close, chunked, length })
+    let one_line = |v: &String| v.len() <= 256 && !v.contains(['\0', '\r', '\n']);
+    Ok(Head {
+        close,
+        chunked,
+        length,
+        signal,
+        meter,
+        forward: forwarding,
+        content_type: h.get("content-type").filter(|v| one_line(v)).cloned(),
+        encoding: h
+            .get("content-encoding")
+            .filter(|e| !e.eq_ignore_ascii_case("identity") && one_line(e))
+            .cloned(),
+    })
 }
 
-async fn connection(s: tokio::net::TcpStream, token: &str, sink: &(dyn Fn(Vec<Point>) + Send + Sync)) {
+async fn connection(
+    s: tokio::net::TcpStream,
+    token: &str,
+    relay: &super::relay::Relay,
+    sink: &(dyn Fn(Vec<Point>) + Send + Sync),
+) {
     let mut c = Conn { s, buf: Vec::new() };
     loop {
         // The head, all of it, before anything else is looked at.
@@ -325,14 +370,14 @@ async fn connection(s: tokio::net::TcpStream, token: &str, sink: &(dyn Fn(Vec<Po
             return;
         }
         let head: Vec<u8> = c.buf.drain(..end + 4).collect();
-        let h = match check_head(&head[..end], token) {
+        let h = match check_head(&head[..end], token, relay) {
             Ok(h) => h,
             Err((code, close)) => {
                 c.reply(code, close).await;
                 return;
             }
         };
-        let body = if h.chunked {
+        let mut body = if h.chunked {
             match c.chunked().await {
                 Ok(b) => b,
                 Err(code) => {
@@ -346,14 +391,31 @@ async fn connection(s: tokio::net::TcpStream, token: &str, sink: &(dyn Fn(Vec<Po
                 None => return,
             }
         };
-        match parse_metrics(&body) {
-            Ok(points) => {
-                if !points.is_empty() {
-                    sink(points);
+        // Forwarded byte for byte, before (and whatever) the meter reads.
+        let forwarded = h.forward
+            && relay.push(super::relay::Item {
+                signal: h.signal,
+                content_type: h.content_type.clone(),
+                encoding: h.encoding.clone(),
+                body: if h.meter {
+                    body.clone()
+                } else {
+                    std::mem::take(&mut body)
+                },
+            });
+        if !h.meter {
+            c.reply(if forwarded { 200 } else { 401 }, h.close || !forwarded).await;
+        } else {
+            match parse_metrics(&body) {
+                Ok(points) => {
+                    if !points.is_empty() {
+                        sink(points);
+                    }
+                    c.reply(200, h.close).await;
                 }
-                c.reply(200, h.close).await;
+                // The collector may still take what the meter cannot read.
+                Err(_) => c.reply(if forwarded { 200 } else { 400 }, h.close).await,
             }
-            Err(_) => c.reply(400, h.close).await,
         }
         if h.close {
             return;

@@ -90,6 +90,8 @@ fn handle(mut s: Stream, ask: tokio::sync::mpsc::UnboundedSender<ExecAsk>) {
     let _ = ask.send(ExecAsk {
         pid,
         names: req.names.clone(),
+        drops: req.drops.clone(),
+        file: false,
         program: program.clone(),
         mcp: req.mcp.clone(),
         reply: tx,
@@ -277,7 +279,18 @@ fn stdio_values() -> [u64; 3] {
 
 /// Run `argv` with secrets `names` through the runner; returns the exit code
 /// to exit with.
-pub fn client(socket: &Path, names: &[String], argv: &[String], mcp: Option<(&str, &str)>) -> Result<i32, String> {
+/// `drops`: `names` are dropped keys (`--drop`), sent as `drops`.
+pub fn client(
+    socket: &Path,
+    names: &[String],
+    drops: bool,
+    file: bool,
+    argv: &[String],
+    mcp: Option<(&str, &str)>,
+) -> Result<i32, String> {
+    if file {
+        return Err("--file is not supported on Windows; use the key from the environment".into());
+    }
     let mut s = crate::platform::connect_local(socket).map_err(|e| {
         format!(
             "the runner is not reachable at {} ({e}); run this in a tmuxedo pane",
@@ -289,10 +302,11 @@ pub fn client(socket: &Path, names: &[String], argv: &[String], mcp: Option<(&st
         .map_err(|e| format!("current folder: {e}"))?;
     let env: serde_json::Map<String, Value> = std::env::vars().map(|(k, v)| (k, Value::String(v))).collect();
     let mut req = json!({
-        "names": names, "argv": argv, "cwd": cwd,
+        "argv": argv, "cwd": cwd,
         "path": std::env::var("PATH").unwrap_or_default(), "env": env,
         "stdio": stdio_values(),
     });
+    req[if drops { "drops" } else { "names" }] = json!(names);
     if let Some((p, sv)) = mcp {
         req["mcp"] = json!({"plugin": p, "server": sv});
     }

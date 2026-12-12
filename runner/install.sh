@@ -17,8 +17,10 @@
 #
 # Environment: TMUXEDO_SERVER (default https://tmuxedo.dev),
 # TMUXEDO_NAME (machine name, default hostname), TMUXEDO_BIN_DIR (default
-# ~/.local/bin), TMUXEDO_SKIP_ENROL=1 / TMUXEDO_SKIP_SERVICE=1 to skip those
-# steps (the AIMUX_* names still work, deprecated). The same as flags
+# ~/.local/bin), TMUXEDO_CA_FILE (PEM file of an extra CA to trust: a
+# self-hosted server on a private CA; used for these downloads and saved in
+# runner.toml at enrolment), TMUXEDO_SKIP_ENROL=1 / TMUXEDO_SKIP_SERVICE=1 to
+# skip those steps (the AIMUX_* names still work, deprecated). The same as flags
 # (containers, CI, no systemd):
 #
 #   curl -fsSL https://tmuxedo.dev/dl/install.sh | sh -s -- --no-enrol --no-service
@@ -42,6 +44,7 @@ SERVER="${TMUXEDO_SERVER:-${AIMUX_SERVER:-https://tmuxedo.dev}}"
 SERVER="${SERVER%/}"
 BIN_DIR="${TMUXEDO_BIN_DIR:-${AIMUX_BIN_DIR:-$HOME/.local/bin}}"
 NAME="${TMUXEDO_NAME:-${AIMUX_NAME:-}}"
+CA_FILE="${TMUXEDO_CA_FILE:-}"
 BIN=tmuxedo-runner
 
 say() { printf '%s\n' "$*" >&2; }
@@ -59,10 +62,25 @@ case "$(uname -m)" in
 esac
 key="$os-$arch"
 
+if [ -n "$CA_FILE" ]; then
+  [ -r "$CA_FILE" ] || die "TMUXEDO_CA_FILE $CA_FILE is not a readable file"
+  case "$CA_FILE" in
+    /*) ;;
+    *) CA_FILE="$(pwd)/$CA_FILE" ;;
+  esac
+fi
 if command -v curl >/dev/null 2>&1; then
-  fetch() { curl -fsSL "$1" -o "$2"; }
+  if [ -n "$CA_FILE" ]; then
+    fetch() { curl -fsSL --cacert "$CA_FILE" "$1" -o "$2"; }
+  else
+    fetch() { curl -fsSL "$1" -o "$2"; }
+  fi
 elif command -v wget >/dev/null 2>&1; then
-  fetch() { wget -q "$1" -O "$2"; }
+  if [ -n "$CA_FILE" ]; then
+    fetch() { wget -q --ca-certificate="$CA_FILE" "$1" -O "$2"; }
+  else
+    fetch() { wget -q "$1" -O "$2"; }
+  fi
 else
   die "need curl or wget"
 fi
@@ -121,12 +139,14 @@ esac
 
 "$BIN_DIR/$BIN" version >&2 || die "the installed binary does not run"
 
+# The CA goes into runner.toml at enrolment, so the services trust it too.
+set -- enrol --server "$SERVER"
+[ -z "$NAME" ] || set -- "$@" --name "$NAME"
+[ -z "$CA_FILE" ] || set -- "$@" --ca-file "$CA_FILE"
 if [ "$SKIP_ENROL" = 1 ]; then
-  say "tmuxedo: skipped enrolment (run: $BIN enrol --server $SERVER)"
-elif [ -n "$NAME" ]; then
-  "$BIN_DIR/$BIN" enrol --server "$SERVER" --name "$NAME" </dev/null
+  say "tmuxedo: skipped enrolment (run: $BIN $*)"
 else
-  "$BIN_DIR/$BIN" enrol --server "$SERVER" </dev/null
+  "$BIN_DIR/$BIN" "$@" </dev/null
 fi
 
 if [ "$SKIP_SERVICE" = 1 ]; then

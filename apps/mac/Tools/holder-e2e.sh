@@ -9,7 +9,8 @@
 #      on disk (atomic rename, different bytes) and the holder process, its pid and the pane's
 #      process are all still there, and the holder's build still equals the new binary's, so
 #      the app's HolderPolicy keeps it (no restart);
-#   3. `launchctl kickstart -k` (the app's restart, used only when the holder build changed)
+#   3. `launchctl kickstart -k` (the app's start of a stopped holder), and the runner's restart
+#      of an outdated holder once the Mac is idle (SIGTERM; KeepAlive brings it back)
 #      replaces the holder process, and launchd's KeepAlive brings a killed holder back.
 # Uses its own label, socket and app directory: nothing of a real installation is touched.
 set -euo pipefail
@@ -110,7 +111,7 @@ NEWBUILD="$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['holderBu
 [ "$(field "$I2" build)" = "$NEWBUILD" ] || fail "after the update the holder build differs: the app would restart it"
 pass "2. after an app update: same holder pid $PID1, terminal alive, build equal (HolderPolicy: keep)"
 
-# 3. The app's restart (only when the holder build changed) and launchd's KeepAlive.
+# 3. kickstart -k, launchd's KeepAlive, and the runner's idle restart (SIGTERM).
 launchctl kickstart -k "$DOMAIN/$LABEL" || fail "kickstart -k refused"
 for _ in $(seq 1 100); do
   I3="$(info)"; P3="$(field "$I3" pid)"
@@ -127,4 +128,13 @@ for _ in $(seq 1 150); do
 done
 [ "$P4" != "$P3" ] || fail "launchd did not bring a killed holder back (KeepAlive)"
 pass "3b. KeepAlive: a killed holder came back as pid $P4"
+# The runner's restart of an outdated holder once idle (TMUXEDO_HOLDER_RESTART=signal): SIGTERM.
+kill -TERM "$P4"
+for _ in $(seq 1 150); do
+  I5="$(info)"; P5="$(field "$I5" pid)"
+  [ "$(field "$I5" running)" = "True" ] && [ "$P5" != "$P4" ] && break
+  sleep 0.1
+done
+[ "$P5" != "$P4" ] || fail "launchd did not bring back a holder the runner ended (SIGTERM)"
+pass "3c. idle restart: a holder ended with SIGTERM came back as pid $P5"
 echo "holder-e2e: all checks passed"

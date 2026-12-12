@@ -16,13 +16,23 @@ use std::io::{self, Read, Write};
 pub const HOLDER_PROTO: u32 = 1;
 /// Hello feature: the holder honours [`SpawnSpec::keep_env`].
 pub const FEATURE_KEEP_ENV: &str = "keep_env";
+/// Hello feature: the holder refuses a request with an op or a field it does
+/// not know (an `error` naming it) instead of ignoring it. A caller built for
+/// a newer holder checks this before relying on a refusal to tell it apart.
+pub const FEATURE_STRICT_REQUESTS: &str = "strict_requests";
+/// Hello feature: the holder's binary reads a hand-off state in
+/// [`crate::state::STATE_VERSION`] (`holder --resume-state <fd>`, plan
+/// holder-reexec). The version itself is in the hello's `state_version`.
+pub const FEATURE_RESUME_STATE: &str = "resume_state";
 /// What this holder says it can do in its hello.
-pub const HOLDER_FEATURES: &[&str] = &[FEATURE_KEEP_ENV];
+pub const HOLDER_FEATURES: &[&str] = &[FEATURE_KEEP_ENV, FEATURE_STRICT_REQUESTS, FEATURE_RESUME_STATE];
 pub const MAX_MSG: usize = 4 * 1024 * 1024;
 const T_JSON: u8 = 1;
 const T_DATA: u8 = 2;
 
+/// Unknown fields are refused (see [`FEATURE_STRICT_REQUESTS`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpawnSpec {
     pub id: String,
     pub argv: Vec<String>,
@@ -65,9 +75,10 @@ pub struct PaneInfo {
     pub pipe: bool,
 }
 
-/// Client → holder.
+/// Client → holder. An unknown op or field is refused, naming it
+/// ([`FEATURE_STRICT_REQUESTS`]); holders before it ignored both.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Hello {
         proto: u32,
@@ -144,6 +155,10 @@ pub enum Event {
         /// [`HOLDER_FEATURES`]; empty from holders built before it existed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         features: Vec<String>,
+        /// The hand-off state version this holder's binary reads
+        /// ([`crate::state::STATE_VERSION`]); absent from holders before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_version: Option<u32>,
     },
     Ok {
         rid: u64,
@@ -275,6 +290,36 @@ mod tests {
         };
         let s = serde_json::to_string(&ev).unwrap();
         assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), ev);
+    }
+
+    #[test]
+    fn an_unknown_op_or_field_is_refused_by_name_proof_holder_reexec_rx_state() {
+        let e = serde_json::from_str::<Request>(r#"{"op":"list","rid":1,"later":true}"#).unwrap_err();
+        assert!(e.to_string().contains("unknown field `later`"), "{e}");
+        let e = serde_json::from_str::<Request>(
+            r#"{"op":"spawn","rid":1,"spec":{"id":"p","argv":["sh"],"cols":80,"rows":24,"later":1}}"#,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("unknown field `later`"), "{e}");
+        let e = serde_json::from_str::<Request>(r#"{"op":"reexec","rid":1}"#).unwrap_err();
+        assert!(e.to_string().contains("unknown variant `reexec`"), "{e}");
+        // What clients send today still reads.
+        let ok = Request::Spawn {
+            rid: 1,
+            spec: SpawnSpec {
+                id: "p".into(),
+                argv: vec!["sh".into()],
+                cwd: None,
+                env: BTreeMap::new(),
+                keep_env: vec!["K".into()],
+                cols: 80,
+                rows: 24,
+            },
+        };
+        let back: Request = serde_json::from_slice(&serde_json::to_vec(&ok).unwrap()).unwrap();
+        assert_eq!(back, ok);
+        assert!(HOLDER_FEATURES.contains(&FEATURE_STRICT_REQUESTS));
+        assert!(HOLDER_FEATURES.contains(&FEATURE_RESUME_STATE));
     }
 
     #[test]

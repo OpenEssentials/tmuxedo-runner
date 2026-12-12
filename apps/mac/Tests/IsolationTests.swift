@@ -243,6 +243,7 @@ final class HelperCoreTests: XCTestCase {
         XCTAssertEqual(env["TMUXEDO_SIGNER_SOCKET"], Iso.signerSocket)
         XCTAssertEqual(env["TMUXEDO_RUNNER_SOCKET_GROUP"], "601")
         XCTAssertEqual(env["TMUXEDO_LIVE_WINDOWS"], "1")
+        XCTAssertEqual(env["TMUXEDO_HOLDER_RESTART"], "signal", "the runner restarts an outdated holder once idle")
         XCTAssertEqual(r["StandardOutPath"] as? String, Iso.runnerLog)
         let h = HelperCore.holderPlist(runner: Iso.runnerPath)
         XCTAssertEqual(h["UserName"] as? String, "tmuxedo")
@@ -285,6 +286,18 @@ final class HelperCoreTests: XCTestCase {
         cmd.calls = []
         XCTAssertTrue(core(runner: bin).handle(HelperRequest(.installRuntime)).ok)
         XCTAssertFalse(cmd.calls.contains { $0.contains("bootstrap") || $0.contains("kickstart") })
+        // A new holder build while it runs: still kept (an agent may be mid-turn); the runner
+        // restarts it once the machine is idle. proof:tmuxedo-runner-releases/holder-idle-restart-apps
+        let answer = cmd.answer
+        cmd.answer = { c in
+            if c.last == "--json", c.contains("version") { return (0, #"{"holderBuild":"h1"}"#, "") }
+            if c.contains("holder-info") { return (0, #"{"running":true,"build":"h0"}"#, "") }
+            return answer(c)
+        }
+        cmd.calls = []
+        XCTAssertTrue(core(runner: bin).handle(HelperRequest(.installRuntime)).ok)
+        XCTAssertFalse(cmd.calls.contains { $0.contains("bootstrap") || $0.contains("kickstart") || $0.contains("bootout") },
+                       "\(cmd.calls)")
     }
 
     func testKillSwitchEndsEveryProcessOfTheUserAndRemovesTheDaemons() throws {

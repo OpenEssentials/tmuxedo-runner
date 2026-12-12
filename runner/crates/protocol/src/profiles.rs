@@ -16,6 +16,13 @@ use serde_json::{json, Map, Value};
 
 /// `hello.runner.features`: this runner applies profiles.
 pub const FEATURE: &str = "profiles";
+/// `hello.runner.features`: the runner serves the token-less OTLP relay
+/// (docs/design/setup-profiles.md §10): the profile's `telemetry` block is
+/// forwarded to its collector, an agent may export to the loopback receiver
+/// without a token, and `profile_status.telemetry` carries the counters.
+/// Web and the agent-env side (items `telemetry`, `plugin-telemetry-env`)
+/// point agents at the relay only on a runner that says this.
+pub const FEATURE_OTLP_RELAY: &str = "otlp-relay";
 /// The limits web enforces (`PROFILE_LIMITS`); a frame over them is cut here too.
 pub const MAX_ENV: usize = 128;
 pub const MAX_SCRIPTS: usize = 32;

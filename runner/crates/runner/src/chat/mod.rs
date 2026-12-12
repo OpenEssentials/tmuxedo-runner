@@ -2621,6 +2621,7 @@ impl Daemon {
     }
 
     async fn chat_write_turn(&mut self, sid: &str, text: &str) {
+        self.last_used = std::time::Instant::now();
         // Checkpoints (crate::checkpoint): the folder is recorded before the
         // agent sees the message, off the loop; the turn goes on from
         // `Internal::ChatCheckpointed`.

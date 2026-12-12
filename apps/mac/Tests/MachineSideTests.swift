@@ -15,7 +15,8 @@ final class HolderTests: XCTestCase {
         XCTAssertEqual(HolderPolicy.decide(running: info(false, nil), bundledBuild: "h1"), .start)
         XCTAssertEqual(HolderPolicy.decide(running: info(true, "h1"), bundledBuild: "h1"), .keep,
                        "an ordinary update (same holder code) keeps every terminal")
-        XCTAssertEqual(HolderPolicy.decide(running: info(true, "h0"), bundledBuild: "h1"), .restart(from: "h0", to: "h1"))
+        XCTAssertEqual(HolderPolicy.decide(running: info(true, "h0"), bundledBuild: "h1"), .updateWhenIdle(from: "h0", to: "h1"),
+                       "a changed holder is not restarted at launch: an agent may be mid-turn")
         XCTAssertEqual(HolderPolicy.decide(running: info(true, nil), bundledBuild: "h1"), .keepLegacy,
                        "an install.sh holder keeps its sessions until it exits")
         XCTAssertEqual(HolderPolicy.decide(running: info(true, ""), bundledBuild: "h1"), .keepLegacy)
@@ -45,15 +46,21 @@ final class HolderTests: XCTestCase {
         XCTAssertEqual(s.state, .running(build: "h1", pid: 7))
     }
 
-    func testChangedHolderIsRestartedOnce() {
+    /// proof:tmuxedo-runner-releases/holder-idle-restart-apps
+    func testChangedHolderIsKeptForTheRunnerToRestartWhenIdle() {
         let reg = FakeRegistry()
         reg.status = .enabled
         var kicks: [[String]] = []
         let (s, _) = service(holderJSON: #"{"running":true,"version":"v","pid":7,"build":"h0"}"#, registry: reg)
         s.launchctl = { kicks.append($0); return 0 }
-        XCTAssertEqual(s.ensure(bundledBuild: "h1"), .restart(from: "h0", to: "h1"))
-        XCTAssertEqual(kicks, [["kickstart", "-k", "\(HolderService.guiDomain)/dev.tmuxedo.mac.holder"]])
+        XCTAssertEqual(s.ensure(bundledBuild: "h1"), .updateWhenIdle(from: "h0", to: "h1"))
+        XCTAssertTrue(kicks.isEmpty, "the app restarted a holder an agent may be working in")
+        XCTAssertEqual(s.state, .running(build: "h0", pid: 7))
         XCTAssertEqual(reg.registered, 0, "already enabled")
+        // The runner does the restart, once idle: the app tells it how.
+        let spec = LaunchSpec.runner(binary: URL(fileURLWithPath: "/bin/true"), server: "https://x", token: "t",
+                                     signerFD: nil, workDir: nil, runtimeDir: nil)
+        XCTAssertEqual(spec.environment["TMUXEDO_HOLDER_RESTART"], "signal")
     }
 
     func testNotRunningIsStarted() {

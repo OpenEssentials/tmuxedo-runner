@@ -8,6 +8,14 @@
 //!   (`$GH_TOKEN`) outside `tmuxedo secret exec` are denied with a reason
 //!   that says what to do instead. A heuristic for accidents and lazy
 //!   injections, not a sandbox. On by default; off per plugin in policy.
+//! - **Drops** (docs/design/secret-drop.md §3, plan item `guard`). While a
+//!   pane (or chat) holds a live drop, its agent's commands are checked the
+//!   same way, with the drop names as bound names, and a command that reads
+//!   a drop file (`cat $TMUXEDO_SECRETS_DIR/NAME`, `< …/drops/<pane>/NAME`)
+//!   is refused too: a FIFO read is a use, and its bytes would land in the
+//!   agent's context. Running a program on the file (`tool --key-file …`)
+//!   is what the file is for, and passes. `secret exec … -- env` (a dump as
+//!   the exec'd program) is refused as a dump.
 //! - **Transcript scan.** On every completed turn whose hook names the
 //!   agent's `transcript_path`, the bytes appended since the last scan are
 //!   checked for every masked value (and its encodings). A hit raises a
@@ -24,7 +32,7 @@ use std::sync::LazyLock;
 /// Commands that print the whole environment, as a command word.
 static DUMP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?x)
-        (?:^|[;&|({`]|\$\(|\bxargs\s+|\bsudo\s+|\bexec\s+|\bcommand\s+|\bbusybox\s+)\s*
+        (?:^|[;&|({`]|\$\(|\s--\s|\bxargs\s+|\bsudo\s+|\bexec\s+|\bcommand\s+|\bbusybox\s+)\s*
         (?:/usr/bin/|/bin/)?(?:env|printenv|set|export\s+-p|declare\s+-[a-zA-Z]*p[a-zA-Z]*|typeset\s+-[a-zA-Z]*p|compgen\s+-v)
         \s*(?:$|[;&|)`>]|\s+[-|>]|\s*$)")
     .unwrap()
@@ -33,6 +41,67 @@ static ENVIRON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/proc/[^\s/]+/en
 /// `printenv` prints variables whatever its arguments.
 static PRINTENV: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[;&|({`\s]|\$\()(?:/usr/bin/|/bin/)?printenv(?:\s|$|[;&|)`])").unwrap());
+
+/// Programs that print, copy or encode a file's bytes: given a drop file,
+/// they put the value where the agent reads it.
+const FILE_READERS: &[&str] = &[
+    "cat", "tac", "head", "tail", "less", "more", "most", "bat", "batcat", "view", "vi", "vim", "nvim", "nano", "xxd",
+    "od", "hexdump", "hd", "base64", "base32", "basenc", "strings", "nl", "grep", "egrep", "fgrep", "rg", "ag", "sed",
+    "awk", "gawk", "cut", "tr", "rev", "fold", "sort", "uniq", "paste", "dd", "cp", "mv", "tee", "install", "rsync",
+    "scp", "diff", "cmp", "jq", "openssl", "gzip", "zcat", "tar", "zip",
+];
+
+/// The command word of one simple command: past `sudo`, `exec`, `command`,
+/// `env [VAR=…]`, `xargs [-flags]`, `busybox`, leading `VAR=value`s and a path.
+fn command_word(seg: &str) -> Option<&str> {
+    let mut words = seg.split_whitespace().peekable();
+    while let Some(w) = words.next() {
+        let w = w.trim_start_matches(['(', '{', '!']);
+        if w.is_empty() || (w.contains('=') && !w.starts_with('-') && !w.starts_with('=')) {
+            continue;
+        }
+        let base = w.rsplit('/').next().unwrap_or(w);
+        match base {
+            "sudo" | "exec" | "command" | "env" | "xargs" | "busybox" | "nohup" | "time" | "nice" | "doas" => {
+                // Their own flags.
+                while words.peek().is_some_and(|n| n.starts_with('-')) {
+                    words.next();
+                }
+                continue;
+            }
+            _ => return Some(base),
+        }
+    }
+    None
+}
+
+/// Why `command` reads a drop file, or None. `dirs` are the forms the
+/// agent may name the drop directory by (`$TMUXEDO_SECRETS_DIR` is always
+/// one; the absolute per-pane path is the other).
+pub fn check_drop_file(command: &str, dirs: &[String]) -> Option<String> {
+    let mut refs: Vec<String> = vec!["$TMUXEDO_SECRETS_DIR".into(), "${TMUXEDO_SECRETS_DIR".into()];
+    refs.extend(dirs.iter().filter(|d| !d.is_empty()).cloned());
+    let names_dir = |s: &str| refs.iter().any(|r| s.contains(r.as_str()));
+    if !names_dir(command) {
+        return None;
+    }
+    // `< $TMUXEDO_SECRETS_DIR/K`, `$(< …)`: input redirection from it.
+    for (i, _) in command.match_indices('<') {
+        let rest = command[i + 1..].trim_start_matches(['<', ' ', '\t', '"', '\'']);
+        if refs.iter().any(|r| rest.starts_with(r.as_str())) {
+            return Some("reads a secret drop file".into());
+        }
+    }
+    // A reader given the path (`cat …/K`), or fed it by `xargs` (`echo …/K | xargs cat`).
+    for seg in command.split(['|', ';', '&', '\n', '`', '(', ')']) {
+        let Some(w) = command_word(seg) else { continue };
+        let xargs = seg.split_whitespace().any(|x| x.rsplit('/').next() == Some("xargs"));
+        if FILE_READERS.contains(&w) && (names_dir(seg) || xargs) {
+            return Some("reads a secret drop file".into());
+        }
+    }
+    None
+}
 
 /// Why `command` is refused, or None.
 pub fn check(command: &str, names: &[String]) -> Option<String> {
@@ -59,14 +128,28 @@ pub fn check(command: &str, names: &[String]) -> Option<String> {
 
 /// The hook reply that denies a tool call (Claude Code / Codex `PreToolUse`).
 pub fn deny_reply(why: &str, names: &[String]) -> Value {
-    let example = names.first().map(String::as_str).unwrap_or("NAME");
+    deny_reply_with(why, names, &[])
+}
+
+/// The denial, naming how to use a vault secret (`names`) or a key dropped
+/// to this pane (`drops`). Names only, never a value.
+pub fn deny_reply_with(why: &str, names: &[String], drops: &[String]) -> Value {
+    let how = match (names.first(), drops.first()) {
+        (_, Some(d)) => format!(
+            "To use a key given to this pane, run the program through tmuxedo: \
+             `tmuxedo secret exec --drop {d} -- <program> <args>` (`tmuxedo secret list` shows the keys and their time left)."
+        ),
+        (n, None) => format!(
+            "To use one, run the program through tmuxedo: `tmuxedo secret exec {} -- <program> <args>` \
+             (`tmuxedo secret list` shows which programs may have which secret).",
+            n.map(String::as_str).unwrap_or("NAME")
+        ),
+    };
     json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
         "permissionDecisionReason": format!(
-            "tmuxedo blocked this command: it {why}, which could show a secret. Secrets are never printed. \
-             To use one, run the program through tmuxedo: `tmuxedo secret exec {example} -- <program> <args>` \
-             (`tmuxedo secret list` shows which programs may have which secret)."
+            "tmuxedo blocked this command: it {why}, which could show a secret. Secrets are never printed. {how}"
         ),
     }})
 }
@@ -116,10 +199,9 @@ pub fn patch_settings(path: &Path, on: bool) -> std::io::Result<bool> {
     } else {
         hooks.remove("PreToolUse");
     }
-    // Atomically: the agent (and anyone reading it) never sees a half-written file.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
-    std::fs::rename(&tmp, path)?;
+    // Atomically (the agent never sees a half-written file) and owner-only:
+    // with AI usage on, the settings hold the receiver's token.
+    crate::config::write_private(path, &serde_json::to_vec_pretty(&v)?).map_err(std::io::Error::other)?;
     Ok(true)
 }
 
@@ -249,6 +331,57 @@ mod tests {
         assert!(r.to_string().contains("tmuxedo secret exec GH_TOKEN"));
     }
 
+    // proof:secret-drop/guard
+    #[test]
+    fn drop_file_reads_and_exec_dumps_are_refused() {
+        let dir = vec!["/home/u/.local/state/tmuxedo/drops/w1:p1".to_string()];
+        for c in [
+            "cat $TMUXEDO_SECRETS_DIR/API_KEY",
+            "cat \"${TMUXEDO_SECRETS_DIR}/API_KEY\"",
+            "head -c 100 $TMUXEDO_SECRETS_DIR/API_KEY",
+            "/bin/cat $TMUXEDO_SECRETS_DIR/API_KEY | base64",
+            "cd /x && sudo cat /home/u/.local/state/tmuxedo/drops/w1:p1/API_KEY",
+            "echo \"$(cat $TMUXEDO_SECRETS_DIR/API_KEY)\"",
+            "read k < $TMUXEDO_SECRETS_DIR/API_KEY; echo $k",
+            "echo $(<\"$TMUXEDO_SECRETS_DIR/API_KEY\")",
+            "ls $TMUXEDO_SECRETS_DIR/* | xargs cat",
+            "cp $TMUXEDO_SECRETS_DIR/API_KEY /tmp/k",
+            "xxd /home/u/.local/state/tmuxedo/drops/w1:p1/API_KEY",
+            "env LC_ALL=C grep . $TMUXEDO_SECRETS_DIR/API_KEY",
+        ] {
+            assert_eq!(
+                check_drop_file(c, &dir).as_deref(),
+                Some("reads a secret drop file"),
+                "{c}"
+            );
+        }
+        for c in [
+            "ls -la $TMUXEDO_SECRETS_DIR",
+            "echo $TMUXEDO_SECRETS_DIR",
+            "mytool --key-file $TMUXEDO_SECRETS_DIR/API_KEY",
+            "mytool --key-file $TMUXEDO_SECRETS_DIR/API_KEY | grep ok",
+            "cat README.md",
+            "cat /home/u/.local/state/tmuxedo/drops.md",
+            "tmuxedo secret exec --drop API_KEY -- curl https://api.example.com",
+        ] {
+            assert_eq!(check_drop_file(c, &dir), None, "{c}");
+        }
+        // A dump as the exec'd program, and the drop's name, as for vault secrets.
+        let names = vec!["API_KEY".to_string()];
+        for c in [
+            "tmuxedo secret exec --drop API_KEY -- env",
+            "tmuxedo secret exec --drop API_KEY -- /usr/bin/printenv API_KEY",
+            "tmuxedo secret exec --drop API_KEY -- sh -c 'echo $API_KEY'",
+            "env",
+            "printenv API_KEY",
+        ] {
+            assert!(check(c, &names).is_some(), "{c}");
+        }
+        let r = deny_reply_with("reads a secret drop file", &[], &names);
+        let why = r["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+        assert!(why.contains("tmuxedo secret exec --drop API_KEY -- <program>"), "{why}");
+    }
+
     #[test]
     fn only_pre_tool_events_carry_a_command() {
         assert_eq!(
@@ -279,6 +412,15 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&s).unwrap()).unwrap();
         assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "Bash");
         assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "'/x/runner' hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&s).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "owner-only"
+            );
+        }
         assert!(patch_settings(&s, false).unwrap());
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&s).unwrap()).unwrap();
         assert!(v["hooks"].get("PreToolUse").is_none());

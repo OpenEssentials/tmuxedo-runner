@@ -252,7 +252,7 @@ fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> Result<usize, String> {
 
 fn put_chunk(gw: &str, upload_id: &str, ticket: &str, n: u64, body: &[u8], sha: &str) -> Result<(), (u16, String)> {
     let url = format!("{gw}/gw/files/{upload_id}/chunks/{n}");
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::tls::agent_builder()
         .timeout(Duration::from_secs(110))
         .user_agent(&format!("tmuxedo-cli/{}", crate::VERSION))
         .build();
@@ -333,7 +333,9 @@ pub fn upload(rest: &[String]) -> Result<(), String> {
     };
     let gw = crate::config::http_base(&cfg.server);
     // What the machine already has (a resumed upload).
-    let have: Vec<u64> = ureq::get(&format!("{gw}/gw/files/{upload_id}"))
+    let have: Vec<u64> = crate::tls::agent_builder()
+        .build()
+        .get(&format!("{gw}/gw/files/{upload_id}"))
         .set("Authorization", &format!("Ticket {ticket}"))
         .call()
         .ok()
@@ -382,7 +384,9 @@ pub fn upload(rest: &[String]) -> Result<(), String> {
         eprint!("\r{} of {} chunks", n + 1, count);
     }
     eprintln!();
-    let done = ureq::post(&format!("{gw}/gw/files/{upload_id}/complete"))
+    let done = crate::tls::agent_builder()
+        .build()
+        .post(&format!("{gw}/gw/files/{upload_id}/complete"))
         .set("Authorization", &format!("Ticket {ticket}"))
         .timeout(Duration::from_secs(110))
         .send_json(json!({ "fileSha256": whole }));

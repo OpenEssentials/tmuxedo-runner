@@ -5,6 +5,7 @@ import {
   sealDrop, sealKeyFingerprint, ttlLabel, validDropId, validProgram, type DropPolicy,
 } from '../src/drop.js';
 import { openWith } from '../src/seal.js';
+import { parseRunnerFrame } from '../src/frames.js';
 
 const f = JSON.parse(readFileSync(new URL('../fixtures/secrets.json', import.meta.url), 'utf8'));
 const policy: DropPolicy = { name: 'OPENAI_API_KEY', target: { kind: 'pane', id: 'w1:p2' }, ttlSec: DROP_DEFAULT_TTL_S, uses: 'once', modes: ['exec'], programs: ['gh'] };
@@ -80,5 +81,24 @@ describe('secret drop seal (docs/design/secret-drop.md)', () => {
   it('labels TTLs', () => {
     expect(ttlLabel(300)).toBe('5 min');
     expect(ttlLabel(3600)).toBe('1 h');
+  });
+});
+
+describe('drop frames (fixtures/secrets.json, checked by the runner too)', () => {
+  it('the drop frame carries the sealed policy beside the same clear one, and no value', () => {
+    const drop = f.frames.gatewayToRunner.find((x: { t: string }) => x.t === 'drop');
+    const inner = JSON.parse(text(openWith(f.runnerPrivate, drop.sealed, dropContext('m-fixture', drop.id)))!);
+    expect({ name: inner.name, target: { kind: 'pane', id: inner.target.pane }, ttlSec: inner.ttl_s, uses: inner.uses, modes: inner.modes, programs: inner.programs })
+      .toEqual({ name: drop.name, target: drop.target, ttlSec: drop.ttlSec, uses: drop.uses, modes: drop.modes, programs: drop.programs });
+    expect(JSON.stringify(f.frames)).not.toContain(inner.value);
+  });
+
+  it('the gateway reads drop_ack and drop_ended from a runner proof:secret-drop/runner', () => {
+    for (const fr of f.frames.runnerToGateway.filter((x: { t: string }) => x.t.startsWith('drop_'))) {
+      const r = parseRunnerFrame(JSON.stringify(fr));
+      expect(r).toEqual({ ok: true, frame: fr });
+    }
+    expect(parseRunnerFrame(JSON.stringify({ t: 'drop_ack', id: 'd_fixture123' }))).toMatchObject({ ok: false, reason: 'bad_drop_ack' });
+    expect(parseRunnerFrame(JSON.stringify({ t: 'drop_ended', id: 'd_fixture123', reason: 'used', uses: -1 }))).toMatchObject({ ok: false });
   });
 });

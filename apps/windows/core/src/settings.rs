@@ -153,6 +153,8 @@ impl AppSettings {
             observe_only: self.observe_only,
             allow_user: self.allow_user.clone(),
             confirm_timeout: self.confirm_on_pc.then_some(self.confirm_timeout),
+            // Set by the full-access supervisor, which owns the holder task.
+            holder_task: false,
         }
     }
 

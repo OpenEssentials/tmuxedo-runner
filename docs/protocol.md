@@ -649,7 +649,7 @@ The fields `turn.done` already carries in `usage` (`inputTokens`, `outputTokens`
 
 | Field | Meaning | Claude Code: from `result` (unless named) |
 |---|---|---|
-| `models` | Per model: `{<model>: {inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd}}` (a turn with helpers on other models has several entries) | `modelUsage.<model>.inputTokens`, `.outputTokens`, `.cacheReadInputTokens`, `.cacheCreationInputTokens`, `.costUSD` |
+| `models` | Per model: `{<model>: {inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd}}` (a turn with helpers on other models has several entries) | `model_usage_since_last_result.<model>` (this turn alone), else `modelUsage.<model>` (the session so far, from an older CLI): `.inputTokens`, `.outputTokens`, `.cacheReadInputTokens`, `.cacheCreationInputTokens`, `.costUSD` |
 | `cacheWrite5mTokens`, `cacheWrite1hTokens` | The cache writes split by how long they live | `usage.cache_creation.ephemeral_5m_input_tokens`, `.ephemeral_1h_input_tokens` |
 | `numTurns` | How many model turns the agent took | `num_turns` |
 | `durationApiMs` | The time spent waiting on the model | `duration_api_ms` |
@@ -705,6 +705,40 @@ Web marks the secret (the rotate banner) and pushes (`machine_health` group).
 `github.com/org/repo`, or `path:<machineId>:<abs>`). A new pane whose cwd is in a project gets that env over the machine's
 (pane > project > machine > user; null unsets); bash and zsh panes get a cd hook in shell-init.sh that asks `project.env` on every
 directory change and exports or restores accordingly.
+## Secret drop
+
+Design: [design/secret-drop.md](design/secret-drop.md). A key handed to one pane or chat for a few minutes. The giver's client seals
+it to the runner's key (`packages/protocol/src/drop.ts`, `runner/crates/protocol/src/drop.rs`; vectors and frames in
+`fixtures/secrets.json`, checked from both sides) under `<machineId>|drop:<id>`, plaintext
+`{v: 1, name, value, target: {pane} | {chat}, uses, ttl_s, modes, programs}`, and a mask copy under `<machineId>|mask:drop:<id>`,
+plaintext `{v: 1, name, value}`. Web and the gateway see ciphertext only. The runner lists `secret_drop` in `hello.runner.features`
+once a drop can also be used (`tmuxedo secret exec --drop`); the gateway sends `drop` and `drop_revoke` only to such a runner.
+It lists `secret_drop_guard` when its agent hook guard also covers drops (env dumps, `$NAME`, drop-file reads in the pane
+holding the drop; design/secret-drop.md §13).
+Every object below, and the sealed plaintexts, are read **strictly**: a field the runner does not know is refused by name.
+Web gives a drop with the runner method `secret.drop` over `machine.call` (params `DropCallParams`: `{id, name, target: {pane} | {chat},
+uses, ttl_s, modes, programs, sealed}`, read as strictly; the answer is `{expiresAt}` or the error codes of `drop_ack` below), served
+from the gateway only (`forbidden` on the local socket). The agent uses a drop with `tmuxedo secret exec --drop NAME -- <cmd>`
+(design §12).
+
+| Frame | Direction | Fields | Meaning |
+|---|---|---|---|
+| `drop` | gateway → runner | `id` (`d_` + 8–62 base64url), `name` (`[A-Z_][A-Z0-9_]{0,63}`), `target` {`kind`: `pane`\|`chat`, `id`}, `ttlSec` (60–3600), `uses` (`once`\|`until_expiry`), `modes` (`["exec"]`\|`["exec","file"]`), `programs` (0–16), `sealed` | The drop request's clear policy and the sealed drop. The runner opens it, refuses it unless the sealed policy equals the clear one, adds the value (and its encodings) to the mask set, **then** answers `drop_ack`. The value stays in memory only, zeroized when the drop ends; it stays in the mask set 30 days. TTL runs from the ack. |
+| `drop_revoke` | gateway → runner | `id` | End it now: `drop_ended {reason: "revoked"}`, or `drop_ack {error: no_drop}` for an id the runner does not hold. |
+| `drop_ack` | runner → gateway | `id`, `expiresAt` (unix ms) \| `error` {`code`, `message`, `field`?} | Codes: `unknown_field` (`field` names it, e.g. `asVar`, `target.window`, `sealed.argv`, or `modes` for an unknown mode), `bad_request` (`field`), `no_key`, `open_failed` (wrong key or context), `policy_mismatch`, `feature_missing` (`file` mode on a runner without `secret_drop_file`), `target_gone`, `id_taken` (an id given before), `no_drop`. `id` is `""` when the frame's id could not be read. |
+| `drop_ended` | runner → gateway | `id`, `reason` (`expired`\|`used`\|`revoked`\|`target_gone`\|`replaced`), `uses` | The value is gone from the runner's memory. `replaced`: a newer drop of the same name for the same target was accepted. Not sent at runner exit (the connection goes with it): web ends a drop whose runner disconnected. |
+
+`secrets` also carries `dropMasks`? [{`id`, `sealed`}]: the mask copies of the machine's drops of the last 30 days (whole list each
+time; only to a `secret_drop` runner). The runner opens them only into the masker, so a ring replay after a restart is masked too;
+an expired drop stays expired.
+
+A runner listing `secret_drop_note` (design §14) **tells** the target after the ack: a note with the name, how to use it, the
+uses, the allowed programs and the time left, never the value. A chat gets it as a message (`clientMsgId` `drop:<id>`, queued
+behind a running turn); a pane gets it typed (bracketed paste, Enter) only while an agent runs there with no open decision, and
+waits until then, at most until the drop ends (a shell is never typed into). Local `secret.list` (read strictly: `unknown_field`)
+answers `{secrets, drops: [{name, target {kind, id}, uses, used, programs, expiresAt, leftS, use}]}`: the caller's pane's or
+chat's drops (every drop for a caller outside tmuxedo); an older runner leaves `drops` out.
+
 ## Setup profiles
 
 A machine's **effective setup profile** (docs/design/setup-profiles.md §3–§7) reaches its runner as a `profile` frame. Only a runner whose `hello.runner.features` lists `profiles` gets one; to an older runner the gateway sends nothing and drops any `profile_status` it sends. Fixtures: `packages/protocol/fixtures/profiles.json`, checked by both parsers.
@@ -1673,4 +1707,20 @@ them to the runner, which turns the counters its plugin names into tokens and co
   event `usage_metered` (`events.subscribe` with `usage.metered`): `{paneId | chatId, plugin, runId?, stepId?,
   index?, tokens, costUsd, addedTokens, addedCostUsd, metered}`, totals since the runner started. An API-key login's points also add to that plugin's `usage` record's `metered` total for today (above), which the gauges show. Nothing leaves the
   machine but these numbers; the session id never does.
+- **The token-less relay** (docs/design/setup-profiles.md §10, D-SP6; code `usage/relay.rs`, `relay_daemon.rs`). A
+  runner whose `hello.runner.features` lists `otlp-relay` forwards telemetry to the collector its effective setup
+  profile's `telemetry` block names. While that block is there, the same listener takes a second class of request:
+  **no `Authorization` header at all** (a wrong token is still `401`), `POST /v1/metrics`, `/v1/logs` or
+  `/v1/traces`, any content type and encoding. Those are forwarded only, never metered. A request with the token is
+  metered as above and forwarded too. Bodies go byte for byte (gzip passed through) to `<endpoint>/v1/<signal>` with
+  the profile's headers added; a signal the profile does not list is answered `200` and not sent. Header values
+  from secrets are fetched with purpose `{kind: "telemetry"}` (web grants binding `{kind: "telemetry"}` for each
+  `telemetry.headers.*.secret`; no other purpose matches it), held in the relay's memory only and fetched again
+  every 10 minutes. HTTPS only (`http` to a loopback collector). Queue: 8 MiB or 2,000 exports, the oldest
+  dropped; 429, 5xx and network errors retry with backoff from 1 s doubling to 5 minutes, honouring
+  `Retry-After`; any other answer drops the export. Without the secrets, exports are dropped and the step says
+  "Telemetry token unavailable". The pass reports a step `telemetry`, and `profile_status.telemetry` carries
+  `{forwarded, dropped, retried, queued, lastError?}` (sent again on the slow tick when they move). A `telemetry`
+  field this runner does not know fails the step and names it (`telemetry.<field>: unknown field`). Without
+  telemetry in the profile, a token-less request is `401`, as before.
 

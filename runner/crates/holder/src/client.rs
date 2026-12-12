@@ -50,6 +50,9 @@ pub struct HolderClient {
     pub build: Option<String>,
     /// The holder's hello features (`wire::HOLDER_FEATURES`; empty from an older one).
     pub features: Vec<String>,
+    /// The hand-off state version the holder reads (`state::STATE_VERSION`;
+    /// None from a holder older than holder re-exec).
+    pub state_version: Option<u32>,
 }
 
 async fn read_one(s: &mut (impl AsyncReadExt + Unpin)) -> io::Result<Msg> {
@@ -75,7 +78,7 @@ impl HolderClient {
             client: client.into(),
         }))
         .await?;
-        let (version, pid, build, features) = match read_one(&mut s).await? {
+        let (version, pid, build, features, state_version) = match read_one(&mut s).await? {
             Msg::Json(j) => match serde_json::from_slice::<Event>(&j) {
                 Ok(Event::Hello {
                     proto,
@@ -83,7 +86,8 @@ impl HolderClient {
                     pid,
                     build,
                     features,
-                }) if proto == HOLDER_PROTO => (version, pid, build, features),
+                    state_version,
+                }) if proto == HOLDER_PROTO => (version, pid, build, features, state_version),
                 Ok(Event::Error { message, .. }) => return Err(io::Error::new(io::ErrorKind::Unsupported, message)),
                 _ => {
                     return Err(io::Error::new(
@@ -168,6 +172,7 @@ impl HolderClient {
                 pid,
                 build,
                 features,
+                state_version,
             },
             erx,
         ))

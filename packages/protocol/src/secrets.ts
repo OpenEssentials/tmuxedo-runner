@@ -24,7 +24,7 @@ const PKCS8_X25519 = Buffer.from('302e020100300506032b656e04220420', 'hex');
 const SPKI_X25519 = Buffer.from('302a300506032b656e032100', 'hex');
 
 /** What a runner may ask for (`secret_req.purpose.kind`). */
-export const SECRET_PURPOSES = ['exec', 'mcp', 'agent', 'git', 'pane', 'ssh', 'task', 'script'] as const;
+export const SECRET_PURPOSES = ['exec', 'mcp', 'agent', 'git', 'pane', 'ssh', 'task', 'script', 'telemetry'] as const;
 export type SecretPurposeKind = (typeof SECRET_PURPOSES)[number];
 
 export interface SecretPurpose {
@@ -52,7 +52,8 @@ export interface SecretReqFrame { t: 'secret_req'; id: string; names: string[]; 
 /** gateway → runner: the answer to either. */
 export interface SecretResFrame { t: 'secret_res'; id: string; result?: Record<string, unknown>; error?: { code: string; message?: string } }
 /** gateway → runner: the mask list and the machine's secret policy (after `welcome` and on change). */
-export interface SecretsFrame { t: 'secrets'; mask?: string; policy?: SecretsPolicy; revoked?: string[] }
+/** `dropMasks`: the mask copies of the machine's secret drops of the last 30 days (drop.ts), only to a runner listing `secret_drop`. */
+export interface SecretsFrame { t: 'secrets'; mask?: string; policy?: SecretsPolicy; revoked?: string[]; dropMasks?: { id: string; sealed: string }[] }
 
 /** Names only (no values): what the runner may tell agents and what it may cache offline. */
 export interface SecretsPolicy {
@@ -72,7 +73,9 @@ export type SecretBinding =
   | { kind: 'pane' }
   | { kind: 'task'; accounts: string[] }
   /** Derived from the machine's effective setup profile, never stored on a secret. */
-  | { kind: 'script'; scriptId: string };
+  | { kind: 'script'; scriptId: string }
+  /** The OTLP relay's header secrets (setup-profiles.md §8.3): derived from the profile's `telemetry.headers`; only purpose `telemetry` gets them. */
+  | { kind: 'telemetry' };
 
 /** Plaintext of an answer: name → value (and the version each came from). */
 export interface SecretAnswer { values: Record<string, string>; versions: Record<string, number> }

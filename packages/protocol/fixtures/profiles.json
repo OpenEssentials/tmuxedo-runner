@@ -98,7 +98,8 @@
       "name": "drift",
       "raw": {"t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "drift", "steps": [{"entry": "plugins.claude", "result": "ok", "ms": 0}, {"entry": "scripts.hello", "result": "changed", "ms": 1200}], "drift": [{"entry": "plugins.claude", "detail": "turned off on this machine"}, {"entry": "scripts.hello", "detail": "check exited with 1"}], "at": 1764000000000},
       "parsed": {"t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "drift", "steps": [{"entry": "plugins.claude", "result": "ok", "ms": 0}, {"entry": "scripts.hello", "result": "changed", "ms": 1200}], "drift": [{"entry": "plugins.claude", "detail": "turned off on this machine"}, {"entry": "scripts.hello", "detail": "check exited with 1"}], "at": 1764000000000}
-    }
+    },
+    { "name": "telemetry", "raw": {"t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "failed", "steps": [{"entry": "telemetry", "result": "failed", "ms": 0, "error": "Telemetry token unavailable: no secret named OTLP_TOKEN reaches this machine (Settings → Secrets)"}], "telemetry": {"forwarded": 12, "dropped": 3, "retried": 1.6, "queued": -2, "lastError": "Telemetry token unavailable: no secret named OTLP_TOKEN reaches this machine (Settings → Secrets)", "extra": "x"}, "at": 7}, "parsed": {"t": "profile_status", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "failed", "steps": [{"entry": "telemetry", "result": "failed", "ms": 0, "error": "Telemetry token unavailable: no secret named OTLP_TOKEN reaches this machine (Settings → Secrets)"}], "telemetry": {"forwarded": 12, "dropped": 3, "retried": 2, "queued": 0, "lastError": "Telemetry token unavailable: no secret named OTLP_TOKEN reaches this machine (Settings → Secrets)"}, "at": 7} }
   ],
   "logs": [
     {

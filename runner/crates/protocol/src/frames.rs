@@ -2,7 +2,7 @@
 //! wire names (camelCase); `t` is the frame type.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::PROTOCOL_VERSION;
 
@@ -274,6 +274,13 @@ pub struct ErrorBody {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// One mask copy of a secret drop in a `secrets` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropMask {
+    pub id: String,
+    pub sealed: String,
 }
 
 /// A field that is present (even as `null`) is `Some`; only an absent one is `None` (`default`).
@@ -638,6 +645,9 @@ pub enum GatewayFrame {
     },
     /// The machine's secret policy (names and bindings, no values), the
     /// sealed mask list, and names to forget; after `welcome` and on change.
+    /// `dropMasks`: the mask copies of the secret drops of the last 30 days
+    /// (crate::drop; only to a runner listing `secret_drop`), each sealed under
+    /// `<machine>|mask:drop:<id>`; the whole list each time.
     Secrets {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mask: Option<String>,
@@ -645,7 +655,16 @@ pub enum GatewayFrame {
         policy: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revoked: Option<Vec<String>>,
+        #[serde(default, rename = "dropMasks", skip_serializing_if = "Option::is_none")]
+        drop_masks: Option<Vec<DropMask>>,
     },
+    /// A secret drop (crate::drop, docs/protocol.md "Secret drop"): the whole
+    /// object, read strictly by [`crate::drop::parse_frame`] so an unknown
+    /// field is answered `drop_ack {error: unknown_field}` naming it.
+    Drop(Map<String, Value>),
+    /// End a drop now ("Revoke now"); read strictly by [`crate::drop::parse_revoke`].
+    #[serde(rename = "drop_revoke")]
+    DropRevoke(Map<String, Value>),
     /// Live view (crate::live): how many sockets watch `stream`; 0 starts
     /// the runner's no-viewer idle clock. `who` names them (display names
     /// only) so the machine can say it is watched or controlled; absent from
@@ -705,6 +724,8 @@ const KNOWN: &[&str] = &[
     "chat_detach",
     "secret_res",
     "secrets",
+    "drop",
+    "drop_revoke",
     "away_res",
     "live_viewers",
     "ping",

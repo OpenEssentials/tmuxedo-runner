@@ -157,6 +157,16 @@ pub fn mask_context(machine: &str) -> String {
     format!("{machine}|mask")
 }
 
+/// A secret drop's context (docs/design/secret-drop.md §2): binds the blob to one drop on one machine.
+pub fn drop_context(machine: &str, id: &str) -> String {
+    format!("{machine}|drop:{id}")
+}
+
+/// A drop's mask copy (§4.1): opened only into the masker.
+pub fn drop_mask_context(machine: &str, id: &str) -> String {
+    format!("{machine}|mask:drop:{id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
