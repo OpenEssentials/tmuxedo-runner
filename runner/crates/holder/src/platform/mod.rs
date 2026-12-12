@@ -13,6 +13,8 @@ pub mod paths;
 pub mod pipe;
 pub mod spawn;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

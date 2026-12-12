@@ -24,7 +24,20 @@ pub const FEATURE_STRICT_REQUESTS: &str = "strict_requests";
 /// [`crate::state::STATE_VERSION`] (`holder --resume-state <fd>`, plan
 /// holder-reexec). The version itself is in the hello's `state_version`.
 pub const FEATURE_RESUME_STATE: &str = "resume_state";
+/// Hello feature: the holder takes the [`Request::Reexec`] op and becomes a
+/// newer binary in place, keeping its pid, every pane and every byte (plan
+/// holder-reexec). Linux only so far; on macOS once rx-macos lands.
+pub const FEATURE_REEXEC: &str = "reexec";
 /// What this holder says it can do in its hello.
+#[cfg(target_os = "linux")]
+pub const HOLDER_FEATURES: &[&str] = &[
+    FEATURE_KEEP_ENV,
+    FEATURE_STRICT_REQUESTS,
+    FEATURE_RESUME_STATE,
+    FEATURE_REEXEC,
+];
+/// What this holder says it can do in its hello.
+#[cfg(not(target_os = "linux"))]
 pub const HOLDER_FEATURES: &[&str] = &[FEATURE_KEEP_ENV, FEATURE_STRICT_REQUESTS, FEATURE_RESUME_STATE];
 pub const MAX_MSG: usize = 4 * 1024 * 1024;
 const T_JSON: u8 = 1;
@@ -138,6 +151,18 @@ pub enum Request {
     PaneOf {
         rid: u64,
         pid: u32,
+    },
+    /// Become the binary at `exe` in place ([`FEATURE_REEXEC`]): stop taking
+    /// ops, let the ones running finish, park every pane's reader, hand the
+    /// state and the fds to `exe holder --resume-state <fd>` through
+    /// execve. The pid, the children and every byte stay. `exe` is checked
+    /// first (`exe version --json` must read this holder's state version);
+    /// any failure before execve answers an error saying why and the holder
+    /// carries on as it was. On success there is no answer: every
+    /// connection ends, and a reconnect's hello carries the new build.
+    Reexec {
+        rid: u64,
+        exe: String,
     },
 }
 
@@ -301,8 +326,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("unknown field `later`"), "{e}");
-        let e = serde_json::from_str::<Request>(r#"{"op":"reexec","rid":1}"#).unwrap_err();
-        assert!(e.to_string().contains("unknown variant `reexec`"), "{e}");
+        let e = serde_json::from_str::<Request>(r#"{"op":"teleport","rid":1}"#).unwrap_err();
+        assert!(e.to_string().contains("unknown variant `teleport`"), "{e}");
         // What clients send today still reads.
         let ok = Request::Spawn {
             rid: 1,
@@ -320,6 +345,29 @@ mod tests {
         assert_eq!(back, ok);
         assert!(HOLDER_FEATURES.contains(&FEATURE_STRICT_REQUESTS));
         assert!(HOLDER_FEATURES.contains(&FEATURE_RESUME_STATE));
+    }
+
+    #[test]
+    fn reexec_names_its_binary_and_refuses_other_fields_proof_holder_reexec_rx_linux() {
+        let r: Request = serde_json::from_str(r#"{"op":"reexec","rid":4,"exe":"/opt/t/tmuxedo-runner"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::Reexec {
+                rid: 4,
+                exe: "/opt/t/tmuxedo-runner".into()
+            }
+        );
+        let e = serde_json::from_str::<Request>(r#"{"op":"reexec","rid":4,"exe":"x","args":[]}"#).unwrap_err();
+        assert!(e.to_string().contains("unknown field `args`"), "{e}");
+        assert!(
+            serde_json::from_str::<Request>(r#"{"op":"reexec","rid":4}"#).is_err(),
+            "exe is required"
+        );
+        assert_eq!(
+            HOLDER_FEATURES.contains(&FEATURE_REEXEC),
+            cfg!(target_os = "linux"),
+            "reexec is said only where it works"
+        );
     }
 
     #[test]

@@ -455,12 +455,18 @@ fn holder_resume(fd: i32) -> i32 {
     let bound = match tmuxedo_holder::server::resume_fd(fd) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("holder: {e}");
+            // The panes' fds close as this process exits: their programs
+            // end, and the service starts a fresh holder.
+            eprintln!(
+                "holder: cannot take over from the previous holder ({e}); falling back: \
+                 exiting {RESUME_FALLBACK_EXIT} so the holder is restarted, and agents come back with `claude --resume`"
+            );
             return RESUME_FALLBACK_EXIT;
         }
     };
     log!(
-        "holder {VERSION} (pid {}) resumed from state fd {fd}",
+        "holder {VERSION} build {} (pid {}) resumed from state fd {fd}",
+        tmuxedo_holder::BUILD,
         std::process::id()
     );
     match tmuxedo_holder::server::run(bound) {

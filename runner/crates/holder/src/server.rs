@@ -16,7 +16,7 @@ use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -64,6 +64,9 @@ struct Pane {
     ring: Mutex<Ring>,
     cv: Condvar,
     input: Mutex<mpsc::Sender<Vec<u8>>>,
+    /// Input chunks sent to the writer and not yet written: a re-exec waits
+    /// for none, so no keystroke is left behind in the old process.
+    queued: Arc<AtomicUsize>,
     /// The child's terminal (or pipes) and process group (or job object).
     control: Box<dyn Control>,
     pipe: bool,
@@ -95,6 +98,13 @@ impl Pane {
 
     fn signal(&self, sig: i32) -> io::Result<()> {
         self.control.signal(sig)
+    }
+
+    fn push_input(&self, bytes: Vec<u8>) {
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        if self.input.lock().unwrap().send(bytes).is_err() {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -137,6 +147,175 @@ struct Shared {
     panes: Mutex<HashMap<String, Arc<Pane>>>,
     conns: Mutex<Vec<Arc<Conn>>>,
     ring_capacity: usize,
+    /// Parks readers and reapers while a re-exec hands over.
+    gate: Gate,
+    /// Ops being handled, and whether new ones are refused (a re-exec).
+    ops: Mutex<Ops>,
+    ops_cv: Condvar,
+    /// The listening socket's and the lock's fd numbers while [`run`] serves.
+    #[cfg_attr(windows, allow(dead_code))]
+    handoff: Mutex<Option<(i32, i32)>>,
+}
+
+#[derive(Default)]
+struct Ops {
+    running: usize,
+    updating: bool,
+}
+
+impl Shared {
+    fn new(ring_capacity: usize) -> Shared {
+        Shared {
+            panes: Mutex::new(HashMap::new()),
+            conns: Mutex::new(Vec::new()),
+            ring_capacity,
+            gate: Gate::new(),
+            ops: Mutex::new(Ops::default()),
+            ops_cv: Condvar::new(),
+            handoff: Mutex::new(None),
+        }
+    }
+
+    /// Count an op in, unless a re-exec is under way.
+    fn begin_op(&self) -> bool {
+        let mut o = self.ops.lock().unwrap();
+        if o.updating {
+            return false;
+        }
+        o.running += 1;
+        true
+    }
+
+    fn end_op(&self) {
+        self.ops.lock().unwrap().running -= 1;
+        self.ops_cv.notify_all();
+    }
+}
+
+/// Readers and reapers pass through here. While it is paused, a reader
+/// parks before its next read (so every byte it took is in the ring) and a
+/// reaper parks before it reaps (so a child that exits stays a zombie the
+/// next binary reaps). Only Linux readers can be woken from their wait
+/// (poll on a wake pipe); elsewhere nothing pauses, as there is no re-exec.
+struct Gate {
+    st: Mutex<GateSt>,
+    cv: Condvar,
+    #[cfg(target_os = "linux")]
+    wake: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
+}
+
+#[derive(Default)]
+struct GateSt {
+    paused: bool,
+    readers: usize,
+    parked: usize,
+}
+
+/// A reader counted in by [`Gate::reader`], counted out on drop.
+struct ReaderIn<'a>(&'a Gate);
+
+impl Drop for ReaderIn<'_> {
+    fn drop(&mut self) {
+        self.0.st.lock().unwrap().readers -= 1;
+        self.0.cv.notify_all();
+    }
+}
+
+impl Gate {
+    fn new() -> Gate {
+        Gate {
+            st: Mutex::new(GateSt::default()),
+            cv: Condvar::new(),
+            #[cfg(target_os = "linux")]
+            wake: platform::linux::wake_pipe().ok(),
+        }
+    }
+
+    fn reader(&self) -> ReaderIn<'_> {
+        self.st.lock().unwrap().readers += 1;
+        ReaderIn(self)
+    }
+
+    /// Park while paused; then, where it can be woken, wait until `fd` has
+    /// something to read. Returns when the reader may read.
+    fn before_read(&self, fd: Option<i32>) {
+        loop {
+            {
+                let mut st = self.st.lock().unwrap();
+                if st.paused {
+                    st.parked += 1;
+                    self.cv.notify_all();
+                    while st.paused {
+                        st = self.cv.wait(st).unwrap();
+                    }
+                    st.parked -= 1;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if let (Some(fd), Some((wr, _))) = (fd, self.wake.as_ref()) {
+                use std::os::fd::AsRawFd;
+                if !platform::linux::wait_readable(fd, wr.as_raw_fd()) {
+                    continue;
+                }
+            }
+            let _ = fd;
+            return;
+        }
+    }
+
+    /// Run `reap` (reap the child and record its exit) unless paused; while
+    /// paused, wait. The gate is held while it runs, so a pause never comes
+    /// between the reap and the record.
+    /// Elsewhere the reaper blocks inside `reap` (nothing pauses there), so
+    /// it must not hold the gate.
+    fn reap<R>(&self, reap: impl FnOnce() -> R) -> R {
+        if !cfg!(target_os = "linux") {
+            return reap();
+        }
+        let mut st = self.st.lock().unwrap();
+        while st.paused {
+            st = self.cv.wait(st).unwrap();
+        }
+        reap()
+    }
+
+    /// Stop every reader before its next read. Err (and nothing paused)
+    /// when some reader does not park in time: it is in a read that cannot
+    /// be woken.
+    #[cfg(target_os = "linux")]
+    fn pause(&self, within: Duration) -> Result<(), String> {
+        use std::time::Instant;
+        let Some((_, ww)) = self.wake.as_ref() else {
+            return Err("no wake pipe: readers cannot be paused".into());
+        };
+        let until = Instant::now() + within;
+        let mut st = self.st.lock().unwrap();
+        st.paused = true;
+        platform::linux::wake(ww);
+        while st.parked < st.readers {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let (parked, readers) = (st.parked, st.readers);
+                drop(st);
+                self.resume();
+                return Err(format!("only {parked} of {readers} pane readers stopped in time"));
+            }
+            st = self.cv.wait_timeout(st, left).unwrap().0;
+        }
+        Ok(())
+    }
+
+    /// Let readers and reapers go on (a re-exec that failed).
+    #[cfg(target_os = "linux")]
+    fn resume(&self) {
+        let mut st = self.st.lock().unwrap();
+        if let Some((rd, _)) = self.wake.as_ref() {
+            platform::linux::drain(rd);
+        }
+        st.paused = false;
+        drop(st);
+        self.cv.notify_all();
+    }
 }
 
 pub struct Bound {
@@ -152,11 +331,7 @@ pub fn bind(cfg: &Config) -> io::Result<Bound> {
     Ok(Bound {
         listener,
         _lock: lock,
-        shared: Arc::new(Shared {
-            panes: Mutex::new(HashMap::new()),
-            conns: Mutex::new(Vec::new()),
-            ring_capacity: cfg.ring_capacity.max(1024),
-        }),
+        shared: Arc::new(Shared::new(cfg.ring_capacity.max(1024))),
     })
 }
 
@@ -167,6 +342,10 @@ pub fn run(bound: Bound) -> io::Result<()> {
         _lock,
         shared,
     } = bound;
+    #[cfg(unix)]
+    {
+        *shared.handoff.lock().unwrap() = Some(platform::handoff_fds(&listener, &_lock));
+    }
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
         let shared = shared.clone();
@@ -218,7 +397,23 @@ fn serve_conn(shared: Arc<Shared>, stream: Stream) {
     loop {
         match wire::read_msg(&mut rd) {
             Ok(Msg::Json(j)) => match serde_json::from_slice::<Request>(&j) {
-                Ok(req) => handle(&shared, &conn, req),
+                Ok(Request::Reexec { rid, exe }) => {
+                    // Returns only when the re-exec did not happen.
+                    let message = reexec(&shared, Path::new(&exe));
+                    log_line(&format!("re-exec into {exe} refused, carrying on: {message}"));
+                    conn.event(&Event::Error { rid, message });
+                }
+                Ok(req) if shared.begin_op() => {
+                    handle(&shared, &conn, req);
+                    shared.end_op();
+                }
+                Ok(req) => {
+                    let rid = req_rid(&req);
+                    conn.event(&Event::Error {
+                        rid,
+                        message: "holder is updating: try again on a new connection".into(),
+                    });
+                }
                 // An op or a field this holder does not know is refused,
                 // naming it, never ignored: a caller built for a newer holder
                 // then fails loudly here instead of getting the old behaviour.
@@ -229,7 +424,7 @@ fn serve_conn(shared: Arc<Shared>, stream: Stream) {
             Ok(Msg::Data { id, bytes, .. }) => {
                 let pane = shared.panes.lock().unwrap().get(&id).cloned();
                 if let Some(p) = pane {
-                    let _ = p.input.lock().unwrap().send(bytes);
+                    p.push_input(bytes);
                 }
             }
             Err(_) => break,
@@ -263,9 +458,31 @@ fn refusal(raw: &[u8], e: &serde_json::Error) -> Event {
     }
 }
 
+/// The `rid` a request carries (0 for those that carry none).
+fn req_rid(req: &Request) -> u64 {
+    match req {
+        Request::Spawn { rid, .. }
+        | Request::SpawnPipe { rid, .. }
+        | Request::List { rid }
+        | Request::Attach { rid, .. }
+        | Request::Kill { rid, .. }
+        | Request::Remove { rid, .. }
+        | Request::PaneOf { rid, .. }
+        | Request::Reexec { rid, .. } => *rid,
+        Request::Hello { .. } | Request::Detach { .. } | Request::Resize { .. } => 0,
+    }
+}
+
+/// One line on the holder's stderr (its log under the service).
+fn log_line(msg: &str) {
+    eprintln!("holder (pid {}): {msg}", std::process::id());
+}
+
 fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, req: Request) {
     match req {
         Request::Hello { .. } => {}
+        // Taken in serve_conn, before ops are counted.
+        Request::Reexec { .. } => {}
         Request::Spawn { rid, spec } => match spawn(shared, spec) {
             Ok(pid) => {
                 conn.event(&Event::Ok {
@@ -563,6 +780,17 @@ fn start_with(shared: &Arc<Shared>, meta: Meta, child: Spawned, ring: Ring) -> u
     } = child;
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
     let pipe = meta.pipe;
+    let queued = Arc::new(AtomicUsize::new(0));
+    // The fd the reader waits on (Linux: so a re-exec can park it between
+    // reads): the PTY master, or the pipe child's stdout.
+    let read_fd = {
+        let f = control.handoff_fds();
+        if pipe {
+            f.stdout
+        } else {
+            f.master
+        }
+    };
 
     let pane = Arc::new(Pane {
         id: meta.id.clone(),
@@ -573,6 +801,7 @@ fn start_with(shared: &Arc<Shared>, meta: Meta, child: Spawned, ring: Ring) -> u
         ring: Mutex::new(ring),
         cv: Condvar::new(),
         input: Mutex::new(in_tx.clone()),
+        queued: queued.clone(),
         control,
         pipe,
         keep_env: meta.keep_env,
@@ -581,23 +810,31 @@ fn start_with(shared: &Arc<Shared>, meta: Meta, child: Spawned, ring: Ring) -> u
 
     // Input: its own thread, so a child that is not reading stdin can never
     // block the output reader (which also writes query answers).
-    thread::spawn(move || {
-        while let Ok(bytes) = in_rx.recv() {
-            if writer.write_all(&bytes).is_err() {
-                return;
+    {
+        let queued = queued.clone();
+        thread::spawn(move || {
+            while let Ok(bytes) = in_rx.recv() {
+                let ok = writer.write_all(&bytes).is_ok();
+                let _ = writer.flush();
+                queued.fetch_sub(1, Ordering::SeqCst);
+                if !ok {
+                    return;
+                }
             }
-            let _ = writer.flush();
-        }
-    });
+        });
+    }
 
     // Output: drain continuously into the ring.
     {
         let pane = pane.clone();
         let cap = shared.ring_capacity;
+        let shared = shared.clone();
         thread::spawn(move || {
+            let _in = shared.gate.reader();
             let mut q = (!pipe).then(QueryAnswerer::default);
             let mut chunk = vec![0u8; READ_CHUNK];
             loop {
+                shared.gate.before_read(read_fd);
                 let n = match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => 0,
                     Ok(n) => n,
@@ -619,7 +856,10 @@ fn start_with(shared: &Arc<Shared>, meta: Meta, child: Spawned, ring: Ring) -> u
                 if let Some(q) = q.as_mut() {
                     let answer = q.scan(&chunk[..n]);
                     if !answer.is_empty() {
-                        let _ = in_tx.send(answer);
+                        queued.fetch_add(1, Ordering::SeqCst);
+                        if in_tx.send(answer).is_err() {
+                            queued.fetch_sub(1, Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -631,8 +871,15 @@ fn start_with(shared: &Arc<Shared>, meta: Meta, child: Spawned, ring: Ring) -> u
         let pane = pane.clone();
         let shared = shared.clone();
         thread::spawn(move || {
-            let info = wait();
-            *pane.exited.lock().unwrap() = Some(info.clone());
+            // Linux: see the exit first without reaping, so a re-exec under
+            // way leaves the child for the next binary to reap.
+            #[cfg(target_os = "linux")]
+            platform::linux::await_exit(pane.pid);
+            let info = shared.gate.reap(|| {
+                let info = wait();
+                *pane.exited.lock().unwrap() = Some(info.clone());
+                info
+            });
             let ev = wire::encode_json(&Event::Exit {
                 id: pane.id.clone(),
                 info,
@@ -672,10 +919,14 @@ impl Control for Gone {
 /// An exited pane hands over no fds. The caller stops new ops first (rx-linux).
 #[cfg(unix)]
 pub fn snapshot(bound: &Bound) -> crate::state::HolderState {
-    use crate::state::{HolderState, PaneFds, PaneState};
     let (listener_fd, lock_fd) = platform::handoff_fds(&bound.listener, &bound._lock);
-    let mut panes: Vec<PaneState> = bound
-        .shared
+    snapshot_of(&bound.shared, listener_fd, lock_fd)
+}
+
+#[cfg(unix)]
+fn snapshot_of(shared: &Shared, listener_fd: i32, lock_fd: i32) -> crate::state::HolderState {
+    use crate::state::{HolderState, PaneFds, PaneState};
+    let mut panes: Vec<PaneState> = shared
         .panes
         .lock()
         .unwrap()
@@ -716,11 +967,122 @@ pub fn snapshot(bound: &Bound) -> crate::state::HolderState {
     HolderState {
         proto: HOLDER_PROTO,
         build: crate::BUILD.into(),
-        ring_capacity: bound.shared.ring_capacity as u64,
+        ring_capacity: shared.ring_capacity as u64,
         listener_fd,
         lock_fd,
         panes,
     }
+}
+
+/// The [`Request::Reexec`] op: become `exe` in place. Returns only when it
+/// did not happen, saying why; by then everything paused is going again and
+/// the holder carries on as it was.
+#[cfg(target_os = "linux")]
+fn reexec(shared: &Arc<Shared>, exe: &Path) -> String {
+    use platform::linux;
+    use std::time::Instant;
+    // 1. The new binary must read our state: ask it before stopping anything.
+    if let Err(e) = linux::check_binary(exe, crate::state::STATE_VERSION) {
+        return e;
+    }
+    let Some((listener_fd, lock_fd)) = *shared.handoff.lock().unwrap() else {
+        return "the holder is not serving yet".into();
+    };
+    // 2. No new ops; let the running ones finish.
+    {
+        let mut o = shared.ops.lock().unwrap();
+        if o.updating {
+            return "a re-exec is already under way".into();
+        }
+        o.updating = true;
+        let until = Instant::now() + Duration::from_secs(10);
+        while o.running > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                o.updating = false;
+                return format!("{} op(s) still running after 10 s", o.running);
+            }
+            o = shared.ops_cv.wait_timeout(o, left).unwrap().0;
+        }
+    }
+    let undo_ops = || {
+        shared.ops.lock().unwrap().updating = false;
+    };
+    // 3. Every pane's reader parks between reads and nobody reaps.
+    if let Err(e) = shared.gate.pause(Duration::from_secs(5)) {
+        undo_ops();
+        return e;
+    }
+    let fail = |e: String| {
+        shared.gate.resume();
+        undo_ops();
+        e
+    };
+    // 4. Input already sent reaches the children.
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let stuck: Vec<String> = shared
+            .panes
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.exited.lock().unwrap().is_none() && p.queued.load(Ordering::SeqCst) > 0)
+            .map(|p| p.id.clone())
+            .collect();
+        if stuck.is_empty() {
+            break;
+        }
+        if Instant::now() >= until {
+            return fail(format!("input to {} is not being read", stuck.join(", ")));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // 5. The state, into a memfd; every fd it names survives the exec.
+    let state = snapshot_of(shared, listener_fd, lock_fd);
+    let memfd = match linux::memfd_with(&crate::state::encode(&state)) {
+        Ok(f) => f,
+        Err(e) => return fail(format!("cannot write the state: {e}")),
+    };
+    use std::os::fd::AsRawFd;
+    let mut keep = vec![listener_fd, lock_fd, memfd.as_raw_fd()];
+    for p in &state.panes {
+        keep.extend([p.fds.master, p.fds.stdin, p.fds.stdout].into_iter().flatten());
+    }
+    let mut cleared = vec![];
+    let mut err = None;
+    for fd in &keep {
+        match linux::set_cloexec(*fd, false) {
+            Ok(()) => cleared.push(*fd),
+            Err(e) => {
+                err = Some(format!("cannot keep fd {fd} open across exec: {e}"));
+                break;
+            }
+        }
+    }
+    // 6. Become the new binary.
+    if err.is_none() {
+        log_line(&format!(
+            "re-exec into {} with {} pane(s), state fd {}",
+            exe.display(),
+            state.panes.len(),
+            memfd.as_raw_fd()
+        ));
+        let e = linux::exec(
+            exe,
+            &["holder".into(), "--resume-state".into(), memfd.as_raw_fd().to_string()],
+        );
+        err = Some(format!("execve {}: {e}", exe.display()));
+    }
+    for fd in cleared {
+        let _ = linux::set_cloexec(fd, true);
+    }
+    drop(memfd);
+    fail(err.unwrap_or_default())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reexec(_shared: &Arc<Shared>, _exe: &Path) -> String {
+    "re-exec is not supported on this OS yet: restart the holder instead".into()
 }
 
 /// `holder --resume-state <fd>`: read the state from `fd` and [`resume`].
@@ -749,11 +1111,7 @@ pub fn resume(state: crate::state::HolderState) -> Result<Bound, crate::state::R
         ))));
     }
     let (listener, lock) = platform::restore_listener(state.listener_fd, state.lock_fd)?;
-    let shared = Arc::new(Shared {
-        panes: Mutex::new(HashMap::new()),
-        conns: Mutex::new(Vec::new()),
-        ring_capacity: state.ring_capacity as usize,
-    });
+    let shared = Arc::new(Shared::new(state.ring_capacity as usize));
     for p in state.panes {
         let ring = Ring {
             buf: VecDeque::from(p.ring),
@@ -784,6 +1142,7 @@ pub fn resume(state: crate::state::HolderState) -> Result<Bound, crate::state::R
                     ring: Mutex::new(ring),
                     cv: Condvar::new(),
                     input: Mutex::new(in_tx),
+                    queued: Arc::new(AtomicUsize::new(0)),
                     control: Box::new(Gone),
                     pipe: meta.pipe,
                     keep_env: meta.keep_env,
