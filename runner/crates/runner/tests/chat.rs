@@ -637,6 +637,45 @@ async fn a_chat_picks_its_model_and_can_change_it() {
     assert!(!argv.last().unwrap().contains(&"--model".to_string()));
 }
 
+/// chat.models: what each chat agent here runs on, so a caller picks a model from the
+/// machine's own answer instead of probing (feature `chat_model`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_models_lists_each_agents_aliases_and_the_models_its_chats_ran_on() {
+    let mut t = Chat::start(Setup {
+        api_key: true,
+        ..Default::default()
+    })
+    .await;
+    let feats = t.hello["runner"]["features"].as_array().unwrap().clone();
+    assert!(feats.contains(&json!("chat_model")), "{feats:?}");
+    let models = |r: &Value| {
+        r["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["agent"] == "claude")
+            .cloned()
+            .expect("claude listed")
+    };
+    let r = t.h.ok("chat.models", json!({})).await;
+    assert_eq!(r["type"], "chat_models");
+    let c = models(&r);
+    assert_eq!(c["takesModel"], true);
+    assert_eq!(c["aliases"], json!(["opus", "sonnet", "haiku"]));
+    assert_eq!(c["seen"], json!([]), "no chat has run yet");
+    // A chat on sonnet: once the CLI reports the model it runs, it is seen on this machine.
+    let sid = t.start_chat(json!({ "model": "sonnet" })).await;
+    t.wait_type(&sid, "session.opened", 1).await;
+    t.send(&sid, "hello").await;
+    t.wait_type(&sid, "turn.done", 1).await;
+    let c = models(&t.h.ok("chat.models", json!({})).await);
+    let seen = c["seen"].as_array().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["model"], "sonnet");
+    assert_eq!(seen[0]["chats"], 1);
+    assert!(seen[0]["lastAt"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
 /// setup-profiles chat-mcp (cortex #20404): a chat keeps only the MCP servers it names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chat_keeps_only_its_mcp_servers_proof_setup_profiles_chat_mcp() {

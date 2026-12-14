@@ -815,6 +815,11 @@ conformance! {
         assert_eq!(r["type"], "chat_list");
         assert_eq!(r["sessions"], json!([]));
     });
+    chat_models => |h| Box::pin(async move {
+        let r = h.ok("chat.models", json!({})).await;
+        assert_eq!(r["type"], "chat_models");
+        assert!(r["agents"].is_array(), "{r}");
+    });
     chat_get => |h| Box::pin(async move {
         assert_eq!(h.fails("chat.get", json!({"session_id": "c-00000000"})).await["code"], "chat_not_found");
         assert_eq!(h.fails("chat.get", json!({})).await["code"], "invalid_params");

@@ -55,6 +55,13 @@ pub const MAX_MCP_NAME: usize = 128;
 /// process. A start with `env` on a runner without it is refused
 /// (`feature_missing`), never started without the env.
 pub const FEATURE_CHAT_ENV: &str = "chat_env";
+/// The hello feature of a runner whose `chat.start` and `chat.model` take a
+/// `model` (passed to the agent plugin's `model_flag`), and that answers
+/// `chat.models`: per chat agent, whether it takes a model, the aliases its
+/// plugin declares, and the models its chats on this machine ran on. A caller
+/// reads this instead of probing; a runner without it starts every chat on the
+/// CLI's default.
+pub const FEATURE_CHAT_MODEL: &str = "chat_model";
 /// At most this many variables in a chat's `env`.
 pub const CHAT_ENV_MAX_VARS: usize = 16;
 /// A value's UTF-8 bytes.
@@ -748,6 +755,7 @@ mod tests {
     fn chat_env_proof_cse_proto_same_rules_as_web_and_never_shows_a_value() {
         use serde_json::json;
         assert_eq!(FEATURE_CHAT_ENV, "chat_env");
+        assert_eq!(FEATURE_CHAT_MODEL, "chat_model");
         // No env: absent, null, {}.
         assert_eq!(parse_chat_env(None), Ok(None));
         assert_eq!(parse_chat_env(Some(&Value::Null)), Ok(None));

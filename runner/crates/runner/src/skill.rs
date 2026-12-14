@@ -148,6 +148,12 @@ pub const CAPABILITIES: &[Capability] = &[
         ),
     },
     Capability {
+        id: "feature:chat_model",
+        skill: Teach::NotForAgents(
+            "a chat's model is picked by whoever starts or switches the chat (the API's `model`); `chat.models` says what each agent here runs on",
+        ),
+    },
+    Capability {
         id: "feature:chat_offer",
         skill: Teach::NotForAgents("re-offering a terminal session as a chat is for the person, not the agent"),
     },

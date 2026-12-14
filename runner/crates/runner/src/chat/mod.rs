@@ -477,6 +477,9 @@ impl Session {
 
 // ── the host, on the daemon ─────────────────────────────────────────────
 
+/// At most this many models in a `chat.models` agent's `seen`.
+const MODELS_SEEN_MAX: usize = 20;
+
 /// Method names (for docs, the gateway's read-only table and web's method table).
 pub const METHODS: &[&str] = &[
     "chat.start",
@@ -487,6 +490,7 @@ pub const METHODS: &[&str] = &[
     "chat.interrupt",
     "chat.mode",
     "chat.model",
+    "chat.models",
     "chat.respond",
     "chat.handoff",
     "chat.close",
@@ -2308,6 +2312,7 @@ impl Daemon {
             "chat.interrupt" => self.chat_interrupt(p).await,
             "chat.mode" => self.chat_mode(p).await,
             "chat.model" => self.chat_model(p).await,
+            "chat.models" => Ok(self.chat_models()),
             "chat.respond" => self.chat_respond(p).await,
             "chat.handoff" => match self.chat_handoff(p, reply).await {
                 Some((reply, r)) => return respond(reply, r, self),
@@ -2324,6 +2329,42 @@ impl Daemon {
         let mut list: Vec<&Session> = self.chats.sessions.values().collect();
         list.sort_by(|a, b| b.meta.last_at.cmp(&a.meta.last_at));
         json!({ "type": "chat_list", "sessions": list.iter().map(|s| s.info()).collect::<Vec<_>>() })
+    }
+
+    /// What each chat agent on this machine can run on (`chat.models`): whether
+    /// it takes a model at all (a plugin `model_flag`), the aliases its plugin
+    /// declares, and the models its chats here actually ran on as the CLI
+    /// reported them, newest first: a model in `seen` is one this machine's CLI
+    /// and login run. A name that is neither may still work (the CLI decides).
+    fn chat_models(&self) -> Value {
+        let mut agents = Vec::new();
+        for p in self.plugins.active() {
+            let Some(c) = p.manifest().chat.as_ref() else { continue };
+            let id = p.id().to_string();
+            let mut seen: BTreeMap<String, (String, u64)> = BTreeMap::new();
+            for s in self.chats.sessions.values().filter(|s| s.meta.plugin == id) {
+                let Some(m) = s.meta.tr.model.clone().filter(|m| !m.is_empty()) else {
+                    continue;
+                };
+                let e = seen.entry(m).or_default();
+                if s.meta.last_at > e.0 {
+                    e.0 = s.meta.last_at.clone();
+                }
+                e.1 += 1;
+            }
+            let mut seen: Vec<(String, (String, u64))> = seen.into_iter().collect();
+            seen.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+            seen.truncate(MODELS_SEEN_MAX);
+            let takes = !c.model_flag.is_empty();
+            agents.push(json!({
+                "agent": id,
+                "name": p.manifest().name,
+                "takesModel": takes,
+                "aliases": if takes { c.model_aliases.clone() } else { Vec::new() },
+                "seen": seen.iter().map(|(m, (at, n))| json!({ "model": m, "lastAt": at, "chats": n })).collect::<Vec<_>>(),
+            }));
+        }
+        json!({ "type": "chat_models", "agents": agents })
     }
 
     fn chat_read(&mut self, p: &Value) -> ApiResult {

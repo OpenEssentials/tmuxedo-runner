@@ -450,6 +450,11 @@ pub struct ChatSection {
     /// default model only (`chat.start` with a `model` is refused).
     #[serde(default)]
     pub model_flag: String,
+    /// The model aliases the CLI takes for `model_flag` (Claude's `opus`,
+    /// `sonnet`, `haiku`: the latest of each family), listed by `chat.models`.
+    /// A full model name is taken too; none listed = full names only.
+    #[serde(default)]
+    pub model_aliases: Vec<String>,
     /// The flag that takes a generated MCP config file (`--mcp-config`), and
     /// the one that makes it the only MCP the CLI loads
     /// (`--strict-mcp-config`). Both empty: a chat cannot pick its MCP

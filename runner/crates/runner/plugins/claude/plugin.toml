@@ -142,6 +142,8 @@ transcript = "claude-jsonl"
 mode_flag = "--permission-mode"
 # A chat may pick its model (an alias like "sonnet" or a full name); none = the CLI's default.
 model_flag = "--model"
+# The aliases --model takes (each the family's latest), listed by chat.models; full names work too.
+model_aliases = ["opus", "sonnet", "haiku"]
 # A chat may keep only some MCP servers (chat.start {mcp: {servers, strict}}): strict is the
 # generated --mcp-config with --strict-mcp-config, and no claude.ai connectors.
 mcp_config_flag = "--mcp-config"

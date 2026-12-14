@@ -627,6 +627,8 @@ pub const RUNNER_FEATURES: &[&str] = &[
     // A chat's own env (plan chat-start-env): dropped from the hello when the holder
     // cannot keep it (an older holder scrubs CLAUDE_CODE_* from a child's env).
     tmuxedo_protocol::chat::FEATURE_CHAT_ENV,
+    // A chat's model (`chat.start` / `chat.model` `model`) and `chat.models`: what each agent here can run on.
+    tmuxedo_protocol::chat::FEATURE_CHAT_MODEL,
     tmuxedo_protocol::frames::FEATURE_CHAT_OFFER,
     // Files (Phase 15): dropped from the hello when files are off on this machine.
     tmuxedo_protocol::files::FEATURE_FILES,

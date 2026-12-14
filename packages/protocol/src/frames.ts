@@ -55,6 +55,12 @@ export const CHAT_FEATURE = 'chat';
  * (`feature_missing`, by the gateway), never started without the env.
  */
 export const CHAT_ENV_FEATURE = 'chat_env';
+/**
+ * The hello feature of a runner whose `chat.start` / `chat.model` take a `model`, and that
+ * answers `chat.models` (per chat agent: whether it takes a model, its plugin's aliases, and
+ * the models its chats on that machine ran on).
+ */
+export const CHAT_MODEL_FEATURE = 'chat_model';
 
 // ── glance limits (docs/protocol.md "Glances"; decoding in glance.ts) ──
 /** Glance rate bounds and default (updates per second, per pane). */

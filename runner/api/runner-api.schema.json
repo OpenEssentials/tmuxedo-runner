@@ -20,6 +20,7 @@
   "chat.list",
   "chat.mode",
   "chat.model",
+  "chat.models",
   "chat.read",
   "chat.respond",
   "chat.send",
@@ -179,6 +180,7 @@
       "chat.list",
       "chat.mode",
       "chat.model",
+      "chat.models",
       "chat.read",
       "chat.respond",
       "chat.send",
@@ -797,6 +799,27 @@
       "properties": {
        "method": {
         "const": "chat.list"
+       },
+       "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true
+       }
+      }
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "method": {
+        "const": "chat.models"
+       }
+      }
+     },
+     "then": {
+      "properties": {
+       "method": {
+        "const": "chat.models"
        },
        "params": {
         "type": "object",
@@ -6453,6 +6476,70 @@
        },
        "required": [
         "sessions",
+        "type"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "agents": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "agent": {
+            "type": "string"
+           },
+           "name": {
+            "type": "string"
+           },
+           "takesModel": {
+            "type": "boolean"
+           },
+           "aliases": {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           },
+           "seen": {
+            "type": "array",
+            "items": {
+             "type": "object",
+             "properties": {
+              "model": {
+               "type": "string"
+              },
+              "lastAt": {
+               "type": "string"
+              },
+              "chats": {
+               "type": "integer"
+              }
+             },
+             "required": [
+              "model",
+              "lastAt",
+              "chats"
+             ]
+            }
+           }
+          },
+          "required": [
+           "agent",
+           "name",
+           "takesModel",
+           "aliases",
+           "seen"
+          ]
+         }
+        },
+        "type": {
+         "const": "chat_models"
+        }
+       },
+       "required": [
+        "agents",
         "type"
        ]
       },

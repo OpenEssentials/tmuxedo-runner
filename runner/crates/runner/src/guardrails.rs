@@ -33,6 +33,7 @@ pub const READ_ONLY_METHODS: &[&str] = &[
     "plugin.action.list",
     "plugin.log.list",
     "chat.list",
+    "chat.models",
     "chat.get",
     "chat.read",
     "chat.file",
