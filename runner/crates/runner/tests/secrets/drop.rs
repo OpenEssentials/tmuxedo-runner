@@ -451,6 +451,14 @@ async fn a_dropped_key_as_a_file_on_a_pipe_and_a_fifo_proof_secret_drop_use() {
     assert_eq!((end["reason"].as_str(), end["uses"].as_u64()), (Some("used"), Some(1)));
 
     // Revoke: the FIFO goes with the drop; uses counted the pipe start and both reads.
+    // proof:secret-drop-tests/limits: $TMUXEDO_SECRETS_DIR/NAME is there right
+    // before drop_revoke and gone right after the drop_ended frame.
+    h.ok(
+        "pane.send_text",
+        run("test -p \"$TMUXEDO_SECRETS_DIR/FILE_DROP\" && echo PRE-REVOKE-PIPE-$((4+4))".to_string()),
+    )
+    .await;
+    h.wait_text("w1:p1", "PRE-REVOKE-PIPE-8").await;
     c.send(json!({"t": "drop_revoke", "id": "d_fileg10000"})).await;
     let end = c.text(S, |v| v["t"] == "drop_ended" && v["id"] == "d_fileg10000").await;
     assert_eq!(

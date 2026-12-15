@@ -820,4 +820,59 @@ mod tests {
         assert_eq!(ended[0].reason, "target_gone");
         assert_eq!(d.live_count(), 0);
     }
+
+    // proof:secret-drop-tests/limits
+    #[test]
+    fn an_expired_drop_is_refused_in_words_proof_secret_drop_tests_limits() {
+        let mut d = Drops::default();
+        let t0 = Instant::now();
+        let pane = Target::Pane("w1:p1".into());
+        let ttl = Duration::from_secs(300);
+        d.hold("d_aaaaaaaaaa", policy(Uses::UntilExpiry, &[]), v(), t0);
+        // Past expiry but before the tick ends it: "expired just now".
+        let e = d.find("API_KEY", &pane, "/usr/bin/gh", any, t0 + ttl).unwrap_err();
+        assert_eq!(e.code, "drop_expired");
+        assert_eq!(e.message, "API_KEY expired just now; ask the owner for a new one");
+        // The FIFO is refused too.
+        assert_eq!(d.fifo_use("d_aaaaaaaaaa", t0 + ttl), Err("expired"));
+        // The tick ends it; 3 min later the error says how long ago.
+        let (ended, _) = d.tick(t0 + ttl, |_| true);
+        assert_eq!(ended[0].reason, "expired");
+        let e = d
+            .find(
+                "API_KEY",
+                &pane,
+                "/usr/bin/gh",
+                any,
+                t0 + ttl + Duration::from_secs(180),
+            )
+            .unwrap_err();
+        assert_eq!(e.code, "drop_expired");
+        assert_eq!(e.message, "API_KEY expired 3 min ago; ask the owner for a new one");
+        assert_eq!(
+            d.fifo_use("d_aaaaaaaaaa", t0 + ttl + Duration::from_secs(180)),
+            Err("not_live")
+        );
+    }
+
+    // proof:secret-drop-tests/limits
+    #[test]
+    fn a_revoked_drop_refuses_its_fifo_and_says_was_revoked_proof_secret_drop_tests_limits() {
+        let mut d = Drops::default();
+        let t0 = Instant::now();
+        let pane = Target::Pane("w1:p1".into());
+        let mut p = policy(Uses::UntilExpiry, &[]);
+        p.file = true;
+        d.hold("d_aaaaaaaaaa", p, v(), t0);
+        assert_eq!(d.fifo_use("d_aaaaaaaaaa", t0), Ok(None));
+        let ended = d.end("d_aaaaaaaaaa", "revoked", t0).unwrap();
+        assert_eq!((ended.reason, ended.uses), ("revoked", 1));
+        assert!(d.fifo_use("d_aaaaaaaaaa", t0).is_err());
+        assert!(d.fifo_value("d_aaaaaaaaaa").is_none());
+        let e = d
+            .find("API_KEY", &pane, "/usr/bin/gh", any, t0 + Duration::from_secs(60))
+            .unwrap_err();
+        assert_eq!(e.code, "drop_revoked");
+        assert_eq!(e.message, "API_KEY was revoked 1 min ago; ask the owner for a new one");
+    }
 }
