@@ -708,7 +708,7 @@ Web marks the secret (the rotate banner) and pushes (`machine_health` group).
 directory change and exports or restores accordingly.
 ## Secret drop
 
-Design: [design/secret-drop.md](design/secret-drop.md). A key handed to one pane or chat for a few minutes. The giver's client seals
+Design: [design/secret-drop.md](design/secret-drop.md); user help: [secret-drop.md](secret-drop.md). A key handed to one pane or chat for a few minutes. The giver's client seals
 it to the runner's key (`packages/protocol/src/drop.ts`, `runner/crates/protocol/src/drop.rs`; vectors and frames in
 `fixtures/secrets.json`, checked from both sides) under `<machineId>|drop:<id>`, plaintext
 `{v: 1, name, value, target: {pane} | {chat}, uses, ttl_s, modes, programs}`, and a mask copy under `<machineId>|mask:drop:<id>`,
