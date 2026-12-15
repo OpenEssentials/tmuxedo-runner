@@ -41,6 +41,10 @@ default_timeout = 600                    # Codex's own hook timeout (decision 00
 register = [
   { event = "SessionStart" },
   { event = "UserPromptSubmit" },
+  # The secret guard (secrets-and-env.md §4.3, secret-drop.md §13): no `map`
+  # row, the runner answers it before mapping. Every tool, no matcher: the
+  # guard reads `tool_input.command` and passes anything else.
+  { event = "PreToolUse" },
   { event = "PermissionRequest" },
   { event = "PostToolUse" },
   { event = "Stop" },

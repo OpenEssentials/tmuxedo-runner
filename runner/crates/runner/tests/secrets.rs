@@ -16,6 +16,8 @@ mod drop;
 mod fixtures;
 #[path = "secrets/guard.rs"]
 mod guard;
+#[path = "secrets/journeys.rs"]
+mod journeys;
 #[path = "secrets/leak.rs"]
 mod leak;
 #[path = "secrets/mask.rs"]

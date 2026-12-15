@@ -200,7 +200,7 @@ async fn codex_through_hooks_release_on_typing_login_health_and_device_code() {
     r.h.ok("pane.send_text", json!({"pane_id": "w1:p1", "text": "codex\n"}))
         .await;
     let up = r.h.wait_text("w1:p1", "prompt>").await;
-    assert!(up.contains("FAKE CODEX up with 9 hooks"), "{up}");
+    assert!(up.contains("FAKE CODEX up with 10 hooks"), "{up}");
     r.h.ok("pane.send_text", json!({"pane_id": "w1:p1", "text": "go\n"}))
         .await;
     let st =

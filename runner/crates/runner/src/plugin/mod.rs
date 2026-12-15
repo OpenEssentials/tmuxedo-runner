@@ -2054,7 +2054,7 @@ mod tests {
         let shim = h.install(d.path(), Path::new("/st/bin/tmuxedo-runner"), &[]).unwrap();
         let codex = h.get("codex").unwrap();
         let argv = codex.hooks_argv(Path::new("/st/bin/tmuxedo-runner"));
-        assert_eq!(argv.len(), 18, "9 events, a flag and a value each");
+        assert_eq!(argv.len(), 20, "10 events, a flag and a value each");
         assert_eq!(argv[0], "-c");
         assert_eq!(
             argv[1],
@@ -2071,6 +2071,7 @@ mod tests {
             [
                 "hooks.SessionStart",
                 "hooks.UserPromptSubmit",
+                "hooks.PreToolUse",
                 "hooks.PermissionRequest",
                 "hooks.PostToolUse",
                 "hooks.Stop",
@@ -2109,9 +2110,9 @@ mod tests {
             .unwrap()
             .replace("/etc/codex/config.toml", &managed.to_string_lossy());
         let p = ManifestPlugin::new(Manifest::parse(&text).unwrap());
-        assert_eq!(p.hooks_argv(Path::new("/x/r")).len(), 18);
+        assert_eq!(p.hooks_argv(Path::new("/x/r")).len(), 20);
         std::fs::write(&managed, "[hooks]\n# something else\n").unwrap();
-        assert_eq!(p.hooks_argv(Path::new("/x/r")).len(), 18, "another file is not ours");
+        assert_eq!(p.hooks_argv(Path::new("/x/r")).len(), 20, "another file is not ours");
         std::fs::write(
             &managed,
             "[hooks]\nSessionStart = [{ hooks = [{ type = \"command\", command = \"/h/r hook --plugin codex\" }] }]\n",

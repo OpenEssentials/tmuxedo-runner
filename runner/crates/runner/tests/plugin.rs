@@ -374,7 +374,7 @@ fn plugin_smoke_runs_a_cli_through_the_shim_and_checks_the_hooks() {
         s.starts_with("'-c' 'hooks.SessionStart=[{hooks=[{type=\"command\",command="),
         "{s}"
     );
-    assert_eq!(s.matches("'-c'").count(), 9, "{s}");
+    assert_eq!(s.matches("'-c'").count(), 10, "{s}");
 }
 
 #[test]
