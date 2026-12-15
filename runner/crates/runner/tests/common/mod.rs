@@ -49,6 +49,9 @@ pub struct Conn {
     pub files: Vec<tmuxedo_protocol::files::FileFrame>,
     /// LIVE frames (live view), in arrival order.
     pub lives: Vec<tmuxedo_protocol::live::LiveFrame>,
+    /// Every message's bytes as they came off the socket, text and binary, in
+    /// arrival order: what the runner sent, before any parsing.
+    pub wire: Vec<Vec<u8>>,
     pub closed: bool,
 }
 
@@ -98,6 +101,7 @@ impl FakeGateway {
             chats: vec![],
             files: vec![],
             lives: vec![],
+            wire: vec![],
             closed: false,
         })
     }
@@ -135,10 +139,12 @@ impl Conn {
         let left = until.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left, self.ws.next()).await {
             Ok(Some(Ok(Message::Text(t)))) => {
+                self.wire.push(t.as_str().as_bytes().to_vec());
                 self.texts.push(serde_json::from_str(&t).expect("runner sends JSON"));
                 true
             }
             Ok(Some(Ok(Message::Binary(b)))) => {
+                self.wire.push(b.to_vec());
                 if tmuxedo_protocol::files::is_file_frame(&b) {
                     self.files
                         .push(tmuxedo_protocol::files::FileFrame::decode(&b).expect("runner sends valid file frames"));
