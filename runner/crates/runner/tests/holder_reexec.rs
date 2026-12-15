@@ -522,3 +522,100 @@ fn a_chat_mid_turn_survives_a_reexec_proof_holder_reexec_rx_chat() {
         "the holder is still ours and running"
     );
 }
+
+/// The runner's side (plan holder-reexec, item rx-rollout): what
+/// `daemon::run` does with an outdated holder when it connects, against this
+/// test's own holder.
+#[test]
+fn the_runner_reexecs_an_outdated_holder_and_keeps_it_when_refused_proof_holder_reexec_rx_rollout() {
+    use tmuxedo_holder::HolderClient;
+    use tmuxedo_runner::holder_update::{how, on_connect, Hello, How, Update};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("h.sock");
+    let mut h = start_holder(dir.path());
+    // The runner being installed is the second build: the holder is older.
+    let next_build = "hfeedfacecafebeef";
+    let next = second_build(dir.path(), next_build);
+    let reads = tmuxedo_holder::state::STATE_VERSION;
+
+    let mut c = C::connect(&sock);
+    let shell_pid = spawn_counter(&mut c);
+    h.pane_pid = Some(shell_pid);
+    let holder_pid = h.child.id();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pane_pid = |v: &serde_json::Value| {
+            let p = v["panes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "counter")
+                .expect("the pane is there")
+                .clone();
+            assert!(p["exited"].is_null(), "the shell is still running: {p}");
+            p["pid"].as_u64().unwrap() as u32
+        };
+        let wait = Duration::from_secs(60);
+        let (old, rx) = HolderClient::connect(&sock, "runner").await.unwrap();
+        assert_eq!(old.pid, holder_pid);
+        // This holder says it re-execs, so the runner picks re-exec, not an idle restart.
+        assert_eq!(how(Hello::of(&old), next_build, true, reads), Some(How::Reexec));
+
+        // Off (a runner nothing keeps the holder for): it is not touched.
+        let (old, rx, did) = on_connect(old, rx, &sock, Ok(&next), next_build, false, reads, wait).await;
+        assert_eq!(did, Update::None);
+        // Already this build: nothing to do.
+        let (old, rx, did) = on_connect(old, rx, &sock, Ok(&next), tmuxedo_holder::BUILD, true, reads, wait).await;
+        assert_eq!(did, Update::None);
+        // A hand-off state this build does not read: an idle restart, no op sent.
+        let (old, rx, did) = on_connect(old, rx, &sock, Ok(&next), next_build, true, reads + 1, wait).await;
+        assert_eq!(did, Update::IdleRestart);
+        assert_eq!(old.pid, holder_pid);
+
+        // A binary the holder will not become: it says why, and the same
+        // connection goes on serving (the runner then waits for idle).
+        let none = dir.path().join("no-such-binary");
+        let (old, rx, did) = on_connect(old, rx, &sock, Ok(&none), next_build, true, reads, wait).await;
+        match &did {
+            Update::NotInPlace(why) => assert!(why.contains("cannot run"), "{why}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(old.build.as_deref(), Some(tmuxedo_holder::BUILD), "still the old build");
+        assert_eq!(pane_pid(&old.list().await.unwrap()), shell_pid);
+        // The runner's own path unknown: no op, the same fallback.
+        let (old, rx, did) = on_connect(old, rx, &sock, Err("gone".into()), next_build, true, reads, wait).await;
+        assert!(
+            matches!(&did, Update::NotInPlace(why) if why.contains("gone")),
+            "{did:?}"
+        );
+
+        // The new build: handed over, and the new connection says so.
+        let probe = old.clone();
+        let (new, _rx2, did) = on_connect(old, rx, &sock, Ok(&next), next_build, true, reads, wait).await;
+        if did != Update::InPlace {
+            let log = std::fs::read_to_string(dir.path().join("holder.log")).unwrap_or_default();
+            panic!("re-exec did not happen: {did:?}\n{log}");
+        }
+        assert_eq!(new.pid, holder_pid, "the holder kept its pid");
+        assert_eq!(new.build.as_deref(), Some(next_build));
+        assert_eq!(
+            pane_pid(&new.list().await.unwrap()),
+            shell_pid,
+            "the pane's process kept running"
+        );
+        // Nothing left to update.
+        assert_eq!(how(Hello::of(&new), next_build, true, reads), None);
+        // (A call on a connection that has ended may never answer.)
+        let gone = tokio::time::timeout(Duration::from_secs(2), probe.list()).await;
+        assert!(!matches!(gone, Ok(Ok(_))), "the old connection ended");
+    });
+    assert!(
+        h.child.try_wait().unwrap().is_none(),
+        "the holder process is still ours and running"
+    );
+}

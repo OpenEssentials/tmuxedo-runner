@@ -1,11 +1,20 @@
-//! Holder updates wait for an idle machine (plan tmuxedo-runner-releases,
-//! item holder-idle-restart; a stopgap until the holder re-execs in place,
-//! item holder-reexec).
+//! Holder updates: re-exec in place where the holder can (plan
+//! holder-reexec, item rx-rollout), else wait for an idle machine and
+//! restart it (plan tmuxedo-runner-releases, item holder-idle-restart).
 //!
 //! A runner update never touches the holder, so terminals survive it. A
 //! holder whose code changed (its `holderBuild`, [`tmuxedo_holder::BUILD`],
-//! differs from this runner's) needs a restart to pick the change up, and a
-//! restart ends every pane, chat and agent process (agents come back by
+//! differs from this runner's) has to pick the change up. [`how`] decides the
+//! way, once, when the runner connects:
+//!
+//! - A holder whose hello lists `reexec` and that reads this build's hand-off
+//!   state becomes this runner's binary in place ([`on_connect`]): same pid, and
+//!   every pane, chat and agent keeps running, so it does not wait for
+//!   anything. A holder without the feature (an older one, macOS until
+//!   rx-macos, Windows) never gets the op.
+//! - Otherwise, and when a re-exec is refused or does not finish, a restart.
+//!
+//! A restart ends every pane, chat and agent process (agents come back by
 //! resume). So the runner restarts it only when nothing is in flight: no
 //! pane's agent working or blocked on a question, no chat with a turn open,
 //! and nobody having typed into a pane or chat for the idle window. Until
@@ -13,7 +22,153 @@
 //! It restarts at most once per runner process (the restart ends the
 //! holder connection, and the runner restarts with it).
 
+use std::path::Path;
 use std::time::{Duration, Instant};
+use tmuxedo_holder::client::{HolderClient, HolderEvent};
+
+/// How long a re-exec may take to hand over (the holder checks the binary
+/// and lets running ops finish first) and to answer on its socket again.
+pub const REEXEC_WAIT: Duration = Duration::from_secs(60);
+
+/// Whether a holder saying build `have` is other than `want`. A holder older
+/// than fingerprints (None or empty) is left alone, like the Mac app's
+/// `keepLegacy`.
+fn outdated(have: Option<&str>, want: &str) -> bool {
+    have.is_some_and(|h| !h.is_empty() && h != want)
+}
+
+/// How an outdated holder gets this runner's build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// In place, now: nothing is lost.
+    Reexec,
+    /// By a restart, once the machine is idle ([`HolderUpdate::step`]).
+    IdleRestart,
+}
+
+/// What the running holder said in its hello.
+#[derive(Debug, Clone, Copy)]
+pub struct Hello<'a> {
+    pub build: Option<&'a str>,
+    pub features: &'a [String],
+    /// The hand-off state version its binary reads.
+    pub state_version: Option<u32>,
+}
+
+impl<'a> Hello<'a> {
+    pub fn of(c: &'a HolderClient) -> Self {
+        Hello {
+            build: c.build.as_deref(),
+            features: &c.features,
+            state_version: c.state_version,
+        }
+    }
+}
+
+/// The one decision between re-exec and idle restart. None: nothing to do
+/// (the holder is current or of an unknown build) or holder updates are off
+/// (`on` false: nothing keeps this holder for the runner, see
+/// [`restart_mode`], or `TMUXEDO_HOLDER_IDLE_MINS=0`; a runner started by
+/// hand never replaces a holder it does not own). Re-exec only when the
+/// holder says it takes the op and writes the hand-off state this build
+/// (`reads`, [`tmuxedo_holder::state::STATE_VERSION`]) reads: both are read
+/// from its hello at run time, so a holder that gains the feature later (macOS
+/// with rx-macos) is re-exec'd with no change here, and one without it is
+/// restarted as before.
+pub fn how(holder: Hello, want: &str, on: bool, reads: u32) -> Option<How> {
+    if !on || !outdated(holder.build, want) {
+        return None;
+    }
+    let can = holder
+        .features
+        .iter()
+        .any(|f| f == tmuxedo_holder::wire::FEATURE_REEXEC)
+        && holder.state_version == Some(reads);
+    Some(if can { How::Reexec } else { How::IdleRestart })
+}
+
+/// What [`on_connect`] did about the holder it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// Nothing to do, or holder updates are off ([`how`] said None).
+    None,
+    /// It cannot re-exec: it restarts once the machine is idle.
+    IdleRestart,
+    /// It became `exe` in place; the connection returned is the new one.
+    InPlace,
+    /// A re-exec was due and did not happen (why): the idle restart applies.
+    NotInPlace(String),
+}
+
+/// The one place an outdated holder is re-exec'd: the decision ([`how`]) and
+/// the op together, so no caller sends the op without the checks (a test
+/// below fails if the op is sent from anywhere else). Called once, when the
+/// runner has connected and before anything is attached. Returns the
+/// connection to go on with: a new one after a re-exec, else the one given.
+///
+/// When the re-exec does not happen the holder still says its old build, so
+/// [`HolderUpdate`] restarts it once the machine is idle, as before re-exec
+/// existed: it refused and carries on (the connection given still serves), it
+/// did not answer within `wait`, or it handed over and did not answer again
+/// (the connection given has ended, which the runner sees as a lost holder).
+#[allow(clippy::too_many_arguments)]
+pub async fn on_connect(
+    holder: HolderClient,
+    events: Events,
+    socket: &Path,
+    exe: Result<&Path, String>,
+    want: &str,
+    on: bool,
+    reads: u32,
+    wait: Duration,
+) -> (HolderClient, Events, Update) {
+    match how(Hello::of(&holder), want, on, reads) {
+        None => return (holder, events, Update::None),
+        Some(How::IdleRestart) => return (holder, events, Update::IdleRestart),
+        Some(How::Reexec) => {}
+    }
+    let done = match exe {
+        Ok(exe) => reexec(&holder, socket, exe, wait).await,
+        Err(e) => Err(format!("this runner's own path: {e}")),
+    };
+    match done {
+        Ok((c, rx)) => (c, rx, Update::InPlace),
+        Err(why) => (holder, events, Update::NotInPlace(why)),
+    }
+}
+
+/// A holder connection's events.
+pub type Events = tokio::sync::mpsc::Receiver<HolderEvent>;
+
+/// The op itself, for [`on_connect`] only: re-exec the holder behind `holder`
+/// into `exe` and connect to it again at `socket`. Err says why there is no
+/// new connection.
+async fn reexec(
+    holder: &HolderClient,
+    socket: &Path,
+    exe: &Path,
+    wait: Duration,
+) -> Result<(HolderClient, Events), String> {
+    use tmuxedo_holder::client::Reexec;
+    let until = tokio::time::Instant::now() + wait;
+    match tokio::time::timeout_at(until, holder.reexec(exe)).await {
+        Ok(Reexec::HandedOver) => {}
+        Ok(Reexec::Refused(why)) => return Err(why),
+        Err(_) => return Err(format!("no answer in {} s", wait.as_secs())),
+    }
+    loop {
+        match HolderClient::connect(socket, "runner").await {
+            Ok(c) => return Ok(c),
+            Err(e) if tokio::time::Instant::now() >= until => {
+                return Err(format!(
+                    "the holder handed over and does not answer at {}: {e}",
+                    socket.display()
+                ))
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+}
 
 /// The default idle window: nobody used a session for this long.
 pub const IDLE_DEFAULT: Duration = Duration::from_secs(15 * 60);
@@ -66,7 +221,7 @@ impl HolderUpdate {
 
     /// Whether the running holder is older than this runner's build.
     pub fn pending(&self) -> bool {
-        !self.restarted && self.have.as_deref().is_some_and(|h| !h.is_empty() && h != self.want)
+        !self.restarted && outdated(self.have.as_deref(), &self.want)
     }
 
     /// The reason an update waits and a key for its kind (what is busy, not
@@ -264,6 +419,132 @@ mod tests {
         let mut u = HolderUpdate::new(Some("h_old".into()), "h_new", Some(IDLE));
         assert!(matches!(u.step(&act(0, 1, IDLE, t0), t0), Step::Wait(_)));
         assert!(matches!(u.step(&act(0, 0, IDLE, t0), t0), Step::Restart { .. }));
+        assert_eq!(u.step(&act(0, 0, IDLE, t0), t0), Step::None);
+    }
+
+    fn hello<'a>(build: Option<&'a str>, features: &'a [String], state_version: Option<u32>) -> Hello<'a> {
+        Hello {
+            build,
+            features,
+            state_version,
+        }
+    }
+
+    #[test]
+    fn an_outdated_holder_that_can_is_reexeced_and_any_other_waits_for_idle() {
+        // proof:holder-reexec/rx-rollout
+        let can: Vec<String> = ["keep_env", "resume_state", "reexec"].map(String::from).into();
+        let cannot: Vec<String> = ["keep_env", "resume_state"].map(String::from).into();
+        let old = Some("h_old");
+
+        // Says reexec and writes the state this build reads: in place, now.
+        assert_eq!(how(hello(old, &can, Some(1)), "h_new", true, 1), Some(How::Reexec));
+        // No reexec in its hello (an older holder, macOS, Windows): idle restart.
+        assert_eq!(
+            how(hello(old, &cannot, Some(1)), "h_new", true, 1),
+            Some(How::IdleRestart)
+        );
+        assert_eq!(how(hello(old, &[], None), "h_new", true, 1), Some(How::IdleRestart));
+        // Another hand-off state version than this build reads: idle restart.
+        assert_eq!(how(hello(old, &can, Some(1)), "h_new", true, 2), Some(How::IdleRestart));
+        assert_eq!(how(hello(old, &can, None), "h_new", true, 1), Some(How::IdleRestart));
+        // Current, or of an unknown build: left alone.
+        assert_eq!(how(hello(Some("h_new"), &can, Some(1)), "h_new", true, 1), None);
+        assert_eq!(how(hello(None, &can, Some(1)), "h_new", true, 1), None);
+        assert_eq!(how(hello(Some(""), &can, Some(1)), "h_new", true, 1), None);
+        // Holder updates off (a runner by hand, an app that restarts it itself): never.
+        assert_eq!(how(hello(old, &can, Some(1)), "h_new", false, 1), None);
+        assert_eq!(how(hello(old, &cannot, Some(1)), "h_new", false, 1), None);
+
+        // The feature name is the holder's own, and this build's holder says
+        // it only where it re-execs.
+        assert_eq!(tmuxedo_holder::wire::FEATURE_REEXEC, "reexec");
+        let mine: Vec<String> = tmuxedo_holder::wire::HOLDER_FEATURES
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        let state = tmuxedo_holder::state::STATE_VERSION;
+        assert_eq!(
+            how(hello(old, &mine, Some(state)), "h_new", true, state),
+            Some(if cfg!(target_os = "linux") {
+                How::Reexec
+            } else {
+                How::IdleRestart
+            })
+        );
+    }
+
+    /// One path sends the re-exec op: [`on_connect`], which holds the checks.
+    #[test]
+    fn only_on_connect_sends_the_reexec_op() {
+        // proof:holder-reexec/rx-rollout
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for c in std::fs::read_dir(crates).unwrap() {
+            let src = c.unwrap().path().join("src");
+            if src.is_dir() {
+                walk(&src, &mut files);
+            }
+        }
+        assert!(files.len() > 20, "the crates' sources were not found");
+        // Split so this test's own text is not a hit.
+        let (op, call) = (["Request::", "Reexec {"].concat(), [".ree", "xec("].concat());
+        let rel = |p: &std::path::Path| p.strip_prefix(crates).unwrap().to_string_lossy().replace('\\', "/");
+        let hits = |needle: &str| -> Vec<(String, usize)> {
+            let mut v: Vec<(String, usize)> = files
+                .iter()
+                .map(|p| (rel(p), std::fs::read_to_string(p).unwrap().matches(needle).count()))
+                .filter(|(_, n)| *n > 0)
+                .collect();
+            v.sort();
+            v
+        };
+        // The wire message is built by the client's method alone (the holder's
+        // server and the wire tests match or encode it, they do not send it).
+        assert_eq!(
+            hits(&op),
+            [
+                ("holder/src/client.rs".to_string(), 1),
+                ("holder/src/server.rs".to_string(), 3),
+                ("holder/src/wire.rs".to_string(), 1),
+            ],
+            "Request::Reexec is built in a new place: go through holder_update::on_connect"
+        );
+        // And that method is called by on_connect's own helper alone.
+        assert_eq!(
+            hits(&call),
+            [("runner/src/holder_update.rs".to_string(), 1)],
+            "HolderClient::reexec is called outside holder_update::on_connect"
+        );
+        // The helper is private and has one caller.
+        let me = std::fs::read_to_string(crates.join("runner/src/holder_update.rs")).unwrap();
+        assert!(me.contains("\nasync fn reexec("), "reexec stays private to this module");
+        assert_eq!(me.matches(["= ree", "xec(&holder"].concat().as_str()).count(), 0);
+        assert_eq!(me.matches(["ree", "xec(&holder, socket"].concat().as_str()).count(), 1);
+    }
+
+    #[test]
+    fn a_reexec_that_did_not_happen_leaves_the_idle_restart_in_force() {
+        // proof:holder-reexec/rx-rollout
+        // The runner keeps the old build in its HolderUpdate when the holder
+        // refused: busy waits, idle restarts, as before re-exec existed.
+        let t0 = Instant::now() + Duration::from_secs(3600);
+        let mut u = HolderUpdate::new(Some("h_old".into()), "h_new", Some(IDLE));
+        assert!(matches!(u.step(&act(1, 0, IDLE, t0), t0), Step::Wait(_)));
+        assert!(matches!(u.step(&act(0, 0, IDLE, t0), t0), Step::Restart { .. }));
+        // After a re-exec the hello says the new build: nothing is pending.
+        let mut u = HolderUpdate::new(Some("h_new".into()), "h_new", Some(IDLE));
+        assert!(!u.pending());
         assert_eq!(u.step(&act(0, 0, IDLE, t0), t0), Step::None);
     }
 

@@ -668,7 +668,7 @@ pub const RUNNER_FEATURES: &[&str] = &[
 
 pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
     let memory_clear_hold = opts.memory_clear_hold;
-    let (holder, holder_rx) = connect_holder(&opts).await?;
+    let (mut holder, mut holder_rx) = connect_holder(&opts).await?;
     // (For the log only: the socket connect_holder chose.)
     let at = opts
         .legacy_holder_socket
@@ -676,6 +676,37 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         .filter(|p| tmuxedo_holder::holder_alive(p))
         .unwrap_or(&opts.holder_socket);
     log!("holder {} (pid {}) at {}", holder.version, holder.pid, at.display());
+    // A holder older than this build that can re-exec becomes this binary
+    // in place, before anything is attached. One that cannot, or refuses,
+    // waits for an idle machine (holder_update_tick).
+    {
+        use crate::holder_update::Update;
+        let (was_pid, was_build) = (holder.pid, holder.build.clone().unwrap_or_default());
+        let exe = crate::update::current_exe();
+        let update;
+        (holder, holder_rx, update) = crate::holder_update::on_connect(
+            holder,
+            holder_rx,
+            at,
+            exe.as_deref().map_err(|e| e.clone()),
+            tmuxedo_holder::BUILD,
+            opts.holder_idle_restart.is_some(),
+            tmuxedo_holder::state::STATE_VERSION,
+            crate::holder_update::REEXEC_WAIT,
+        )
+        .await;
+        match update {
+            Update::None | Update::IdleRestart => {}
+            Update::InPlace => log!(
+                "holder update: re-exec in place, not an idle restart ({was_build} to {}): holder pid {} (was {was_pid}) keeps its panes, chats and agents",
+                holder.build.as_deref().unwrap_or("?"),
+                holder.pid
+            ),
+            Update::NotInPlace(why) => {
+                log!("holder update: re-exec did not happen ({why}); the holder restarts once the machine is idle")
+            }
+        }
+    }
     let claude_probe = crate::plugin::probe_agent(
         crate::plugin::claude(),
         opts.probe.claude_argv.as_deref(),

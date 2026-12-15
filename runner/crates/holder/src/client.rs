@@ -37,6 +37,19 @@ pub enum HolderEvent {
     Closed,
 }
 
+/// What a pending call gets when the connection ends before its answer.
+const CLOSED: &str = "holder connection closed";
+
+/// How a [`HolderClient::reexec`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reexec {
+    /// The holder became the new binary: this connection ended without an
+    /// answer. Connect again; the hello carries the new build.
+    HandedOver,
+    /// The holder said why not and carries on as it was.
+    Refused(String),
+}
+
 type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
 #[derive(Clone)]
@@ -158,7 +171,7 @@ impl HolderClient {
                 }
                 // Fail every waiter, then report the loss.
                 for (_, w) in waiters.lock().unwrap().drain() {
-                    let _ = w.send(Err("holder connection closed".into()));
+                    let _ = w.send(Err(CLOSED.into()));
                 }
                 let _ = etx.send(HolderEvent::Closed).await;
             });
@@ -192,7 +205,7 @@ impl HolderClient {
         let (tx, rx) = oneshot::channel();
         self.waiters.lock().unwrap().insert(rid, tx);
         self.send_json(&make(rid));
-        async move { rx.await.unwrap_or_else(|_| Err("holder connection closed".into())) }
+        async move { rx.await.unwrap_or_else(|_| Err(CLOSED.into())) }
     }
 
     pub fn spawn(&self, spec: SpawnSpec) -> impl std::future::Future<Output = Result<Value, String>> {
@@ -234,6 +247,21 @@ impl HolderClient {
     pub fn pane_of(&self, pid: u32) -> impl std::future::Future<Output = Result<Option<String>, String>> {
         let f = self.call(move |rid| Request::PaneOf { rid, pid });
         async move { f.await.map(|v| pane_of_answer(&v)) }
+    }
+
+    /// Ask the holder to become the binary at `exe` in place
+    /// ([`Request::Reexec`]; only a holder whose hello lists
+    /// [`wire::FEATURE_REEXEC`] takes it).
+    pub fn reexec(&self, exe: &Path) -> impl std::future::Future<Output = Reexec> {
+        let exe = exe.to_string_lossy().into_owned();
+        let f = self.call(move |rid| Request::Reexec { rid, exe });
+        async move {
+            match f.await {
+                Err(e) if e == CLOSED => Reexec::HandedOver,
+                Err(e) => Reexec::Refused(e),
+                Ok(v) => Reexec::Refused(format!("the holder answered {v} and did not hand over")),
+            }
+        }
     }
 
     /// Fire-and-forget attach: the outcome arrives as [`HolderEvent::Attached`].
