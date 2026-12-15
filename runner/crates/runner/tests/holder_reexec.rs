@@ -1,4 +1,5 @@
-//! Holder in-place re-exec on Linux (plan holder-reexec, item rx-linux).
+//! Holder in-place re-exec on Linux (plan holder-reexec, items rx-linux and
+//! rx-chat).
 //!
 //! WORKER SAFETY: every test starts its OWN holder from the built binary on a
 //! socket in a temp dir. Nothing here signals, restarts or replaces the
@@ -188,6 +189,10 @@ impl C {
         }
         at
     }
+    /// Input frames to a pane or pipe child (its stdin).
+    fn send_input(&mut self, id: &str, bytes: &[u8]) {
+        wire::write_all(&mut self.w, &wire::encode_data(id, 0, bytes)).unwrap();
+    }
     fn bytes(&self) -> Vec<u8> {
         self.data.iter().flat_map(|d| d.1.clone()).collect()
     }
@@ -214,9 +219,13 @@ fn spawn_counter(c: &mut C) -> u32 {
 }
 
 fn attach(c: &mut C, from: u64) -> u64 {
+    attach_id(c, "counter", from)
+}
+
+fn attach_id(c: &mut C, id: &str, from: u64) -> u64 {
     match c.call(|rid| Request::Attach {
         rid,
-        id: "counter".into(),
+        id: id.into(),
         from,
     }) {
         Event::Attached { from: f, gap, .. } => {
@@ -378,4 +387,138 @@ fn a_failure_before_exec_keeps_the_old_holder_serving_proof_holder_reexec_rx_lin
     let mut c2 = C::connect(&sock);
     assert_eq!(c2.hello_pid_build().0, h.child.id());
     assert!(matches!(c2.call(|rid| Request::List { rid }), Event::Ok { .. }));
+}
+
+/// A scripted chat agent on pipes: each stdin line is a prompt, and its turn
+/// streams `<prompt> 1`, `<prompt> 2`, … until the file `$1` exists, then
+/// says `end <prompt>` and reads the next prompt. The test holds the turn
+/// open (no file) across the re-exec, so the re-exec is mid-turn for sure.
+const AGENT: &str = "while IFS= read -r p; do echo \"start $p\"; i=0; while :; do i=$((i+1)); echo \"$p $i\"; [ -e \"$1\" ] && break; if [ $((i % 200)) = 0 ]; then sleep 0.02; fi; done; echo \"end $p\"; done";
+
+/// The agent's whole output is: for each prompt in order, `start p`,
+/// `p 1` … `p n` with no gap or repeat, `end p`. Returns the prompts whose
+/// turn ended.
+fn assert_turns(bytes: &[u8], prompts: &[&str]) -> Vec<String> {
+    let text = String::from_utf8(bytes.to_vec()).expect("utf-8 from the agent");
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    lines.pop(); // after the last newline
+    let mut ended = vec![];
+    let mut it = lines.into_iter();
+    for p in prompts {
+        let Some(first) = it.next() else { break };
+        assert_eq!(first, format!("start {p}"), "turn {p} starts");
+        for (want, l) in (1u64..).zip(it.by_ref()) {
+            if l == format!("end {p}") {
+                ended.push(p.to_string());
+                break;
+            }
+            assert_eq!(
+                l,
+                format!("{p} {want}"),
+                "turn {p}: a gap or a duplicate after {}",
+                want - 1
+            );
+        }
+    }
+    assert!(it.next().is_none(), "output after the last expected turn");
+    ended
+}
+
+#[test]
+fn a_chat_mid_turn_survives_a_reexec_proof_holder_reexec_rx_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("h.sock");
+    let finish = dir.path().join("finish");
+    let mut h = start_holder(dir.path());
+    let next_build = "hfeedfacecafebeef";
+    let next = second_build(dir.path(), next_build);
+
+    let mut c = C::connect(&sock);
+    let (holder_pid, _, features) = c.hello_pid_build();
+    assert!(
+        features.iter().any(|f| f == "reexec"),
+        "hello lists reexec: {features:?}"
+    );
+    let spec = SpawnSpec {
+        id: "chat".into(),
+        argv: vec![
+            "sh".into(),
+            "-c".into(),
+            AGENT.into(),
+            "agent".into(),
+            finish.to_string_lossy().into_owned(),
+        ],
+        cwd: Some("/".into()),
+        env: BTreeMap::new(),
+        keep_env: vec![],
+        cols: 80,
+        rows: 24,
+    };
+    let agent_pid = match c.call(|rid| Request::SpawnPipe {
+        rid,
+        spec,
+        stderr: Some(dir.path().join("agent.stderr").to_string_lossy().into_owned()),
+    }) {
+        Event::Ok { data, .. } => data["pid"].as_u64().unwrap() as u32,
+        e => panic!("spawn_pipe: {e:?}"),
+    };
+    h.pane_pid = Some(agent_pid);
+    attach_id(&mut c, "chat", 0);
+    // The first prompt starts a turn; the second is queued behind it, as a
+    // message the user sends while the agent is still answering.
+    c.send_input("chat", b"one\n");
+    read_lines(&mut c, 3000);
+    c.send_input("chat", b"two\n");
+    read_lines(&mut c, 6000);
+
+    // Re-exec mid-turn.
+    if let Some(e) = reexec(&mut c, &next) {
+        let log = std::fs::read_to_string(dir.path().join("holder.log")).unwrap_or_default();
+        panic!("re-exec refused: {e:?}\n{log}");
+    }
+    c.until_closed(Duration::from_secs(30));
+    let before = c.bytes();
+    let end_before = c.stream_end(0);
+    assert!(
+        assert_turns(&before, &["one"]).is_empty(),
+        "the turn was still running at the re-exec"
+    );
+
+    let mut c2 = C::connect(&sock);
+    let (pid2, build2, _) = c2.hello_pid_build();
+    assert_eq!(pid2, holder_pid, "the holder kept its pid");
+    assert_eq!(build2, next_build, "hello reports the new holderBuild");
+    match c2.call(|rid| Request::List { rid }) {
+        Event::Ok { data, .. } => {
+            let panes = data["panes"].as_array().unwrap();
+            let p = panes.iter().find(|p| p["id"] == "chat").expect("the chat survived");
+            assert_eq!(p["pid"].as_u64().unwrap() as u32, agent_pid, "same agent pid");
+            assert_eq!(p["pipe"], true, "still a pipe child: {p}");
+            assert!(p["exited"].is_null(), "the agent is still running: {p}");
+        }
+        e => panic!("list: {e:?}"),
+    }
+    // Pick up where the old connection stopped, let the turn finish, and
+    // the queued prompt is answered after it.
+    attach_id(&mut c2, "chat", end_before);
+    // The turn goes on streaming under the new binary.
+    read_lines(&mut c2, 1000);
+    std::fs::write(&finish, b"").unwrap();
+    // A third prompt sent to the new binary reaches the same stdin.
+    c2.send_input("chat", b"three\n");
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut all = before.clone();
+        all.extend(c2.bytes());
+        c2.stream_end(end_before);
+        if assert_turns(&all, &["one", "two", "three"]).len() == 3 {
+            break;
+        }
+        assert!(Instant::now() < until, "the turns did not all end");
+        c2.pump(Duration::from_millis(100));
+    }
+    assert!(
+        h.child.try_wait().unwrap().is_none(),
+        "the holder is still ours and running"
+    );
 }
