@@ -328,6 +328,7 @@ mod tests {
 
     #[test]
     fn update_refused_under_npm_only() {
+        // proof:tmuxedo-runner-releases/selfupdate
         // Port 1 refuses: an update that proceeds fails on the fetch, one that
         // is refused never makes a request.
         let base = "http://127.0.0.1:1";

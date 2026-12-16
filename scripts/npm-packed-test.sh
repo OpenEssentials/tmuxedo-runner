@@ -72,6 +72,9 @@ if [ "$stub" = 0 ]; then
   [ "$code" -ne 0 ] || fail "update succeeded under npm"
   echo "$err" | grep -q 'npm update -g @tmuxedo/runner' || fail "update did not point at npm: $err"
   echo "ok: update refuses and points at npm"
+  ver="$(cd "$work/ok" && npx --no-install tmuxedo-runner version --json)" || fail "version --json did not run"
+  echo "$ver" | grep -q '"selfUpdate":"npm"' || fail "version --json does not report selfUpdate npm: $ver"
+  echo "ok: version --json reports selfUpdate npm"
 else
   echo "skip: update refusal needs a real binary (set TMUXEDO_RUNNER_BIN)"
 fi

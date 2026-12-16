@@ -28,7 +28,19 @@ pub const FEATURES: &[&str] = &[
     "guardrails",
     "confirm-on-mac",
     "socket-group",
+    // An npm install (`@tmuxedo/runner`) turns self-update off; `selfUpdate` in
+    // `version --json` says which this install is. Absent from older binaries.
+    "npm-update-off",
 ];
+
+/// `"npm"` when npm manages this binary (self-update is off: `npm update -g
+/// @tmuxedo/runner`), else `"on"`.
+pub fn self_update_mode(exe: Option<&Path>) -> &'static str {
+    match exe {
+        Some(e) if crate::update::npm_managed(e) => "npm",
+        _ => "on",
+    }
+}
 
 pub fn version_json() -> String {
     json!({
@@ -42,6 +54,7 @@ pub fn version_json() -> String {
         "holderStateVersion": tmuxedo_holder::state::STATE_VERSION,
         "platform": crate::util::platform_key(),
         "features": FEATURES,
+        "selfUpdate": self_update_mode(crate::update::current_exe().ok().as_deref()),
     })
     .to_string()
 }
@@ -437,6 +450,23 @@ mod tests {
         assert!(v["holderBuild"].as_str().unwrap().starts_with('h'));
         assert_eq!(v["holderBuild"].as_str().unwrap().len(), 17);
         assert!(v["features"].as_array().unwrap().iter().any(|f| f == "signer-fd"));
+    }
+
+    #[test]
+    fn version_json_reports_npm_update_off_proof_tmuxedo_runner_releases_selfupdate() {
+        // proof:tmuxedo-runner-releases/selfupdate
+        let v: Value = serde_json::from_str(&version_json()).unwrap();
+        assert!(v["features"].as_array().unwrap().iter().any(|f| f == "npm-update-off"));
+        assert_eq!(v["selfUpdate"], "on", "a cargo test binary is not an npm install");
+        let npm = Path::new(
+            "/usr/lib/node_modules/@tmuxedo/runner/node_modules/@tmuxedo/runner-linux-x64/bin/tmuxedo-runner",
+        );
+        assert_eq!(self_update_mode(Some(npm)), "npm");
+        assert_eq!(
+            self_update_mode(Some(Path::new("/home/u/.local/bin/tmuxedo-runner"))),
+            "on"
+        );
+        assert_eq!(self_update_mode(None), "on");
     }
 
     #[test]
