@@ -85,6 +85,29 @@ jobs:
       - name: fmt + clippy + tests
         run: docker build -f runner/Dockerfile.downloads --target test .
 
+  # The npm packages, packed and installed on a clean prefix, nothing
+  # published (scripts/npm-packed-test.sh): the launcher runs the platform
+  # binary, `update` refuses and points at npm, a missing platform package
+  # names itself. Needs the real binary, so it builds one; `needs` keeps a
+  # red tree from buying the build.
+  npm-packed-linux:
+    needs: [runner-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: build the runner
+        working-directory: runner
+        run: cargo build --locked -p tmuxedo-runner --bin tmuxedo-runner
+      - name: packed install works (publishes nothing)
+        run: sh scripts/npm-packed-test.sh runner/target/debug/tmuxedo-runner
+
   # WHICH 10x JOBS THIS CHANGE ACTUALLY NEEDS. One ubuntu-latest minute, so
   # that a change which cannot reach a native build does not buy ~155 real
   # macOS minutes (~1,550 included-equivalent, 3.1% of the organisation's
@@ -206,6 +229,13 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: tests
         run: cargo test --locked --workspace --no-fail-fast
+      # The packed npm install on macOS too (the launcher and the platform
+      # package for this machine), reusing the build above.
+      - name: packed npm install works (publishes nothing)
+        working-directory: .
+        run: |
+          cargo build --locked --manifest-path runner/Cargo.toml -p tmuxedo-runner --bin tmuxedo-runner
+          sh scripts/npm-packed-test.sh runner/target/debug/tmuxedo-runner
       # The detect crate's macOS code (libproc, sysctl) is only built here: the same
       # 100 % line and branch gate as on Linux.
       - name: detect coverage (nightly, cargo-llvm-cov)
