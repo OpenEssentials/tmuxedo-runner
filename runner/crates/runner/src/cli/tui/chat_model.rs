@@ -707,6 +707,7 @@ impl ChatState {
             ChatBody::MessageDelta { .. }
             | ChatBody::FilesChanged { .. }
             | ChatBody::Usage { .. }
+            | ChatBody::ToolProgress { .. }
             | ChatBody::AgentContext { .. }
             // Not drawn: a failed or needs-auth MCP server comes with its own notice.
             | ChatBody::AgentReady(_) => {}

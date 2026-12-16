@@ -1138,7 +1138,7 @@ impl Daemon {
         // masking, so a secret split by one is masked whole (docs/design/chat-tools.md §15).
         if matches!(
             kind,
-            "tool.started" | "tool.updated" | "tool.done" | "thought.done" | "turn.done" | "notice"
+            "tool.started" | "tool.updated" | "tool.done" | "tool.progress" | "thought.done" | "turn.done" | "notice"
         ) {
             mask::strip_value(&mut v);
         }

@@ -488,6 +488,27 @@
       "at": "2026-10-07T08:00:00.000Z",
       "sessionId": "c-fixture0001",
       "turnId": "t1",
+      "type": "tool.progress",
+      "toolId": "toolu_10",
+      "tool": "Bash",
+      "elapsedMs": 30000
+    },
+    {
+      "seq": 0,
+      "at": "2026-10-07T08:00:00.000Z",
+      "sessionId": "c-fixture0001",
+      "turnId": "t1",
+      "type": "tool.progress",
+      "toolId": "toolu_9",
+      "tool": "Grep",
+      "elapsedMs": 61500,
+      "agentPath": "toolu_8"
+    },
+    {
+      "seq": 0,
+      "at": "2026-10-07T08:00:00.000Z",
+      "sessionId": "c-fixture0001",
+      "turnId": "t1",
       "type": "agent.context",
       "inputTokens": 3,
       "cacheReadTokens": 18123,
@@ -562,6 +583,22 @@
     {
       "name": "delta-with-a-seq",
       "text": "{\"seq\":5,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"message.delta\",\"messageId\":\"m\",\"text\":\"x\"}"
+    },
+    {
+      "name": "progress-with-a-seq",
+      "text": "{\"seq\":5,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"tool.progress\",\"toolId\":\"t\",\"tool\":\"Bash\",\"elapsedMs\":1}"
+    },
+    {
+      "name": "progress-negative-elapsed",
+      "text": "{\"seq\":0,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"tool.progress\",\"toolId\":\"t\",\"tool\":\"Bash\",\"elapsedMs\":-1}"
+    },
+    {
+      "name": "progress-fractional-elapsed",
+      "text": "{\"seq\":0,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"tool.progress\",\"toolId\":\"t\",\"tool\":\"Bash\",\"elapsedMs\":1.5}"
+    },
+    {
+      "name": "progress-without-elapsed",
+      "text": "{\"seq\":0,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"tool.progress\",\"toolId\":\"t\",\"tool\":\"Bash\"}"
     },
     {
       "name": "durable-without-seq",

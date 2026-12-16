@@ -112,6 +112,10 @@ pub struct TState {
     /// translator stays pure, so the host sets it before [`TState::line`].
     #[serde(skip)]
     pub now_ms: u64,
+    /// When each running tool last gave a `tool.progress` (the host's clock),
+    /// so a long tool reports at most once per [`PROGRESS_EVERY_MS`].
+    #[serde(skip)]
+    pub progress_at: BTreeMap<String, u64>,
     /// Each model's context window (tokens), as a turn's `result` reported
     /// it, so `agent.context` can say how full the context is.
     #[serde(default)]
@@ -136,6 +140,9 @@ pub struct Ctx {
 
 /// The least time between two `agent.context` events for one chat.
 pub const CONTEXT_EVERY_MS: u64 = 30_000;
+
+/// The least time between two `tool.progress` events for one call.
+pub const PROGRESS_EVERY_MS: u64 = 30_000;
 
 /// A call that was announced and has no result yet.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -526,14 +533,11 @@ impl TState {
             "result" => self.result(v),
             // Other documented lines this view does not show.
             "rate_limit_event" | "keep_alive" | "control_response" | "control_request" => vec![],
-            // Newer CLIs (2.1.x): a long tool's heartbeat, a recap of tool calls the
-            // chat already shows, a suggested next prompt, and control-protocol
-            // bookkeeping. Nothing to show; never "can't show".
-            "tool_progress"
-            | "tool_use_summary"
-            | "prompt_suggestion"
-            | "control_cancel_request"
-            | "control_request_progress" => vec![],
+            "tool_progress" => self.progress(v),
+            // Newer CLIs (2.1.x): a recap of tool calls the chat already shows, a
+            // suggested next prompt, and control-protocol bookkeeping. Nothing to
+            // show; never "can't show".
+            "tool_use_summary" | "prompt_suggestion" | "control_cancel_request" | "control_request_progress" => vec![],
             // Sign-in progress: only a failure is worth a line.
             "auth_status" => match v.get("error").and_then(Value::as_str).filter(|e| !e.trim().is_empty()) {
                 Some(e) => vec![top(ChatBody::Notice {
@@ -556,6 +560,38 @@ impl TState {
                 })]
             }
         }
+    }
+
+    /// A long tool's heartbeat becomes `tool.progress`: the first at once, then
+    /// at most one per [`PROGRESS_EVERY_MS`] per call, and only while the call
+    /// is open (nothing after its `tool.done`, nothing for a call never shown).
+    fn progress(&mut self, v: &Value) -> Vec<Emit> {
+        let id = s(v, "tool_use_id");
+        let Some(name) = self.tools.get(id) else { return vec![] };
+        let now = self.now_ms;
+        if let Some(&last) = self.progress_at.get(id) {
+            if now.saturating_sub(last) < PROGRESS_EVERY_MS {
+                return vec![];
+            }
+        }
+        let secs = v
+            .get("elapsed_time_seconds")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0);
+        let Some(secs) = secs else { return vec![] };
+        let tool = match s(v, "tool_name") {
+            "" => name.clone(),
+            n => n.to_string(),
+        };
+        self.progress_at.insert(id.to_string(), now);
+        vec![Emit {
+            body: ChatBody::ToolProgress {
+                tool_id: id.to_string(),
+                tool: cut_chars(&tool, MAX_TOOL_NAME),
+                elapsed_ms: (secs * 1000.0).round() as u64,
+            },
+            agent_path: self.open.get(id).and_then(|o| o.parent.clone()),
+        }]
     }
 
     fn system(&mut self, v: &Value) -> Vec<Emit> {
@@ -1053,6 +1089,7 @@ impl TState {
             let id = s(b, "tool_use_id").to_string();
             let name = self.tools.remove(&id).unwrap_or_default();
             let open = self.open.remove(&id);
+            self.progress_at.remove(&id);
             let kind = tool_facts(&name, &Value::Null, false).kind;
             let raw = result_text(&b["content"]);
             // Control sequences go before anything is cut or masked (docs/design/chat-tools.md §15).
@@ -1831,6 +1868,64 @@ mod tests {
 
     fn started(e: &[Emit]) -> Value {
         serde_json::to_value(&e[0].body).unwrap()
+    }
+
+    /// A long tool's heartbeat: the first at once, then one per 30 s per call,
+    /// none after the call ended or for a call never shown, a helper's under its
+    /// parent, and a heartbeat without a usable time gives nothing.
+    #[test]
+    fn tool_progress_is_throttled_per_call() {
+        // proof:agent-events/progress
+        let hb = |id: &str, secs: Value| json!({"type":"tool_progress","tool_use_id":id,"tool_name":"Bash","elapsed_time_seconds":secs,"heartbeat":true,"session_id":"S","uuid":"u"});
+        let mut t = TState::default();
+        use_tool(&mut t, "t1", "Bash", json!({"command":"cargo test"}));
+        use_tool(&mut t, "t2", "Bash", json!({"command":"npm test"}));
+        t.now_ms = 1_000;
+        let e = t.line(&hb("t1", json!(5)), &no);
+        assert_eq!(e.len(), 1);
+        assert_eq!(
+            started(&e),
+            json!({"type":"tool.progress","toolId":"t1","tool":"Bash","elapsedMs":5000})
+        );
+        assert!(e[0].agent_path.is_none());
+        assert!(e[0].body.ephemeral());
+        // Within 30 s of the last one: nothing for t1, but t2 has its own clock.
+        t.now_ms = 1_000 + PROGRESS_EVERY_MS - 1;
+        assert!(t.line(&hb("t1", json!(34)), &no).is_empty());
+        assert_eq!(t.line(&hb("t2", json!(1.25)), &no).len(), 1);
+        t.now_ms = 1_000 + PROGRESS_EVERY_MS;
+        let e = t.line(&hb("t1", json!(35)), &no);
+        assert_eq!(started(&e)["elapsedMs"], 35_000);
+        // No usable time: nothing, and the clock is not reset.
+        t.now_ms += PROGRESS_EVERY_MS;
+        for bad in [json!(null), json!("12"), json!(-1)] {
+            assert!(t.line(&hb("t1", bad), &no).is_empty());
+        }
+        assert_eq!(t.line(&hb("t1", json!(70)), &no).len(), 1);
+        // After its result: nothing more for that call.
+        result_of(&mut t, "t1", json!("ok"), false);
+        assert!(!t.progress_at.contains_key("t1"));
+        t.now_ms += 10 * PROGRESS_EVERY_MS;
+        assert!(t.line(&hb("t1", json!(400)), &no).is_empty());
+        // A call this chat never showed, and a heartbeat without an id.
+        assert!(t.line(&hb("nope", json!(3)), &no).is_empty());
+        assert!(t
+            .line(&json!({"type":"tool_progress","elapsed_time_seconds":3}), &no)
+            .is_empty());
+        // A helper's tool comes under the helper; the name falls back to the call's.
+        t.line(
+            &json!({"type":"assistant","parent_tool_use_id":"task1","message":{"id":"h","content":[{"type":"tool_use","id":"c1","name":"Grep","input":{"pattern":"x"}}]}}),
+            &no,
+        );
+        let e = t.line(
+            &json!({"type":"tool_progress","tool_use_id":"c1","elapsed_time_seconds":2,"parent_tool_use_id":"task1"}),
+            &no,
+        );
+        assert_eq!(e[0].agent_path.as_deref(), Some("task1"));
+        assert_eq!(started(&e)["tool"], "Grep");
+        assert_eq!(t.unknown, 0);
+        // The throttle clock is the host's, never saved with the state.
+        assert!(serde_json::to_value(&t).unwrap().get("progress_at").is_none());
     }
 
     fn use_tool(t: &mut TState, id: &str, name: &str, input: Value) -> Vec<Emit> {

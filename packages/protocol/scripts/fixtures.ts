@@ -110,6 +110,9 @@ console.log('fixtures written');
     ev(33, 'tool.done', { toolId: 'toolu_16', status: 'denied', summary: 'use printf instead' }),
     ev(34, 'tool.done', { toolId: 'toolu_17', status: 'cancelled' }),
     ev(35, 'tool.done', { toolId: 'toolu_18', status: 'failed', exitCode: -1 }),
+    // A long tool's heartbeat (docs/protocol.md "Agent status events"): ephemeral, so seq 0.
+    ev(0, 'tool.progress', { toolId: 'toolu_10', tool: 'Bash', elapsedMs: 30000 }),
+    { ...ev(0, 'tool.progress', { toolId: 'toolu_9', tool: 'Grep', elapsedMs: 61500 }), agentPath: 'toolu_8' },
     // How full the context is (docs/protocol.md "Agent status events"): ephemeral, so seq 0;
     // every field optional (no contextPct before the window is known).
     ev(0, 'agent.context', { inputTokens: 3, cacheReadTokens: 18123, cacheWriteTokens: 124, outputTokens: 151, contextPct: 1.8, model: 'claude-sonnet-5-5' }),
@@ -124,6 +127,10 @@ console.log('fixtures written');
     { name: 'missing-seq', text: JSON.stringify({ at, sessionId: sid, type: 'turn.started' }) },
     { name: 'bad-session-id', text: JSON.stringify({ ...ev(1, 'turn.started'), sessionId: '../etc' }) },
     { name: 'delta-with-a-seq', text: JSON.stringify(ev(5, 'message.delta', { messageId: 'm', text: 'x' })) },
+    { name: 'progress-with-a-seq', text: JSON.stringify(ev(5, 'tool.progress', { toolId: 't', tool: 'Bash', elapsedMs: 1 })) },
+    { name: 'progress-negative-elapsed', text: JSON.stringify(ev(0, 'tool.progress', { toolId: 't', tool: 'Bash', elapsedMs: -1 })) },
+    { name: 'progress-fractional-elapsed', text: JSON.stringify(ev(0, 'tool.progress', { toolId: 't', tool: 'Bash', elapsedMs: 1.5 })) },
+    { name: 'progress-without-elapsed', text: JSON.stringify(ev(0, 'tool.progress', { toolId: 't', tool: 'Bash' })) },
     { name: 'durable-without-seq', text: JSON.stringify(ev(0, 'message.done', { messageId: 'm', text: 'x' })) },
     { name: 'tool-without-id', text: JSON.stringify(ev(1, 'tool.started', { kind: 'execute', title: 't', input: null })) },
     { name: 'needs-bad-option', text: JSON.stringify(ev(1, 'needs.opened', { item: { id: 'n', kind: 'permission', risk: 'normal', options: ['yolo'], title: 't', expiresAt: exp } })) },

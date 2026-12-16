@@ -73,7 +73,7 @@ export const CHAT_EVENT_TYPES = [
   'session.opened', 'message.user', 'message.delta', 'message.done', 'thought.done',
   'tool.started', 'tool.updated', 'tool.done', 'plan.updated', 'needs.opened', 'needs.resolved',
   'files.changed', 'turn.started', 'turn.done', 'usage', 'session.mode', 'session.handoff',
-  'session.closed', 'notice', 'agent.context', 'agent.ready',
+  'session.closed', 'notice', 'tool.progress', 'agent.context', 'agent.ready',
 ] as const;
 export type ChatEventType = (typeof CHAT_EVENT_TYPES)[number];
 
@@ -230,6 +230,8 @@ export type ChatEvent =
   | Envelope<'session.handoff'> & { to: 'terminal' | 'chat'; paneId?: string }
   | Envelope<'session.closed'> & { reason: string }
   | Envelope<'notice'> & { code: string; text: string; native?: string }
+  /** Ephemeral: a long tool is still running (at most one per 30 s per call; none after its `tool.done`). */
+  | Envelope<'tool.progress'> & { toolId: string; tool: string; elapsedMs: number }
   /** Ephemeral: how full the main agent's context was at its latest request (at most one per 30 s; every field optional). */
   | Envelope<'agent.context'> & {
     inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; outputTokens?: number;
@@ -312,6 +314,7 @@ const REQUIRED: Record<ChatEventType, Record<string, 'string' | 'object' | 'arra
   'session.handoff': { to: 'string' },
   'session.closed': { reason: 'string' },
   notice: { code: 'string', text: 'string' },
+  'tool.progress': { toolId: 'string', tool: 'string', elapsedMs: 'any' },
   'agent.context': {},
   'agent.ready': {},
 };
@@ -358,7 +361,7 @@ function optionalOk(type: ChatEventType, v: Record<string, unknown>): boolean {
 }
 
 /** Events relayed live and never logged or replayed: they carry seq 0. */
-export const CHAT_EPHEMERAL_TYPES: readonly ChatEventType[] = ['message.delta', 'agent.context'];
+export const CHAT_EPHEMERAL_TYPES: readonly ChatEventType[] = ['message.delta', 'agent.context', 'tool.progress'];
 
 function isItem(v: unknown): v is NeedsItem {
   if (!obj(v)) return false;
@@ -393,6 +396,7 @@ export function parseChatEvent(input: string | Uint8Array): ChatEvent | null {
     if (t === 'any' ? !(k in v) : t === 'array' ? !Array.isArray(x) : t === 'object' ? !obj(x) : typeof x !== 'string') return null;
   }
   if (type === 'needs.opened' && !isItem(v.item)) return null;
+  if (type === 'tool.progress' && !isSeq(v.elapsedMs)) return null;
   if (!optionalOk(type, v)) return null;
   // Only an ephemeral event has seq 0; every other event has a seq.
   if (CHAT_EPHEMERAL_TYPES.includes(type) !== (v.seq === 0)) return null;

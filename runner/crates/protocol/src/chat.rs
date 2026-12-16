@@ -616,6 +616,15 @@ pub enum ChatBody {
     },
     #[serde(rename = "session.closed", rename_all = "camelCase")]
     SessionClosed { reason: String },
+    /// Ephemeral (never logged): a long tool is still running, so a client can
+    /// tell a slow tool from an agent that stopped answering. At most one per
+    /// 30 s per call; none after the call's `tool.done`.
+    #[serde(rename = "tool.progress", rename_all = "camelCase")]
+    ToolProgress {
+        tool_id: String,
+        tool: String,
+        elapsed_ms: u64,
+    },
     /// The agent CLI started and said what it runs with (Claude: `system/init`).
     /// Every field is optional: another agent CLI may fill fewer. Sent at each
     /// start of the CLI whose report differs from the last one.
@@ -675,6 +684,7 @@ impl ChatBody {
             ChatBody::SessionMode { .. } => "session.mode",
             ChatBody::SessionHandoff { .. } => "session.handoff",
             ChatBody::SessionClosed { .. } => "session.closed",
+            ChatBody::ToolProgress { .. } => "tool.progress",
             ChatBody::AgentReady(_) => "agent.ready",
             ChatBody::Notice { .. } => "notice",
             ChatBody::AgentContext { .. } => "agent.context",
@@ -683,7 +693,10 @@ impl ChatBody {
 
     /// Ephemeral events are relayed live and never logged or replayed.
     pub fn ephemeral(&self) -> bool {
-        matches!(self, ChatBody::MessageDelta { .. } | ChatBody::AgentContext { .. })
+        matches!(
+            self,
+            ChatBody::MessageDelta { .. } | ChatBody::AgentContext { .. } | ChatBody::ToolProgress { .. }
+        )
     }
 }
 
@@ -708,6 +721,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "session.handoff",
     "session.closed",
     "notice",
+    "tool.progress",
     "agent.context",
     "agent.ready",
 ];
