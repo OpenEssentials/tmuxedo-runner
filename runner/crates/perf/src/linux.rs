@@ -370,6 +370,33 @@ async fn drain(rig: &Rig, from: &Sample, bytes: u64, limit: Duration) -> Sample 
 
 type Metrics = Vec<(String, f64)>;
 
+/// A scenario's result, or why its load never ran. A per-KiB or per-MiB
+/// ratio over output that did not happen measures the host (a stalled
+/// daemon, starved stand-ins), not the code: run 46087486507 saw 0 bytes and
+/// 0 loop wakeups in the spinners window on an overloaded node, and
+/// `allocs / max(kib, 1)` reported its raw 7,209 allocations as 7,209 per KiB.
+/// Such a run is thrown away and the scenario run again (`ATTEMPTS`).
+type Outcome = Result<Metrics, String>;
+
+/// The spinners load writes ~29 KiB/s (4 stand-ins x 10 repaints/s; 29-37 on
+/// every host measured). A window under a third of that is not the load.
+const SPINNER_MIN_KIB_PER_S: f64 = 10.0;
+
+/// Wait until the panes write at least `kib_per_s` (over 1 s), at most `limit`.
+async fn flowing(rig: &Rig, kib_per_s: f64, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while Instant::now() < until {
+        let a = rig.sample();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let b = rig.sample();
+        let w = window(&a, &b);
+        if w.c.holder_bytes as f64 / 1024.0 / w.secs >= kib_per_s {
+            return true;
+        }
+    }
+    false
+}
+
 fn per_s(v: f64, w: &Window) -> f64 {
     v / w.secs
 }
@@ -384,7 +411,7 @@ fn common(w: &Window, m: &mut Metrics) {
 }
 
 /// 11 shells at their prompt; nobody watching.
-async fn idle() -> Metrics {
+async fn idle() -> Outcome {
     let rig = start(200, 60).await;
     rig.panes(11).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -395,32 +422,50 @@ async fn idle() -> Metrics {
     common(&w, &mut m);
     m.push(("detects_per_s".into(), per_s(w.c.detects as f64, &w)));
     m.push(("allocs_per_s".into(), per_s(w.allocs, &w)));
-    m
+    Ok(m)
 }
 
 /// 11 panes as on a busy workstation: 4 Claudes working (spinner repaints
 /// 10x a second), 2 at their prompt, 5 shells; one working pane watched.
-async fn spinners() -> Metrics {
+async fn spinners() -> Outcome {
     let mut rig = start(200, 60).await;
     let ids = rig.panes(11).await;
     for (n, id) in ids.iter().enumerate().take(6) {
         rig.claude(id, n < 4).await;
     }
     rig.attach(&ids[0]);
+    // Warm-up, excluded: the stand-ins start (python3 on a loaded host can
+    // take seconds) and the watched pane's first snapshot goes out.
+    if !flowing(&rig, SPINNER_MIN_KIB_PER_S, Duration::from_secs(30)).await {
+        return Err(format!(
+            "the stand-ins never wrote {SPINNER_MIN_KIB_PER_S} KiB/s in 30 s"
+        ));
+    }
     tokio::time::sleep(Duration::from_secs(3)).await;
     let a = rig.sample();
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let w = window(&a, &rig.sample());
+    spinner_metrics(&window(&a, &rig.sample()))
+}
+
+fn spinner_metrics(w: &Window) -> Outcome {
     let kib = w.c.holder_bytes as f64 / 1024.0;
     let mut m = vec![];
-    common(&w, &mut m);
-    m.push(("allocs_per_kib".into(), w.allocs / kib.max(1.0)));
-    m.push(("output_kib_per_s".into(), per_s(kib, &w)));
-    m
+    common(w, &mut m);
+    if per_s(kib, &w) < SPINNER_MIN_KIB_PER_S {
+        return Err(format!(
+            "{:.1} KiB/s in the window ({} loop wakeups in {:.1} s), want >= {SPINNER_MIN_KIB_PER_S}",
+            per_s(kib, w),
+            w.c.loop_wakeups,
+            w.secs
+        ));
+    }
+    m.push(("allocs_per_kib".into(), w.allocs / kib));
+    m.push(("output_kib_per_s".into(), per_s(kib, w)));
+    Ok(m)
 }
 
 /// One watched pane prints 8 MiB as fast as it can.
-async fn burst() -> Metrics {
+async fn burst() -> Outcome {
     let mut rig = start(200, 60).await;
     rig.attach("w1:p1");
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -434,17 +479,20 @@ async fn burst() -> Metrics {
     rig.run_in("w1:p1", &cmd).await;
     let b = drain(&rig, &a, BYTES, Duration::from_secs(90)).await;
     let w = window(&a, &b);
+    if w.c.holder_bytes < BYTES * 9 / 10 {
+        return Err(format!("{} of {BYTES} bytes in {:.0} s", w.c.holder_bytes, w.secs));
+    }
     let mib = w.c.holder_bytes as f64 / (1024.0 * 1024.0);
-    vec![
+    Ok(vec![
         ("allocs_per_kib".into(), w.allocs / (mib * 1024.0).max(1.0)),
         ("loop_wakeups_per_mib".into(), w.c.loop_wakeups as f64 / mib.max(0.001)),
         ("cpu_ms_per_mib".into(), 1000.0 * w.cpu_s / mib.max(0.001)),
         ("drain_s".into(), w.secs),
-    ]
+    ])
 }
 
 /// A pane with 3000 lines of history; the web switches to it 10 times.
-async fn snapshot() -> Metrics {
+async fn snapshot() -> Outcome {
     let mut rig = start(200, 60).await;
     let a = rig.sample();
     let cmd = format!(
@@ -473,12 +521,12 @@ async fn snapshot() -> Metrics {
     }
     let w = window(&a, &rig.sample());
     let n = N as f64;
-    vec![
+    Ok(vec![
         ("allocs_per_snapshot".into(), w.allocs / n),
         ("alloc_kib_per_snapshot".into(), w.alloc_bytes / 1024.0 / n),
         ("snapshot_kib".into(), kib / n),
         ("snapshot_ms".into(), ms / n),
-    ]
+    ])
 }
 
 const SCENARIOS: &[&str] = &["idle", "spinners", "burst", "snapshot"];
@@ -499,8 +547,13 @@ fn child(name: &str) -> i32 {
             _ => panic!("no scenario {name}"),
         }
     });
-    let obj: serde_json::Map<String, Value> = m.into_iter().map(|(k, v)| (k, json!(v))).collect();
-    println!("PERF {}", Value::Object(obj));
+    match m {
+        Ok(m) => {
+            let obj: serde_json::Map<String, Value> = m.into_iter().map(|(k, v)| (k, json!(v))).collect();
+            println!("PERF {}", Value::Object(obj));
+        }
+        Err(why) => println!("PERF-INVALID {why}"),
+    }
     // The panes' shells go with this process (their terminals close).
     std::process::exit(0);
 }
@@ -516,7 +569,36 @@ struct Budget {
 
 type Budgets = BTreeMap<String, BTreeMap<String, Budget>>;
 
+/// Runs of a scenario whose load did not run before it counts as failed.
+const ATTEMPTS: usize = 3;
+
+enum Run {
+    Done(BTreeMap<String, f64>),
+    /// The load never ran (see `Outcome`): nothing was measured.
+    Invalid(String),
+}
+
 fn run_scenario(name: &str) -> Result<BTreeMap<String, f64>, String> {
+    for attempt in 1..=ATTEMPTS {
+        match run_once(name)? {
+            Run::Done(m) => return Ok(m),
+            Run::Invalid(why) if attempt < ATTEMPTS => {
+                eprintln!(
+                    "{name}: the load did not run ({why}); discarded, run {}/{ATTEMPTS}",
+                    attempt + 1
+                )
+            }
+            Run::Invalid(why) => {
+                return Err(format!(
+                    "{name}: the load did not run in {ATTEMPTS} runs ({why}): the host is too loaded to measure on"
+                ))
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn run_once(name: &str) -> Result<Run, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let out = std::process::Command::new(exe)
         .args(["--child", name])
@@ -524,11 +606,14 @@ fn run_scenario(name: &str) -> Result<BTreeMap<String, f64>, String> {
         .output()
         .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(why) = text.lines().find_map(|l| l.strip_prefix("PERF-INVALID ")) {
+        return Ok(Run::Invalid(why.to_string()));
+    }
     let line = text
         .lines()
         .find_map(|l| l.strip_prefix("PERF "))
         .ok_or_else(|| format!("{name}: no result (exit {:?})", out.status.code()))?;
-    serde_json::from_str(line).map_err(|e| e.to_string())
+    serde_json::from_str(line).map(Run::Done).map_err(|e| e.to_string())
 }
 
 fn usage() -> i32 {
@@ -660,4 +745,42 @@ pub fn main() -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(secs: f64, allocs: f64, holder_bytes: u64, loop_wakeups: u64) -> Window {
+        Window {
+            secs,
+            cpu_s: 0.0,
+            voluntary: 0.0,
+            involuntary: 0.0,
+            syscr: 0.0,
+            allocs,
+            alloc_bytes: 0.0,
+            c: tmuxedo_runner::perf::Counts {
+                holder_bytes,
+                loop_wakeups,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn spinners_window_without_output_is_not_a_measurement_proof_agent_events_perf_gate_red() {
+        // proof:agent-events/perf-gate-red. Run 46087486507: 0 bytes, 0 loop
+        // wakeups, 7,209 allocations in 10 s. Before, that was reported as
+        // 7,209 allocs per KiB (over budget); now it is discarded and rerun.
+        let stalled = spinner_metrics(&win(10.0, 7209.0, 0, 0));
+        assert!(stalled.is_err(), "{stalled:?}");
+        // A third of the load is still not the load.
+        assert!(spinner_metrics(&win(10.0, 7209.0, 90 * 1024, 300)).is_err());
+        // A real window (29 KiB/s, ~1,730 allocs per KiB as on hangar and hosted).
+        let m = spinner_metrics(&win(10.0, 1730.0 * 290.0, 290 * 1024, 600)).unwrap();
+        let get = |k: &str| m.iter().find(|(n, _)| n == k).unwrap().1;
+        assert!((get("allocs_per_kib") - 1730.0).abs() < 0.01);
+        assert!((get("output_kib_per_s") - 29.0).abs() < 0.01);
+    }
 }
