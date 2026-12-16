@@ -238,6 +238,12 @@ pub const CAPABILITIES: &[Capability] = &[
         ),
     },
     Capability {
+        id: "feature:npm_self_update_off",
+        skill: Teach::NotForAgents(
+            "how the runner was installed (npm or not) and whether it updates itself is the person's; `ping` reports it",
+        ),
+    },
+    Capability {
         id: "feature:tab_rename_sync",
         skill: Teach::NotForAgents(
             "naming tabs and panes is the person's; a tab rename keeps a one-pane tab's auto-named pane in step",

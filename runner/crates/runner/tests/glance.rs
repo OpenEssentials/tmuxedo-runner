@@ -76,6 +76,7 @@ async fn glances_follow_changes_at_most_hz() {
             "session_limit",
             "tab_merge",
             "tab_rename_sync",
+            "npm_self_update_off",
             "refit",
             "secret_drop",
             "secret_drop_file",

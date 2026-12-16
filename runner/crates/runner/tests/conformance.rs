@@ -69,6 +69,10 @@ conformance! {
     ping => |h| Box::pin(async move {
         let r = h.ok("ping", json!({})).await;
         assert_eq!(r["type"], "pong");
+        assert_eq!(r["capabilities"]["selfUpdate"], true); // a test binary is not under node_modules
+        assert_eq!(r["capabilities"]["install"], "direct");
+        let e = h.raw("ping", json!({"gather": 1})).await;
+        assert!(e.to_string().contains("unknown_field") && e.to_string().contains("gather"), "{e}");
     });
     server_agent_manifests => |h| Box::pin(async move {
         let r = h.ok("server.agent_manifests", json!({})).await;

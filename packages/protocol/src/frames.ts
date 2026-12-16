@@ -219,6 +219,10 @@ export const FEATURE_TAB_MERGE = 'tab_merge';
  * automatic one (the tab's old name or the workspace's), keeps a pane name set on purpose, and refuses unknown fields
  * (`unknown_field`). Without it, a tab rename leaves the pane's name as it was (plan session-names, rename-sync). */
 export const FEATURE_TAB_RENAME_SYNC = 'tab_rename_sync';
+/** Hello feature of a runner that turns self-update off when installed with npm, answers `ping` with
+ * `capabilities: {install: 'npm' | 'direct', selfUpdate: boolean}`, and refuses a `ping` field it does not know
+ * (`unknown_field`). Older runners answer `capabilities: null` and ignore fields: check this before relying on it. */
+export const FEATURE_NPM_SELF_UPDATE_OFF = 'npm_self_update_off';
 export type Layout = { pane: string } | { dir: 'h' | 'v'; ratio: number; a: Layout; b: Layout };
 /** `activeTab` / `focusedPane` (and topology `focusedWorkspace`): shared focus, absent from older runners. */
 export interface Workspace { id: string; name: string; cwd: string; position: number; activeTab?: string }

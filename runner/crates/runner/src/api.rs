@@ -772,9 +772,17 @@ impl Daemon {
     async fn dispatch_inner(&mut self, method: &str, p: &Value) -> Result<Outcome, ApiErr> {
         let now = |v: Value| Ok(Outcome::Now(Ok(v)));
         match method {
-            "ping" => now(json!({
-                "type": "pong", "protocol": tmuxedo_protocol::PROTOCOL_VERSION, "version": crate::VERSION, "capabilities": null,
-            })),
+            "ping" => {
+                // A field this runner does not know is refused by name (a caller built for a newer runner is told).
+                if let Some(k) = p.as_object().and_then(|o| o.keys().next()) {
+                    return Err(err("unknown_field", format!("ping does not know the field {k}")));
+                }
+                let exe = crate::update::current_exe().ok();
+                now(json!({
+                    "type": "pong", "protocol": tmuxedo_protocol::PROTOCOL_VERSION, "version": crate::VERSION,
+                    "capabilities": crate::update::capabilities(exe.as_deref()),
+                }))
+            }
             "server.agent_manifests" => {
                 now(json!({ "type": "agent_manifest_status", "manifests": tmuxedo_detect::catalog_rows() }))
             }

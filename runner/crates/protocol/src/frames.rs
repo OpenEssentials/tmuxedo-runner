@@ -235,6 +235,12 @@ pub const FEATURE_TAB_MERGE: &str = "tab_merge";
 /// automatically named pane along (its name was the tab's old name or the
 /// workspace's), keeps a pane name set on purpose, and refuses a field it does
 /// not know with `unknown_field` (plan session-names, rename-sync).
+/// The hello feature of a runner that turns self-update off when it was
+/// installed with npm (it says to run `npm update -g @tmuxedo/runner`), reports
+/// `capabilities.install` and `capabilities.selfUpdate` in its `ping` answer,
+/// and refuses a `ping` field it does not know with `unknown_field`
+/// (plan tmuxedo-runner-releases, item selfupdate).
+pub const FEATURE_NPM_SELF_UPDATE_OFF: &str = "npm_self_update_off";
 pub const FEATURE_TAB_RENAME_SYNC: &str = "tab_rename_sync";
 /// The hello feature of a runner that honours `resize {force: true}`: it
 /// applies the size and makes the program redraw even when the PTY already has

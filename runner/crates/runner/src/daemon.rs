@@ -652,6 +652,8 @@ pub const RUNNER_FEATURES: &[&str] = &[
     tmuxedo_protocol::frames::FEATURE_TAB_MERGE,
     // A one-pane tab's auto-named pane follows a tab rename (plan session-names): `tab.rename`.
     tmuxedo_protocol::frames::FEATURE_TAB_RENAME_SYNC,
+    // npm installs turn self-update off; `ping` reports `capabilities` and refuses unknown fields.
+    tmuxedo_protocol::frames::FEATURE_NPM_SELF_UPDATE_OFF,
     // Refit (plan mobile-terminal-recover, force-refit): `resize {force: true}` redraws an unchanged size.
     tmuxedo_protocol::frames::FEATURE_REFIT,
     // Secret drop (plan secret-drop): `secret.drop` / `drop` in, used by `secret exec --drop`.

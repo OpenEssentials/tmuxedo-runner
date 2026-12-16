@@ -44,6 +44,14 @@ pub fn npm_managed(exe: &Path) -> bool {
         .any(|w| w[0] == "node_modules" && w[1] == "@tmuxedo" && w[2].starts_with("runner-"))
 }
 
+/// What `ping` reports under `capabilities` for the binary at `exe`:
+/// `install` is `"npm"` or `"direct"`, `selfUpdate` whether the runner may
+/// replace its own binary (never under npm).
+pub fn capabilities(exe: Option<&Path>) -> serde_json::Value {
+    let npm = exe.is_some_and(npm_managed);
+    serde_json::json!({ "install": if npm { "npm" } else { "direct" }, "selfUpdate": !npm })
+}
+
 fn agent() -> ureq::Agent {
     crate::tls::agent_builder()
         .timeout(Duration::from_secs(300))
@@ -301,6 +309,21 @@ mod tests {
         ] {
             assert!(!npm_managed(Path::new(p)), "{p}");
         }
+    }
+
+    // proof:tmuxedo-runner-releases/selfupdate
+    #[test]
+    fn capabilities_say_how_it_was_installed() {
+        let npm = Path::new("/p/node_modules/@tmuxedo/runner-linux-x64/bin/tmuxedo-runner");
+        assert_eq!(
+            capabilities(Some(npm)),
+            serde_json::json!({"install": "npm", "selfUpdate": false})
+        );
+        let direct = Path::new("/home/u/.local/bin/tmuxedo-runner");
+        assert_eq!(
+            capabilities(Some(direct)),
+            serde_json::json!({"install": "direct", "selfUpdate": true})
+        );
     }
 
     #[test]
