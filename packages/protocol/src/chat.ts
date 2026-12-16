@@ -73,7 +73,7 @@ export const CHAT_EVENT_TYPES = [
   'session.opened', 'message.user', 'message.delta', 'message.done', 'thought.done',
   'tool.started', 'tool.updated', 'tool.done', 'plan.updated', 'needs.opened', 'needs.resolved',
   'files.changed', 'turn.started', 'turn.done', 'usage', 'session.mode', 'session.handoff',
-  'session.closed', 'notice', 'tool.progress', 'agent.context', 'agent.ready',
+  'session.closed', 'notice', 'tool.progress', 'agent.context', 'agent.ready', 'agent.limits',
 ] as const;
 export type ChatEventType = (typeof CHAT_EVENT_TYPES)[number];
 
@@ -160,6 +160,23 @@ export interface NeedsItem {
   expiresAt: string;
 }
 
+/** One plan-limit window of `agent.limits`: each field optional (an agent may report only some). */
+export interface LimitWindow {
+  /** Share of the window used, 0–100 (not rounded). */
+  usedPct?: number;
+  /** When the window starts over, Unix milliseconds. */
+  resetsAt?: number;
+  /** The agent's word: `allowed`, `allowed_warning`, `rejected` (may gain values). */
+  status?: string;
+}
+
+/** `agent.limits` and `chat.get` `limits`: every window the agent reported, by its name (`five_hour`, `seven_day`, …). */
+export interface AgentLimits {
+  windows: Record<string, LimitWindow>;
+  /** Who measured it: `agent` (the agent CLI's own report). */
+  source: string;
+}
+
 interface Envelope<T extends ChatEventType> {
   /** 1, 2, 3 … per session; 0 on an ephemeral `message.delta`. */
   seq: number;
@@ -226,6 +243,7 @@ export type ChatEvent =
   | Envelope<'turn.started'>
   | Envelope<'turn.done'> & { status: 'completed' | 'interrupted' | 'failed'; error?: string; usage?: Record<string, number> }
   | Envelope<'usage'> & { usage: unknown }
+  | Envelope<'agent.limits'> & AgentLimits
   | Envelope<'session.mode'> & { mode: string; model?: string }
   | Envelope<'session.handoff'> & { to: 'terminal' | 'chat'; paneId?: string }
   | Envelope<'session.closed'> & { reason: string }
@@ -280,6 +298,8 @@ export interface ChatSession {
   model: string | null;
   /** The chat's MCP choice (`chat.start {mcp}`). Absent: the CLI's own servers. */
   mcp?: ChatMcp;
+  /** The chat's latest plan limits (its last `agent.limits`). Absent: none reported yet, or an older runner. */
+  limits?: AgentLimits;
 }
 
 /** `chat.start {mcp}`: the MCP servers a chat keeps, by the CLI's names; `strict`: only those, and no account connectors. */
@@ -310,6 +330,7 @@ const REQUIRED: Record<ChatEventType, Record<string, 'string' | 'object' | 'arra
   'turn.started': {},
   'turn.done': { status: 'string' },
   usage: { usage: 'any' },
+  'agent.limits': { windows: 'object', source: 'string' },
   'session.mode': { mode: 'string' },
   'session.handoff': { to: 'string' },
   'session.closed': { reason: 'string' },
@@ -370,6 +391,20 @@ function isItem(v: unknown): v is NeedsItem {
     && str(v.title) && str(v.expiresAt, 64) && (v.questions === undefined || Array.isArray(v.questions)) && optStr(v.markdown);
 }
 
+/** Windows one `agent.limits` carries at most. */
+export const CHAT_MAX_LIMIT_WINDOWS = 8;
+
+/** `agent.limits` `windows`: at most CHAT_MAX_LIMIT_WINDOWS, each field of the type it says (the Rust twin refuses the rest too). */
+const limitField = (v: unknown, ok: (v: unknown) => boolean) => v === undefined || ok(v);
+function isLimits(w: unknown): boolean {
+  if (!w || typeof w !== 'object' || Array.isArray(w)) return false;
+  const all = Object.values(w as Record<string, unknown>);
+  return all.length <= CHAT_MAX_LIMIT_WINDOWS && all.every((x) => !!x && typeof x === 'object' && !Array.isArray(x)
+    && limitField((x as Record<string, unknown>).usedPct, (n) => typeof n === 'number' && Number.isFinite(n))
+    && limitField((x as Record<string, unknown>).resetsAt, (n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0)
+    && limitField((x as Record<string, unknown>).status, (t) => typeof t === 'string'));
+}
+
 /** A parsed event, or null for anything that is not one (never throws). */
 export function parseChatEvent(input: string | Uint8Array): ChatEvent | null {
   let text: string;
@@ -396,6 +431,7 @@ export function parseChatEvent(input: string | Uint8Array): ChatEvent | null {
     if (t === 'any' ? !(k in v) : t === 'array' ? !Array.isArray(x) : t === 'object' ? !obj(x) : typeof x !== 'string') return null;
   }
   if (type === 'needs.opened' && !isItem(v.item)) return null;
+  if (type === 'agent.limits' && !isLimits(v.windows)) return null;
   if (type === 'tool.progress' && !isSeq(v.elapsedMs)) return null;
   if (!optionalOk(type, v)) return null;
   // Only an ephemeral event has seq 0; every other event has a seq.

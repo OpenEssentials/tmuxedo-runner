@@ -504,6 +504,7 @@ The gateway keeps, per client per chat, `sent` = the last seq forwarded. A live 
 | `files.changed` | `files[{path, change: created · modified · deleted, source: tool · watch, toolId?}]` (after the tool succeeded) |
 | `turn.started` / `turn.done` | `turn.done`: `status` (completed · interrupted · failed), `error?`, `usage? {inputTokens, outputTokens, costUsd, durationMs, …}` |
 | `usage` | `usage` |
+| `agent.limits` | `windows {<name>: {usedPct?, resetsAt?, status?}}`, `source` (`agent`): the agent's own plan limits, every window it has reported in this chat (Claude's `rate_limit_event`, `rate_limit_info.unifiedWindows` or the one `rateLimitType`: `five_hour`, `seven_day`, `seven_day_opus`, …; `usedPct` 0–100 is `utilization` × 100, `resetsAt` Unix ms, `status` allowed · allowed_warning · rejected, words ≤ 64 characters), at most 8 windows, sent whole and only when one changed; a line that leaves a field out keeps the last value. The set is also the chat's `limits` on its summary (`chat.get`, `chat.list`; absent until the first). A reader older than it drops it |
 | `session.mode` | `mode`, `model?` |
 | `session.handoff` | `to` (terminal · chat), `paneId?` |
 | `session.closed` | `reason` |

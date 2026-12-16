@@ -296,6 +296,10 @@ impl Session {
         if !self.addons.is_empty() {
             v["addons"] = json!(self.addons);
         }
+        // The chat's latest plan limits, as its last `agent.limits` said.
+        if !m.tr.limits.is_empty() {
+            v["limits"] = json!({ "windows": m.tr.limits, "source": "agent" });
+        }
         // Additive: only the two known writers are ever sent; a record from
         // before `preview_by` was kept sends nothing.
         if matches!(m.preview_by.as_str(), "agent" | "you") {

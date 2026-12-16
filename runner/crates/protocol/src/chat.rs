@@ -21,6 +21,7 @@
 use crate::codec::{encode_raw, parse_header, EncodeError, FLAG_GAP, KIND_CHAT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub use crate::codec::FLAG_EPHEMERAL;
 
@@ -459,6 +460,25 @@ pub struct McpServerState {
 /// The most entries `agent.ready` carries in each of its lists.
 pub const MAX_READY_LIST: usize = 100;
 
+/// Windows one `agent.limits` carries at most.
+pub const MAX_LIMIT_WINDOWS: usize = 8;
+
+/// One plan-limit window of `agent.limits`. Every field is optional: an
+/// agent may report only some of them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitWindow {
+    /// Share of the window used, 0–100 (not rounded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_pct: Option<f64>,
+    /// When the window starts over, Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+    /// The agent's word for it: `allowed`, `allowed_warning`, `rejected`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ChatBody {
@@ -601,6 +621,16 @@ pub enum ChatBody {
     },
     #[serde(rename = "usage", rename_all = "camelCase")]
     Usage { usage: Value },
+    /// The agent's own plan limits (Claude's `rate_limit_event`), every
+    /// window it has reported in this chat, sent whole each time one changes.
+    #[serde(rename = "agent.limits", rename_all = "camelCase")]
+    AgentLimits {
+        /// Window name as the agent gives it (`five_hour`, `seven_day`,
+        /// `seven_day_opus`, …) → its state. At most [`MAX_LIMIT_WINDOWS`].
+        windows: BTreeMap<String, LimitWindow>,
+        /// Who measured it: `agent` (the agent CLI's own report).
+        source: String,
+    },
     #[serde(rename = "session.mode", rename_all = "camelCase")]
     SessionMode {
         mode: String,
@@ -681,6 +711,7 @@ impl ChatBody {
             ChatBody::TurnStarted {} => "turn.started",
             ChatBody::TurnDone { .. } => "turn.done",
             ChatBody::Usage { .. } => "usage",
+            ChatBody::AgentLimits { .. } => "agent.limits",
             ChatBody::SessionMode { .. } => "session.mode",
             ChatBody::SessionHandoff { .. } => "session.handoff",
             ChatBody::SessionClosed { .. } => "session.closed",
@@ -724,6 +755,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "tool.progress",
     "agent.context",
     "agent.ready",
+    "agent.limits",
 ];
 
 /// Parse one event (a CHAT payload line). Junk is `None`, never a panic.
@@ -744,6 +776,11 @@ pub fn parse_event(text: &str) -> Option<ChatEvent> {
             && ["normal", "high"].contains(&item.risk.as_str())
             && item.options.iter().all(|o| RESPONSE_KINDS.contains(&o.as_str()));
         if !ok {
+            return None;
+        }
+    }
+    if let ChatBody::AgentLimits { windows, .. } = &ev.body {
+        if windows.len() > MAX_LIMIT_WINDOWS {
             return None;
         }
     }

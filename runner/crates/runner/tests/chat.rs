@@ -676,6 +676,40 @@ async fn chat_models_lists_each_agents_aliases_and_the_models_its_chats_ran_on()
     assert!(seen[0]["lastAt"].as_str().is_some_and(|s| !s.is_empty()));
 }
 
+/// agent-events limits (cortex #3556): the CLI's rate_limit_event lines become
+/// `agent.limits` (only when they change) and the chat's `limits` on chat.get.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rate_limits_are_the_chats_latest_limits_proof_agent_events_limits() {
+    // proof:agent-events/limits
+    let mut t = Chat::start(Setup {
+        api_key: true,
+        ..Default::default()
+    })
+    .await;
+    let sid = t.start_chat(json!({})).await;
+    let info = t.h.ok("chat.get", json!({ "session_id": sid })).await;
+    assert!(info["session"].get("limits").is_none(), "nothing reported yet");
+    t.send(&sid, "limits").await;
+    t.wait_type(&sid, "turn.done", 1).await;
+    let ev = t.wait_type(&sid, "agent.limits", 2).await;
+    assert_eq!(ev[0]["windows"].as_object().unwrap().len(), 1);
+    assert_eq!(ev[1]["source"], "agent");
+    assert_eq!(ev[1]["windows"]["five_hour"]["usedPct"], 25.0);
+    assert_eq!(ev[1]["windows"]["seven_day"]["usedPct"], 75.0);
+    assert_eq!(ev[1]["windows"]["seven_day"]["resetsAt"], 1_795_400_000_000u64);
+    let info = t.h.ok("chat.get", json!({ "session_id": sid })).await;
+    assert_eq!(
+        info["session"]["limits"],
+        json!({ "windows": ev[1]["windows"], "source": "agent" })
+    );
+    let all = t.events(&sid);
+    assert_eq!(
+        all.iter().filter(|e| e["type"] == "agent.limits").count(),
+        2,
+        "the repeat said nothing"
+    );
+}
+
 /// setup-profiles chat-mcp (cortex #20404): a chat keeps only the MCP servers it names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chat_keeps_only_its_mcp_servers_proof_setup_profiles_chat_mcp() {

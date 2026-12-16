@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use tmuxedo_protocol::chat::{
-    AgentReady, Attachment, ChatBody, Diff, FileChange, Location, McpServerState, NeedsItem, PlanEntry, Question,
-    QuestionOption, MAX_READY_LIST, MAX_TOOL_ATTACHMENTS, MAX_TOOL_NAME, MAX_TOOL_OUTPUT, MAX_TOOL_SUBJECT,
+    AgentReady, Attachment, ChatBody, Diff, FileChange, LimitWindow, Location, McpServerState, NeedsItem, PlanEntry,
+    Question, QuestionOption, MAX_LIMIT_WINDOWS, MAX_READY_LIST, MAX_TOOL_ATTACHMENTS, MAX_TOOL_NAME, MAX_TOOL_OUTPUT, MAX_TOOL_SUBJECT,
 };
 
 /// One translated event and the sub-agent it belongs to.
@@ -108,6 +108,10 @@ pub struct TState {
     /// that finds them the same says nothing new.
     #[serde(default)]
     pub mcp_told: BTreeMap<String, String>,
+    /// The plan-limit windows the CLI has reported (`rate_limit_event`), by
+    /// window name: the chat's latest limits (`chat.get` → `limits`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub limits: BTreeMap<String, LimitWindow>,
     /// The host's clock for the line being translated (milliseconds): the
     /// translator stays pure, so the host sets it before [`TState::line`].
     #[serde(skip)]
@@ -532,7 +536,8 @@ impl TState {
             "user" => self.user(v, parent),
             "result" => self.result(v),
             // Other documented lines this view does not show.
-            "rate_limit_event" | "keep_alive" | "control_response" | "control_request" => vec![],
+            "rate_limit_event" => self.rate_limit(v),
+            "keep_alive" | "control_response" | "control_request" => vec![],
             "tool_progress" => self.progress(v),
             // Newer CLIs (2.1.x): a recap of tool calls the chat already shows, a
             // suggested next prompt, and control-protocol bookkeeping. Nothing to
@@ -560,6 +565,61 @@ impl TState {
                 })]
             }
         }
+    }
+
+    /// `rate_limit_event` (docs/protocol.md "Agent status events"):
+    /// `rate_limit_info.unifiedWindows.<name> {utilization 0–1, resetsAt
+    /// seconds, status}`, or, without it, the one window `rateLimitType`
+    /// names from the info's own fields. Merged into the chat's set;
+    /// `agent.limits` carries the whole set, and only when something in it
+    /// changed (the CLI repeats itself every request).
+    fn rate_limit(&mut self, v: &Value) -> Vec<Emit> {
+        let Some(info) = v.get("rate_limit_info").filter(|i| i.is_object()) else {
+            return vec![];
+        };
+        let lines: Vec<(&str, &Value)> = match info.get("unifiedWindows").and_then(Value::as_object) {
+            Some(ws) => ws.iter().map(|(k, w)| (k.as_str(), w)).collect(),
+            None => vec![(s(info, "rateLimitType"), info)],
+        };
+        let word =
+            |x: &str| Some(strip_controls(x).trim().chars().take(64).collect::<String>()).filter(|x| !x.is_empty());
+        let mut changed = false;
+        for (name, w) in lines {
+            let Some(name) = word(name).filter(|_| w.is_object()) else {
+                continue;
+            };
+            let old = self.limits.get(&name);
+            if old.is_none() && self.limits.len() >= MAX_LIMIT_WINDOWS {
+                continue;
+            }
+            let used = w
+                .get("utilization")
+                .and_then(Value::as_f64)
+                .filter(|u| u.is_finite() && *u >= 0.0)
+                .map(|u| u * 100.0);
+            let resets = w
+                .get("resetsAt")
+                .and_then(Value::as_f64)
+                .filter(|t| t.is_finite() && *t > 0.0 && *t < 1e11)
+                .map(|t| (t * 1000.0) as u64);
+            // A line that leaves a field out keeps what the last one said.
+            let next = LimitWindow {
+                used_pct: used.or_else(|| old.and_then(|o| o.used_pct)),
+                resets_at: resets.or_else(|| old.and_then(|o| o.resets_at)),
+                status: word(s(w, "status")).or_else(|| old.and_then(|o| o.status.clone())),
+            };
+            if old != Some(&next) {
+                self.limits.insert(name, next);
+                changed = true;
+            }
+        }
+        if !changed {
+            return vec![];
+        }
+        vec![top(ChatBody::AgentLimits {
+            windows: self.limits.clone(),
+            source: "agent".into(),
+        })]
     }
 
     /// A long tool's heartbeat becomes `tool.progress`: the first at once, then
@@ -1864,6 +1924,77 @@ mod tests {
         // A type nobody knows still says so.
         let e = t.line(&json!({"type":"brand_new_event"}), &no);
         assert_eq!(started(&e)["code"], "unknown_event");
+    }
+
+    /// `rate_limit_event` → `agent.limits`: windows merge into one set, a
+    /// repeat says nothing, a change sends the whole set again, and the set
+    /// survives a save and load of the state.
+    #[test]
+    fn rate_limits_become_the_chats_limits() {
+        // proof:agent-events/limits
+        let mut t = TState::default();
+        let rl = |ty: &str, u: f64, at: u64, st: &str| {
+            json!({"type":"rate_limit_event","rate_limit_info":{"status":st,"unifiedRateLimitFallbackAvailable":false,
+                "resetsAt":at,"rateLimitType":ty,"utilization":u,"isUsingOverage":false},"uuid":"u","session_id":"S"})
+        };
+        let e = t.line(&rl("five_hour", 0.25, 1_795_000_000, "allowed"), &no);
+        assert_eq!(e.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&e[0].body).unwrap(),
+            json!({"type":"agent.limits","source":"agent","windows":{
+                "five_hour":{"usedPct":25.0,"resetsAt":1_795_000_000_000u64,"status":"allowed"}}})
+        );
+        assert!(
+            t.line(&rl("five_hour", 0.25, 1_795_000_000, "allowed"), &no).is_empty(),
+            "a repeat is quiet"
+        );
+        let e = t.line(&rl("seven_day", 0.875, 1_795_400_000, "allowed_warning"), &no);
+        let v = serde_json::to_value(&e[0].body).unwrap();
+        assert_eq!(v["windows"]["five_hour"]["usedPct"], 25.0, "the set travels whole");
+        assert_eq!(v["windows"]["seven_day"]["usedPct"], 87.5);
+        assert_eq!(v["windows"]["seven_day"]["status"], "allowed_warning");
+        // unifiedWindows, when there, is read instead: several windows in one line.
+        let e = t.line(
+            &json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","utilization":0.9,
+                "unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1_795_000_000,"status":"allowed"},
+                    "seven_day_opus":{"utilization":0.125,"resetsAt":1_795_400_000}}}}),
+            &no,
+        );
+        let v = serde_json::to_value(&e[0].body).unwrap();
+        assert_eq!(v["windows"]["five_hour"]["usedPct"], 50.0);
+        assert_eq!(v["windows"]["seven_day_opus"]["usedPct"], 12.5);
+        assert!(v["windows"]["seven_day_opus"].get("status").is_none());
+        assert_eq!(v["windows"]["seven_day"]["usedPct"], 87.5);
+        // A line with only a status keeps the rest; one without an info, or a window name, is nothing.
+        let e = t.line(
+            &json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"}}),
+            &no,
+        );
+        let w = &serde_json::to_value(&e[0].body).unwrap()["windows"]["five_hour"];
+        assert_eq!(
+            (w["status"].as_str(), w["usedPct"].as_f64()),
+            (Some("rejected"), Some(50.0))
+        );
+        assert!(t.line(&json!({"type":"rate_limit_event"}), &no).is_empty());
+        assert!(t
+            .line(
+                &json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}),
+                &no
+            )
+            .is_empty());
+        assert_eq!(t.unknown, 0);
+        // The CLI's words are cleaned and cut.
+        let e = t.line(&rl("x\u{7}y", 0.1, 1, &"s".repeat(100)), &no);
+        let v = serde_json::to_value(&e[0].body).unwrap();
+        assert_eq!(v["windows"]["xy"]["status"].as_str().unwrap().chars().count(), 64);
+        // Bounded: past MAX_LIMIT_WINDOWS a new name is dropped, a known one still updates.
+        for i in 0..20 {
+            t.line(&rl(&format!("w{i}"), 0.1, 1, "allowed"), &no);
+        }
+        assert_eq!(t.limits.len(), MAX_LIMIT_WINDOWS);
+        assert_eq!(t.line(&rl("seven_day", 0.9, 1_795_400_000, "allowed"), &no).len(), 1);
+        let back: TState = serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap();
+        assert_eq!(back.limits, t.limits);
     }
 
     fn started(e: &[Emit]) -> Value {

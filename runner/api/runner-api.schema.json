@@ -12530,6 +12530,26 @@
       "string",
       "null"
      ]
+    },
+    "limits": {
+     "description": "The chat's latest plan limits (its last agent.limits); absent until the agent reports any.",
+     "type": "object",
+     "properties": {
+      "windows": {
+       "type": "object",
+       "maxProperties": 8,
+       "additionalProperties": {
+        "type": "object",
+        "properties": {
+         "usedPct": { "type": "number", "minimum": 0 },
+         "resetsAt": { "type": "integer", "minimum": 0, "description": "Unix milliseconds" },
+         "status": { "type": "string" }
+        }
+       }
+      },
+      "source": { "type": "string" }
+     },
+     "required": ["windows", "source"]
     }
    },
    "required": [

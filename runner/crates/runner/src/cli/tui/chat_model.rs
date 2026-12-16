@@ -710,7 +710,8 @@ impl ChatState {
             | ChatBody::ToolProgress { .. }
             | ChatBody::AgentContext { .. }
             // Not drawn: a failed or needs-auth MCP server comes with its own notice.
-            | ChatBody::AgentReady(_) => {}
+            | ChatBody::AgentReady(_)
+            | ChatBody::AgentLimits { .. } => {}
         }
     }
 

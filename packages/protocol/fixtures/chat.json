@@ -561,6 +561,25 @@
       "sessionId": "c-fixture0001",
       "turnId": "t1",
       "type": "agent.ready"
+    },
+    {
+      "seq": 38,
+      "at": "2026-10-07T08:00:00.000Z",
+      "sessionId": "c-fixture0001",
+      "turnId": "t1",
+      "type": "agent.limits",
+      "windows": {
+        "five_hour": {
+          "usedPct": 42.5,
+          "resetsAt": 1795000000000,
+          "status": "allowed"
+        },
+        "seven_day": {
+          "usedPct": 87.25,
+          "status": "allowed_warning"
+        }
+      },
+      "source": "agent"
     }
   ],
   "invalidEvents": [
@@ -611,6 +630,22 @@
     {
       "name": "needs-bad-option",
       "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"needs.opened\",\"item\":{\"id\":\"n\",\"kind\":\"permission\",\"risk\":\"normal\",\"options\":[\"yolo\"],\"title\":\"t\",\"expiresAt\":\"2026-10-07T08:09:00.000Z\"}}"
+    },
+    {
+      "name": "limits-too-many-windows",
+      "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.limits\",\"windows\":{\"w0\":{},\"w1\":{},\"w2\":{},\"w3\":{},\"w4\":{},\"w5\":{},\"w6\":{},\"w7\":{},\"w8\":{}},\"source\":\"agent\"}"
+    },
+    {
+      "name": "limits-used-a-string",
+      "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.limits\",\"windows\":{\"five_hour\":{\"usedPct\":\"42%\"}},\"source\":\"agent\"}"
+    },
+    {
+      "name": "limits-resets-a-date-string",
+      "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.limits\",\"windows\":{\"five_hour\":{\"resetsAt\":\"2026-11-27T20:00:00Z\"}},\"source\":\"agent\"}"
+    },
+    {
+      "name": "limits-without-a-source",
+      "text": "{\"seq\":1,\"at\":\"2026-10-07T08:00:00.000Z\",\"sessionId\":\"c-fixture0001\",\"turnId\":\"t1\",\"type\":\"agent.limits\",\"windows\":{}}"
     },
     {
       "name": "needs-bad-kind",

@@ -120,6 +120,8 @@ console.log('fixtures written');
     ev(36, 'agent.ready', { version: '2.1.3', model: 'claude-opus-4-5', permissionMode: 'default', cwd: '/home/u/work', keySource: 'none',
       mcp: [{ name: 'tracker', status: 'connected' }, { name: 'docs', status: 'needs_auth' }], toolsCount: 18, agents: ['general-purpose'], plugins: ['notes'] }),
     ev(37, 'agent.ready', {}),
+    // agent-events (plan agent-events): the agent's own reports.
+    ev(38, 'agent.limits', { windows: { five_hour: { usedPct: 42.5, resetsAt: 1795000000000, status: 'allowed' }, seven_day: { usedPct: 87.25, status: 'allowed_warning' } }, source: 'agent' }),
   ];
   const invalidEvents = [
     { name: 'not-json', text: '{"seq":1,' },
@@ -134,6 +136,10 @@ console.log('fixtures written');
     { name: 'durable-without-seq', text: JSON.stringify(ev(0, 'message.done', { messageId: 'm', text: 'x' })) },
     { name: 'tool-without-id', text: JSON.stringify(ev(1, 'tool.started', { kind: 'execute', title: 't', input: null })) },
     { name: 'needs-bad-option', text: JSON.stringify(ev(1, 'needs.opened', { item: { id: 'n', kind: 'permission', risk: 'normal', options: ['yolo'], title: 't', expiresAt: exp } })) },
+    { name: 'limits-too-many-windows', text: JSON.stringify(ev(1, 'agent.limits', { windows: Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`w${i}`, {}])), source: 'agent' })) },
+    { name: 'limits-used-a-string', text: JSON.stringify(ev(1, 'agent.limits', { windows: { five_hour: { usedPct: '42%' } }, source: 'agent' })) },
+    { name: 'limits-resets-a-date-string', text: JSON.stringify(ev(1, 'agent.limits', { windows: { five_hour: { resetsAt: '2026-11-27T20:00:00Z' } }, source: 'agent' })) },
+    { name: 'limits-without-a-source', text: JSON.stringify(ev(1, 'agent.limits', { windows: {} })) },
     { name: 'needs-bad-kind', text: JSON.stringify(ev(1, 'needs.opened', { item: { id: 'n', kind: 'menu', risk: 'normal', options: ['deny'], title: 't', expiresAt: exp } })) },
     { name: 'context-with-a-seq', text: JSON.stringify(ev(5, 'agent.context', { inputTokens: 1 })) },
     { name: 'context-negative-tokens', text: JSON.stringify(ev(0, 'agent.context', { inputTokens: -1 })) },

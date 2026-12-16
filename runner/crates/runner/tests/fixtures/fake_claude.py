@@ -8,6 +8,7 @@ stream-json lines on stdout, driving the real `tmuxedo-runner hook` from the
 on the first word of the message:
 
   hello        streamed text (deltas) and a final message
+  limits       rate_limit_event lines (5h, then 7d, then 5h again unchanged)
   tool         Bash `echo hi` behind a held PermissionRequest
   ask          AskUserQuestion behind a held PreToolUse (answers come back
                in updatedInput.answers)
@@ -348,6 +349,13 @@ for line in sys.stdin:
     cmd = words[0] if words else ""
     if cmd == "hello":
         say("Hello there", ["Hel", "lo", " there"])
+        result()
+    elif cmd == "limits":
+        for ty, u, at in (("five_hour", 0.25, 1795000000), ("seven_day", 0.75, 1795400000), ("five_hour", 0.25, 1795000000)):
+            out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedRateLimitFallbackAvailable": False,
+                 "resetsAt": at, "rateLimitType": ty, "utilization": u, "isUsingOverage": False},
+                 "uuid": new_id("u"), "session_id": session})
+        say("ok")
         result()
     elif cmd == "think":
         mid = new_id("msg")
