@@ -571,14 +571,14 @@ fn pty_child(argv: &[&str]) -> (u32, RawFd) {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let (mut master, mut slave) = (0, 0);
-    let ws = libc::winsize {
+    let mut ws = libc::winsize {
         ws_row: 24,
         ws_col: 80,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
     // SAFETY: openpty writes two fds; the other pointers may be null / read-only.
-    let r = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &ws) };
+    let r = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
     assert_eq!(r, 0);
     cloexec(master);
     cloexec(slave);

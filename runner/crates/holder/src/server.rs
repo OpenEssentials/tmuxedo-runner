@@ -238,6 +238,8 @@ impl Gate {
 
     /// Park while paused; then, where it can be woken, wait until `fd` has
     /// something to read. Returns when the reader may read.
+    // Off Linux nothing can wake the wait, so the loop body runs once.
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::never_loop))]
     fn before_read(&self, fd: Option<i32>) {
         loop {
             {

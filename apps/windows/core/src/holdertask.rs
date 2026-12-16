@@ -316,7 +316,7 @@ mod tests {
                 "{steps:?}"
             );
             assert_eq!(steps.last(), Some(&Step::WaitIdle(40)));
-            assert!(steps.contains(&Step::Register) == !reg.is_some_and(|r| same_path(r, want)));
+            assert!(steps.contains(&Step::Register) != reg.is_some_and(|r| same_path(r, want)));
         }
     }
 
