@@ -626,7 +626,18 @@ impl TState {
     /// at most one per [`PROGRESS_EVERY_MS`] per call, and only while the call
     /// is open (nothing after its `tool.done`, nothing for a call never shown).
     fn progress(&mut self, v: &Value) -> Vec<Emit> {
-        let id = s(v, "tool_use_id");
+        // The CLI's own heartbeat names itself `<call id>-heartbeat-<n>` and puts the
+        // call's id in `parent_tool_use_id` (recorded session, fixtures/claude-stream).
+        let raw = s(v, "tool_use_id");
+        let parent = s(v, "parent_tool_use_id");
+        let id = if !self.tools.contains_key(raw)
+            && !parent.is_empty()
+            && raw.strip_prefix(parent).is_some_and(|r| r.starts_with("-heartbeat-"))
+        {
+            parent
+        } else {
+            raw
+        };
         let Some(name) = self.tools.get(id) else { return vec![] };
         let now = self.now_ms;
         if let Some(&last) = self.progress_at.get(id) {
