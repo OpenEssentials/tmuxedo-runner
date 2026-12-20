@@ -17,7 +17,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use tmuxedo_protocol::chat::{
     AgentReady, Attachment, ChatBody, Diff, FileChange, LimitWindow, Location, McpServerState, NeedsItem, PlanEntry,
-    Question, QuestionOption, MAX_LIMIT_WINDOWS, MAX_READY_LIST, MAX_TOOL_ATTACHMENTS, MAX_TOOL_NAME, MAX_TOOL_OUTPUT, MAX_TOOL_SUBJECT,
+    Question, QuestionOption, MAX_LIMIT_WINDOWS, MAX_READY_LIST, MAX_TOOL_ATTACHMENTS, MAX_TOOL_NAME, MAX_TOOL_OUTPUT,
+    MAX_TOOL_SUBJECT,
 };
 
 /// One translated event and the sub-agent it belongs to.

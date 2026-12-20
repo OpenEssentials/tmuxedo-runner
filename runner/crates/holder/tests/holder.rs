@@ -578,7 +578,15 @@ fn pty_child(argv: &[&str]) -> (u32, RawFd) {
         ws_ypixel: 0,
     };
     // SAFETY: openpty writes two fds; the other pointers may be null / read-only.
-    let r = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
+    let r = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut ws,
+        )
+    };
     assert_eq!(r, 0);
     cloexec(master);
     cloexec(slave);
