@@ -279,6 +279,7 @@ pub fn pair_with(
         isolation: Default::default(),
         max_sessions: None,
         ca_file: crate::tls::ca_file_for_enrol(config_path),
+        sessions: Default::default(),
     };
     cfg.save(config_path)?;
     let _ = writeln!(

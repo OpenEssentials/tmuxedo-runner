@@ -88,6 +88,68 @@ pub fn service_path(login: Option<&str>, current: Option<&str>, home: &Path, ski
     out.join(":")
 }
 
+/// The PATH a session the runner starts gets (`[sessions]` in runner.toml),
+/// or None to leave the inherited one alone: `prepend`, then `current` (the
+/// runner's PATH, its shims included, so nothing it found before is lost),
+/// then for [`PathMode::Login`] the login shell's PATH, the known install
+/// folders and [`BASE_PATH`]; without duplicates or entries a shell would
+/// have to quote.
+pub fn session_path(
+    cfg: &crate::config::SessionsConfig,
+    current: Option<&str>,
+    login: Option<&str>,
+    home: &Path,
+) -> Option<String> {
+    use crate::config::PathMode;
+    if cfg.path == PathMode::Inherit && cfg.path_prepend.is_empty() {
+        return None;
+    }
+    let known: Vec<String> = known_dirs(home).iter().map(|d| d.display().to_string()).collect();
+    let mut all: Vec<String> = cfg.path_prepend.clone();
+    all.extend(current.into_iter().flat_map(|p| p.split(':')).map(str::to_owned));
+    if cfg.path == PathMode::Login {
+        all.extend(login.into_iter().flat_map(|p| p.split(':')).map(str::to_owned));
+        all.extend(known);
+        all.extend(BASE_PATH.iter().map(|s| s.to_string()));
+    }
+    let mut out: Vec<String> = vec![];
+    for d in all {
+        let d = d.trim_end_matches('/').to_string();
+        let d = if d.is_empty() { "/".to_string() } else { d };
+        if usable(&d) && !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    Some(out.join(":"))
+}
+
+static SESSION_LOGIN: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+
+/// [`session_path`] for this process: the login shell asked at most once a
+/// [`SHELL_CACHE`] (a chat start must not wait on a profile every time).
+pub fn for_session(cfg: &crate::config::SessionsConfig) -> Option<String> {
+    use crate::config::PathMode;
+    let login = if cfg.path == PathMode::Login {
+        let mut g = SESSION_LOGIN.lock().unwrap_or_else(|e| e.into_inner());
+        match &*g {
+            Some((at, p)) if at.elapsed() < SHELL_CACHE => p.clone(),
+            _ => {
+                let p = login_shell().and_then(|s| login_path(&s, SHELL_TIMEOUT));
+                *g = Some((Instant::now(), p.clone()));
+                p
+            }
+        }
+    } else {
+        None
+    };
+    session_path(
+        cfg,
+        std::env::var("PATH").ok().as_deref(),
+        login.as_deref(),
+        &tmuxedo_holder::home_dir(),
+    )
+}
+
 /// The user's login shell: `$SHELL` when it is an absolute path.
 pub fn login_shell() -> Option<PathBuf> {
     if cfg!(windows) {
@@ -321,7 +383,50 @@ pub fn for_service() -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::config::{PathMode, SessionsConfig};
     use std::os::unix::fs::PermissionsExt;
+
+    // live 2026-12-21: 15 cortex workers on a Mac whose runner runs under launchd wrote "no gh on this machine";
+    // gh was in /opt/homebrew/bin, which the login shell has and the bare service PATH does not
+    #[test]
+    fn a_login_session_path_adds_the_login_shell_and_install_folders_and_keeps_the_runners() {
+        let home = Path::new("/Users/u");
+        let p = session_path(
+            &SessionsConfig::default(),
+            Some("/Users/u/.tmuxedo/shim:/usr/bin:/bin"),
+            Some("/opt/homebrew/bin:/usr/bin"),
+            home,
+        )
+        .unwrap();
+        let d: Vec<&str> = p.split(':').collect();
+        assert_eq!(
+            &d[..3],
+            &["/Users/u/.tmuxedo/shim", "/usr/bin", "/bin"],
+            "the runner's own PATH first, shims kept"
+        );
+        assert!(d.contains(&"/opt/homebrew/bin"), "{p}");
+        assert!(d.contains(&"/Users/u/.local/bin"), "{p}");
+        assert_eq!(d.iter().filter(|x| **x == "/usr/bin").count(), 1, "no duplicates: {p}");
+    }
+
+    #[test]
+    fn inherit_leaves_the_path_alone_and_prepend_goes_first() {
+        let home = Path::new("/home/u");
+        let inherit = SessionsConfig {
+            path: PathMode::Inherit,
+            path_prepend: vec![],
+        };
+        assert_eq!(session_path(&inherit, Some("/usr/bin"), Some("/opt/x"), home), None);
+        let pre = SessionsConfig {
+            path: PathMode::Inherit,
+            path_prepend: vec!["/opt/tools/bin".into(), "rel/bin".into()],
+        };
+        assert_eq!(
+            session_path(&pre, Some("/usr/bin:/bin"), Some("/opt/x"), home).as_deref(),
+            Some("/opt/tools/bin:/usr/bin:/bin"),
+            "inherit with prepend: only the given folders added, a relative one dropped"
+        );
+    }
 
     fn exe(p: &Path, body: &str) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();

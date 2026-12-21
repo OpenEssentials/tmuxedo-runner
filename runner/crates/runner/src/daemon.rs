@@ -162,6 +162,8 @@ pub struct RunOptions {
     pub config_path: Option<PathBuf>,
     /// runner.toml `name`: what a session-limit refusal calls this machine (else its host name).
     pub machine_name: Option<String>,
+    /// runner.toml `[sessions]`: how programs are found in a session (crate::agent_path::session_path).
+    pub sessions: crate::config::SessionsConfig,
 }
 
 impl RunOptions {
@@ -229,6 +231,7 @@ impl RunOptions {
             max_sessions: None,
             config_path: None,
             machine_name: None,
+            sessions: Default::default(),
         }
     }
 }

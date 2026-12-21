@@ -641,6 +641,7 @@ fn run(
     opts.config_path = Some(paths::config_path());
     if let Ok(c) = cfg.as_ref() {
         opts.max_sessions = c.max_sessions.filter(|n| (1..=64).contains(n));
+        opts.sessions = c.sessions.clone();
         opts.machine_name = c.name.clone();
         if let Some(n) = c.max_sessions {
             log!("session limit on this machine: {n}");

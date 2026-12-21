@@ -560,6 +560,11 @@ impl Daemon {
         for (k, v) in &self.launch.effective_shell().env {
             env.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        // where its programs are found: runner.toml [sessions] (the holder's own PATH under launchd or systemd
+        // is bare, so an agent found no gh or Homebrew tool); env the machine's shell settings set wins
+        if let Some(p) = crate::agent_path::for_session(&self.opts.sessions) {
+            env.entry("PATH".to_string()).or_insert(p);
+        }
         env.retain(|k, _| !plugin.scrubs(k));
         env
     }

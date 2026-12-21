@@ -54,6 +54,40 @@ pub struct RunnerConfig {
     /// overrides it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<String>,
+    /// `[sessions]`: how programs are found in what the runner starts
+    /// (crate::agent_path::session_path). Set here at the machine, never by a
+    /// caller: a chat's own env may not name PATH (CHAT_ENV_DENY).
+    #[serde(default, skip_serializing_if = "SessionsConfig::is_default")]
+    pub sessions: SessionsConfig,
+}
+
+/// Where a session's programs are looked up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PathMode {
+    /// The runner's PATH, then the user's login-shell PATH and the known
+    /// install folders: what a terminal on this machine finds. A runner
+    /// started by launchd or systemd has a bare PATH, so without this an
+    /// agent finds no `gh`, `node` or Homebrew tool.
+    #[default]
+    Login,
+    /// The runner's own PATH, unchanged.
+    Inherit,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionsConfig {
+    #[serde(default)]
+    pub path: PathMode,
+    /// Absolute folders put in front, for tools the login shell does not know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_prepend: Vec<String>,
+}
+
+impl SessionsConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 fn yes() -> bool {
@@ -213,6 +247,10 @@ mod tests {
             )]
             .into(),
             max_sessions: Some(3),
+            sessions: SessionsConfig {
+                path: PathMode::Inherit,
+                path_prepend: vec!["/opt/tools/bin".into()],
+            },
         };
         c.save(&p).unwrap();
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
@@ -250,5 +288,21 @@ mod tests {
             HistorySize::resolve(Some("999999999"), None, None, false).lines,
             tmuxedo_emu::MAX_HISTORY_LINES
         );
+    }
+
+    #[test]
+    fn sessions_default_to_the_login_path_and_parse_both_modes() {
+        let c: RunnerConfig = toml::from_str("server='s'\ntoken='t'").unwrap();
+        assert_eq!(c.sessions, SessionsConfig::default());
+        assert_eq!(
+            c.sessions.path,
+            PathMode::Login,
+            "no setting: a session finds what a terminal finds"
+        );
+        let c: RunnerConfig =
+            toml::from_str("server='s'\ntoken='t'\n[sessions]\npath='inherit'\npath_prepend=['/opt/x/bin']").unwrap();
+        assert_eq!(c.sessions.path, PathMode::Inherit);
+        assert_eq!(c.sessions.path_prepend, vec!["/opt/x/bin".to_string()]);
+        assert!(toml::from_str::<RunnerConfig>("server='s'\ntoken='t'\n[sessions]\npath='nope'").is_err());
     }
 }
