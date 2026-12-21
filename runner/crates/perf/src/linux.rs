@@ -451,7 +451,7 @@ fn spinner_metrics(w: &Window) -> Outcome {
     let kib = w.c.holder_bytes as f64 / 1024.0;
     let mut m = vec![];
     common(w, &mut m);
-    if per_s(kib, &w) < SPINNER_MIN_KIB_PER_S {
+    if per_s(kib, w) < SPINNER_MIN_KIB_PER_S {
         return Err(format!(
             "{:.1} KiB/s in the window ({} loop wakeups in {:.1} s), want >= {SPINNER_MIN_KIB_PER_S}",
             per_s(kib, w),

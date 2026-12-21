@@ -584,7 +584,8 @@ fn pty_child(argv: &[&str]) -> (u32, RawFd) {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut ws,
+            // a raw pointer: libc declares winp *const on Linux and *mut on macOS, and coerces from *mut on both
+            &raw mut ws,
         )
     };
     assert_eq!(r, 0);
