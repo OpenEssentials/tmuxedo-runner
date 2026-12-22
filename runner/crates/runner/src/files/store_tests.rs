@@ -777,6 +777,45 @@ fn an_admin_override_passes_the_floor_and_the_quota_but_never_the_disk() {
         .is_none());
 }
 
+// Owner 2026-12-22: "I don't want tmuxedo to stop people from uploading unless there really is 0
+// bytes free." With the person's limits off (web's `space: "fit"`, the default) an upload passes the
+// floor, the quota and the hard margin, and is refused only when the file doesn't fit.
+#[test]
+fn a_fit_upload_is_refused_only_when_the_file_does_not_fit() {
+    use super::glue::gate_params;
+    let t = setup();
+    // 1 MiB free of 100 GiB (far under the floor and the hard margin), and the quota used up.
+    let mut s = Store::new(
+        t.root.clone(),
+        Limits {
+            fake_disk: Some((1024 * 1024, 100 * GIB)),
+            quota: Some(1024),
+            ..Limits::default()
+        },
+    );
+    let body = data(CS as usize * 2, 7);
+    let up = |id: &str, size: u64| json!({"upload_id": id, "project": "p1", "name": "fit.bin", "size": size, "chunk_size": CS, "space": "fit"});
+    s.upload_init(&up("up_fit_00001", body.len() as u64)).unwrap();
+    ok(put(&mut s, "up_fit_00001", &body, 0, FRAME_PAYLOAD));
+    ok(put(&mut s, "up_fit_00001", &body, 1, FRAME_PAYLOAD));
+    s.upload_complete(&json!({"upload_id": "up_fit_00001", "sha256": sha(&body)}))
+        .unwrap();
+    // Bigger than the free space: refused, saying both sizes.
+    let e = s.upload_init(&up("up_fit_00002", 2 * 1024 * 1024)).unwrap_err();
+    assert_eq!(e.code, "insufficient_storage");
+    assert!(e.message.contains("the file is"), "{}", e.message);
+    // The disk fills mid-upload: the next chunk that no longer fits stops it.
+    s.upload_init(&up("up_fit_00003", body.len() as u64)).unwrap();
+    ok(put(&mut s, "up_fit_00003", &body, 0, FRAME_PAYLOAD));
+    s.limits.fake_disk = Some((CS / 2, 100 * GIB));
+    let a = put(&mut s, "up_fit_00003", &body, 1, FRAME_PAYLOAD).unwrap();
+    assert_eq!(a.code.as_deref(), Some("insufficient_storage"));
+    // Only web says it.
+    let p = json!({"upload_id": "up_fit_00004", "space": "fit"});
+    assert_eq!(gate_params("files.upload_init", true, &p).unwrap()["space"], "fit");
+    assert!(gate_params("files.list", true, &p).unwrap().get("space").is_none());
+}
+
 // Owner request 2026-10-21: one notification per disk problem, not one per hour. A disk that
 // hovers around the 5 % line (the hourly partial sweep frees a little, then it fills again)
 // raises `disk_low` once; it re-arms only after the disk has had more than 8 % free.

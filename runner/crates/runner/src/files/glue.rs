@@ -71,8 +71,8 @@ pub fn work_folder(cwd: &Path) -> PathBuf {
 }
 
 /// Who may call `method` from where (`remote`: the gateway, i.e. web), and the params it
-/// may carry: `override_space` (an admin's "Upload anyway", web's own verdict) only on
-/// `files.upload_init` from web; the local socket never reaches upload_init at all.
+/// may carry: `override_space` (an admin's "Upload anyway", web's own verdict) and `space`
+/// (`"fit"`: the person's limits are off) only on `files.upload_init` from web; the local socket never reaches upload_init at all.
 pub(crate) fn gate_params(method: &str, remote: bool, params: &Value) -> Result<Value, ApiErr> {
     if remote && LOCAL_METHODS.contains(&method) {
         return Err(err(
@@ -90,6 +90,7 @@ pub(crate) fn gate_params(method: &str, remote: bool, params: &Value) -> Result<
     if !(remote && method == "files.upload_init") {
         if let Some(o) = p.as_object_mut() {
             o.remove("override_space");
+            o.remove("space");
         }
     }
     Ok(p)

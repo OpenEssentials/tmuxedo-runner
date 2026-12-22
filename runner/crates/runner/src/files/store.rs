@@ -76,6 +76,10 @@ pub struct UploadState {
     /// never past the hard margin (`Limits::hard_margin_for`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub override_space: bool,
+    /// The person's own choice (web's `space: "fit"`, the default since owner 2026-12-22): no floor,
+    /// no quota, no margin; refused only when the file doesn't fit on the disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub space_fit: bool,
     pub created_ms: u64,
     pub last_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -262,10 +266,23 @@ impl Store {
     }
 
     /// Would `extra` more bytes fit (quota and floor)? The refusal says which.
-    /// `override_space` (an admin's "Upload anyway") checks only the hard margin.
-    fn room_for(&mut self, extra: u64, already_counted: u64, override_space: bool) -> Result<(), ApiErr> {
+    /// `Space::Fit` checks only that it fits; `Space::Override` (an admin's "Upload anyway") only the hard margin.
+    fn room_for(&mut self, extra: u64, already_counted: u64, space: Space) -> Result<(), ApiErr> {
         let (free, total) = self.disk();
-        if override_space {
+        if space == Space::Fit {
+            if free < extra {
+                return Err(err(
+                    "insufficient_storage",
+                    format!(
+                        "Not enough space on the machine: {} free, and the file is {}.",
+                        human(free),
+                        human(extra)
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        if space == Space::Override {
             let margin = self.limits.hard_margin_for(total);
             if free.saturating_sub(extra) < margin.max(1) || free < extra {
                 return Err(err(
@@ -401,7 +418,8 @@ impl Store {
             return Ok(self.init_answer(id));
         }
         let override_space = p["override_space"].as_bool() == Some(true);
-        self.room_for(size, 0, override_space)?;
+        let space_fit = p["space"].as_str() == Some("fit");
+        self.room_for(size, 0, Space::of(space_fit, override_space))?;
         let dir = self.partial_dir(id);
         let parent = self.root.join(".partial");
         if !parent.exists() {
@@ -452,6 +470,7 @@ impl Store {
                 .map(str::to_owned),
             file_sha256: p["sha256"].as_str().filter(|s| valid_sha256(s)).map(str::to_owned),
             override_space,
+            space_fit,
             created_ms: now,
             last_ms: now,
             done: None,
@@ -525,16 +544,16 @@ impl Store {
         }
         // The floor, again, for what is still to come (the disk may have filled since).
         let remaining = u.st.size.saturating_sub(u.st.received_bytes());
-        let override_space = u.st.override_space;
+        let space = Space::of(u.st.space_fit, u.st.override_space);
         let (free, total) = self.disk();
-        // An admin's "Upload anyway": only the hard margin, else half the floor.
-        let keep = if override_space {
-            self.limits.hard_margin_for(total).max(1)
-        } else {
-            self.limits.floor_for(total) / 2
+        // Fit: only what is still to come; an admin's "Upload anyway": the hard margin; else half the floor.
+        let keep = match space {
+            Space::Fit => 0,
+            Space::Override => self.limits.hard_margin_for(total).max(1),
+            Space::Floor => self.limits.floor_for(total) / 2,
         };
         // The data file is sparse: what is still to come takes space as it arrives.
-        if free.saturating_sub(remaining) < keep || free < size {
+        if free < remaining.saturating_add(keep) || free < size {
             let _ = self.abort_inner(id);
             return Some(FileAck::err(
                 id,
@@ -1041,7 +1060,7 @@ impl Store {
             return Err(err("file_refused", "That upload is still in progress."));
         }
         let (mut f, m, real) = (opened.file, opened.meta, opened.real);
-        self.room_for(m.len(), 0, false)?;
+        self.room_for(m.len(), 0, Space::Floor)?;
         let outbox = self.folder(project, "outbox", true)?;
         let base = sanitize_name(
             &real
@@ -1328,4 +1347,27 @@ pub fn human(b: u64) -> String {
 /// The set of chunk numbers, for tests.
 pub fn received_set(st: &UploadState) -> BTreeSet<u64> {
     st.received.keys().copied().collect()
+}
+
+/// How much room an upload must leave (web decides per upload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Space {
+    /// The free-space floor and the Files quota (the person turned limits on in Settings).
+    Floor,
+    /// An admin's "Upload anyway" with limits on: only the hard margin.
+    Override,
+    /// Limits off (the default): it only has to fit on the disk.
+    Fit,
+}
+
+impl Space {
+    fn of(fit: bool, override_space: bool) -> Space {
+        if fit {
+            Space::Fit
+        } else if override_space {
+            Space::Override
+        } else {
+            Space::Floor
+        }
+    }
 }
