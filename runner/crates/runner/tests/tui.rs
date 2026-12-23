@@ -162,9 +162,9 @@ async fn serve(tcp: tokio::net::TcpStream, sh: Shared) {
     let mut path = String::new();
     let Ok(ws) = tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, mut resp: Response| {
         path = req.uri().path().to_string();
-        // Answer as a pre-rename gateway would: the TUI must accept the legacy subprotocol.
+        // Answer as the gateway does.
         resp.headers_mut()
-            .insert("sec-websocket-protocol", HeaderValue::from_static("aimux.v1"));
+            .insert("sec-websocket-protocol", HeaderValue::from_static("tmuxedo.v1"));
         Ok(resp)
     })
     .await
@@ -423,9 +423,10 @@ async fn second_client(port: u16) -> (UnboundedSender<Message>, Arc<Mutex<Peer>>
     let mut req = format!("ws://127.0.0.1:{port}/gw/client")
         .into_client_request()
         .unwrap();
-    // A pre-rename client offers only the legacy subprotocol.
-    req.headers_mut()
-        .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("aimux.v1, ticket.B"));
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        HeaderValue::from_static("tmuxedo.v1, ticket.B"),
+    );
     let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = unbounded_channel::<Message>();

@@ -29,10 +29,8 @@ async fn runner_talks_to_the_gateway() {
     // ── hello, topology ──
     let mut c = gw.accept(S).await.expect("runner dials out");
     assert_eq!(c.auth, format!("Bearer {TOKEN}"));
-    assert_eq!(
-        c.protocol, "tmuxedo.v1, aimux.v1",
-        "the new name first, the old one for older gateways"
-    );
+    // proof:aimux-scrub/protocol
+    assert_eq!(c.protocol, "tmuxedo.v1", "only the new name is offered");
     let hello = c.text_t(S, "hello").await;
     assert_eq!(hello["v"], 1);
     assert_eq!(hello["runner"]["version"], tmuxedo_runner::VERSION);

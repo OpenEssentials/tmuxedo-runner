@@ -355,7 +355,7 @@ conformance! {
         report_claude(h, "w1:p1", "idle").await;
         let r = h.ok("agent.explain", json!({"target": "w1:p1"})).await;
         assert_eq!(r["explain"]["tmuxedo"]["effective_status"], "idle");
-        assert_eq!(r["explain"]["aimux"], r["explain"]["tmuxedo"], "deprecated alias");
+        assert_eq!(r["explain"].get("aimux"), None, "no pre-rename key");
         // The reported status wins; the screen explanation is still there.
         assert_eq!(r["explain"]["agent"], "claude");
         assert!(r["explain"]["signals"].as_array().unwrap().len() > 10, "{r}");

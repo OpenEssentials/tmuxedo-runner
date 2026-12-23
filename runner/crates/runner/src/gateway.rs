@@ -16,7 +16,7 @@
 use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tmuxedo_protocol::{close, SUBPROTOCOLS};
+use tmuxedo_protocol::{close, SUBPROTOCOL};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -214,10 +214,7 @@ async fn connect_once(opts: &GatewayOptions, tx: &mpsc::Sender<GwEvent>) -> Resu
         "Authorization",
         HeaderValue::from_str(&format!("Bearer {}", opts.token)).map_err(|e| e.to_string())?,
     );
-    h.insert(
-        "Sec-WebSocket-Protocol",
-        HeaderValue::from_str(&SUBPROTOCOLS.join(", ")).map_err(|e| e.to_string())?,
-    );
+    h.insert("Sec-WebSocket-Protocol", HeaderValue::from_static(SUBPROTOCOL));
     h.insert(
         "User-Agent",
         HeaderValue::from_str(&format!("tmuxedo-runner/{}", crate::VERSION))

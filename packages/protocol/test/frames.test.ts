@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { GATEWAY_CLIENT_FEATURES, REFIT_FEATURE, AUTH_EVENT_TYPES, helloFeatures, MAX_HELLO_FEATURES, parseClaudeAuth, decodeData, encodeData, parseClientFrame, parseRunnerFrame, setReq, DataKind, SUBPROTOCOL, LEGACY_SUBPROTOCOL, SUBPROTOCOLS } from '../src/frames.js';
+import { GATEWAY_CLIENT_FEATURES, REFIT_FEATURE, AUTH_EVENT_TYPES, helloFeatures, MAX_HELLO_FEATURES, parseClaudeAuth, decodeData, encodeData, parseClientFrame, parseRunnerFrame, setReq, DataKind, SUBPROTOCOL, LEGACY_SUBPROTOCOL } from '../src/frames.js';
 
 const fx = JSON.parse(readFileSync(new URL('../fixtures/data-frames.json', import.meta.url), 'utf8'));
 const unhex = (h: string) => new Uint8Array(Buffer.from(h, 'hex'));
@@ -102,10 +102,9 @@ describe('runner frames', () => {
 });
 
 describe('subprotocol names', () => {
-  it('emits tmuxedo.v1 and still lists the legacy aimux.v1', () => {
+  it('emits tmuxedo.v1 and keeps the legacy aimux.v1 for the gateway', () => {
     expect(SUBPROTOCOL).toBe('tmuxedo.v1');
     expect(LEGACY_SUBPROTOCOL).toBe('aimux.v1');
-    expect(SUBPROTOCOLS).toEqual(['tmuxedo.v1', 'aimux.v1']);
   });
 });
 

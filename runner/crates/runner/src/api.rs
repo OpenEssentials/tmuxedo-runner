@@ -1428,8 +1428,6 @@ impl Daemon {
                     "screen": rt.track.screen.map(status_str), "heuristic": status_str(rt.track.heuristic),
                     "process_kind": rt.track.process_kind,
                 });
-                // Same object under the pre-rename key (deprecated; for scripts).
-                explain["aimux"] = explain["tmuxedo"].clone();
                 now(json!({ "type": "agent_explain", "explain": explain }))
             }
 

@@ -227,15 +227,15 @@ async fn attach_passes_one_pane_through_the_gateway() {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        // Answer as a pre-rename gateway would: the CLI must accept the legacy subprotocol.
+        // Answer as the gateway does.
         resp.headers_mut()
-            .insert("sec-websocket-protocol", HeaderValue::from_static("aimux.v1"));
+            .insert("sec-websocket-protocol", HeaderValue::from_static("tmuxedo.v1"));
         Ok(resp)
     })
     .await
     .unwrap();
     assert!(
-        protocol.starts_with("tmuxedo.v1, aimux.v1") && protocol.contains("ticket.T1"),
+        protocol.starts_with("tmuxedo.v1, ticket.") && protocol.contains("ticket.T1"),
         "{protocol}"
     );
     assert!(seen
@@ -649,7 +649,7 @@ async fn agent_explain_shows_the_screen_reading() {
         assert_eq!(e["tmuxedo"]["source"], "screen");
         assert_eq!(e["tmuxedo"]["screen"], "blocked");
         assert_eq!(e["tmuxedo"]["process_kind"], "codex");
-        assert_eq!(e["aimux"], e["tmuxedo"], "deprecated alias");
+        assert_eq!(e.get("aimux"), None, "no pre-rename key");
     })
     .await
     .unwrap();

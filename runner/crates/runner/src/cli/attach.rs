@@ -1,7 +1,7 @@
 //! `tmuxedo attach <machine>[:<pane>]`: one pane through the gateway.
 //!
 //! Gets a one-minute attach ticket (`POST /api/gateway/ticket`, `control` or
-//! `observe`), connects to `/gw/client` with `tmuxedo.v1, aimux.v1, ticket.<t>`, and
+//! `observe`), connects to `/gw/client` with `tmuxedo.v1, ticket.<t>`, and
 //! passes one pane through in raw mode. Prefix `ctrl-b` then `d` detaches
 //! (`ctrl-b ctrl-b` sends a literal ctrl-b). Local resizes become `resize`
 //! frames; processed bytes are acknowledged (`ack`) for flow control; local
@@ -22,7 +22,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::time::Duration;
-use tmuxedo_protocol::{DataFrame, DataKind, SUBPROTOCOLS};
+use tmuxedo_protocol::{DataFrame, DataKind, SUBPROTOCOL};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -54,13 +54,13 @@ pub async fn fetch_ticket(cfg: &CliConfig, mid: &str, scope: &str) -> Result<(u1
         .map_err(|e| e.to_string())?
 }
 
-/// Open `/gw/client` with subprotocols `tmuxedo.v1, aimux.v1, ticket.<ticket>` (an older gateway selects `aimux.v1`).
+/// Open `/gw/client` with subprotocols `tmuxedo.v1, ticket.<ticket>`.
 pub async fn dial(cfg: &CliConfig, ticket: &str) -> Result<ClientSocket, String> {
     let url = client_url(&cfg.server);
     let mut req = url.as_str().into_client_request().map_err(|e| e.to_string())?;
     req.headers_mut().insert(
         "Sec-WebSocket-Protocol",
-        HeaderValue::from_str(&format!("{}, ticket.{ticket}", SUBPROTOCOLS.join(", "))).map_err(|e| e.to_string())?,
+        HeaderValue::from_str(&format!("{SUBPROTOCOL}, ticket.{ticket}")).map_err(|e| e.to_string())?,
     );
     let connector = url.starts_with("wss://").then(crate::gateway::tls_connector);
     tokio_tungstenite::connect_async_tls_with_config(req, None, false, connector)

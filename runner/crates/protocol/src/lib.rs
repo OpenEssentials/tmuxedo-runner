@@ -37,18 +37,8 @@ pub use chat::ChatFrame;
 pub use codec::{DataFrame, DataKind, EncodeError, FLAG_EPHEMERAL, FLAG_GAP, KIND_CHAT, MAX_FRAME_BYTES};
 
 pub const PROTOCOL_VERSION: u32 = 1;
-/// The WebSocket subprotocol (formerly `aimux.v1`, which gateways still accept).
+/// The WebSocket subprotocol.
 pub const SUBPROTOCOL: &str = "tmuxedo.v1";
-/// The pre-rename subprotocol name, offered after [`SUBPROTOCOL`] so an older
-/// gateway still accepts the socket.
-pub const LEGACY_SUBPROTOCOL: &str = "aimux.v1";
-/// What clients put in `Sec-WebSocket-Protocol`, preferred first.
-pub const SUBPROTOCOLS: [&str; 2] = [SUBPROTOCOL, LEGACY_SUBPROTOCOL];
-
-/// True for a subprotocol a gateway may select for this protocol version.
-pub fn is_subprotocol(s: &str) -> bool {
-    SUBPROTOCOLS.contains(&s.trim())
-}
 
 /// The domain string of a runner proof (docs/protocol.md "Runner proof").
 pub const RUNNER_PROOF_DOMAIN: &str = "tmuxedo-runner-proof-v1";

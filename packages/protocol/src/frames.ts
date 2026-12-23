@@ -20,13 +20,11 @@ import type { KeepAwake, Network } from './wake.js';
 import { parsePreviewRunnerFrame } from './preview.js';
 
 export const PROTOCOL_VERSION = 1;
-/** The WebSocket subprotocol clients offer first and the gateway selects when offered. */
+/** The WebSocket subprotocol: all that clients offer. */
 export const SUBPROTOCOL = 'tmuxedo.v1';
-/** The pre-rename subprotocol. Still accepted ("forever-ish"): a client that
- *  offers only this is served, and the gateway selects it back. */
+/** The pre-rename subprotocol. Only the gateway reads it, to admit runners and apps
+ *  not yet updated; removed with the rollout (plan aimux-scrub, item ship). */
 export const LEGACY_SUBPROTOCOL = 'aimux.v1';
-/** Every protocol subprotocol, in preference order (what clients offer). */
-export const SUBPROTOCOLS: readonly string[] = [SUBPROTOCOL, LEGACY_SUBPROTOCOL];
 export const MAX_FRAME_BYTES = 1024 * 1024;
 /**
  * A runner's JSON text frames may be larger (a `res` to a big read); the

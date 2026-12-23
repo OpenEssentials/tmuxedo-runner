@@ -11631,58 +11631,6 @@
       "string"
      ]
     },
-    "aimux": {
-     "type": "object",
-     "properties": {
-      "effective_status": {
-       "type": "string"
-      },
-      "heuristic": {
-       "type": "string"
-      },
-      "process_kind": {
-       "type": [
-        "string",
-        "null"
-       ]
-      },
-      "reported": {
-       "type": [
-        "null",
-        "object"
-       ],
-       "properties": {
-        "source": {
-         "type": "string"
-        },
-        "status": {
-         "type": "string"
-        }
-       },
-       "required": [
-        "source",
-        "status"
-       ]
-      },
-      "screen": {
-       "type": [
-        "string",
-        "null"
-       ]
-      },
-      "source": {
-       "type": "string"
-      }
-     },
-     "required": [
-      "effective_status",
-      "heuristic",
-      "process_kind",
-      "reported",
-      "screen",
-      "source"
-     ]
-    },
     "default": {
      "type": "boolean"
     },
@@ -11810,7 +11758,6 @@
    },
    "required": [
     "agent",
-    "aimux",
     "default",
     "revision",
     "signal",

@@ -13,12 +13,12 @@ The contract between **runner** (Rust, on a machine), **gateway** (Node, server 
 
 ## Sockets
 
-Both use WebSocket subprotocol `tmuxedo.v1`. Clients offer `tmuxedo.v1, aimux.v1` (plus the ticket) and accept whichever the gateway selects; the gateway selects `tmuxedo.v1` when offered, else the pre-rename `aimux.v1`, which stays accepted indefinitely.
+Both use WebSocket subprotocol `tmuxedo.v1`: clients offer only it (plus the ticket). For the rollout the gateway also accepts the pre-rename `aimux.v1` from runners and apps not yet updated; it selects `tmuxedo.v1` when offered, and logs the selected name on `runner_open` / `client_open`.
 
 | Path | Who | Authentication |
 |---|---|---|
 | `/gw/runner` | runner | `Authorization: Bearer tmr.<lookup>.<secret>` header (tokens minted before the rename carry `amr.` and stay valid). The gateway asks web (`POST /api/internal/runner-auth`, bearer `GATEWAY_RPC_SECRET`) and caches a positive answer for 60 s. Identity (machine, user) comes from the token, never from frames. |
-| `/gw/client` | browser, PWA, TUI | Attach ticket in `Sec-WebSocket-Protocol: tmuxedo.v1, aimux.v1, ticket.<ticket>`; browser `Origin` must be allowed. Ticket `mid` binds the socket to one machine for pane data; without `mid` the socket gets machine list and events only. Ticket `scope` is `observe` or `control`. |
+| `/gw/client` | browser, PWA, TUI | Attach ticket in `Sec-WebSocket-Protocol: tmuxedo.v1, ticket.<ticket>`; browser `Origin` must be allowed. Ticket `mid` binds the socket to one machine for pane data; without `mid` the socket gets machine list and events only. Ticket `scope` is `observe` or `control`. |
 
 A second runner socket for the same machine replaces the first (the old one is closed with 4001 `replaced`).
 
