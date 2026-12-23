@@ -607,6 +607,58 @@ pub fn install() -> Result<(), String> {
     Ok(())
 }
 
+/// The transient unit [`move_units_on_start`] runs `install-service` in.
+pub const UNIT_MOVE_UNIT: &str = "tmuxedo-unit-move";
+
+/// The one decision for moving the services at start: a runner that systemd
+/// started from the aimux-era unit (`cgroup` is `/proc/self/cgroup`) whose
+/// unit file is still installed returns the command that moves them over,
+/// else None. The command runs [`install`] in its own transient unit, because
+/// install stops `aimux-runner.service` and with it every process in its
+/// cgroup, this one included; the old holder keeps running (see the module
+/// docs), so no session ends. Without `--collect` a failed move stays as a
+/// failed unit and the next start's `systemd-run` is refused, so a move that
+/// fails is tried once, not on every restart.
+pub fn unit_move_command(cgroup: &str, legacy_runner_file: bool, exe: &Path) -> Option<Vec<String>> {
+    let in_legacy = cgroup.lines().any(|l| l.split('/').any(|c| c == LEGACY_RUNNER_UNIT));
+    (in_legacy && legacy_runner_file).then(|| {
+        vec![
+            "systemd-run".into(),
+            "--user".into(),
+            "--quiet".into(),
+            format!("--unit={UNIT_MOVE_UNIT}"),
+            "--description=tmuxedo: move the aimux-era services to tmuxedo-holder/tmuxedo-runner".into(),
+            exe.to_string_lossy().into_owned(),
+            "install-service".into(),
+        ]
+    })
+}
+
+/// At `run` start on Linux: move the services when [`unit_move_command`] says
+/// so. Returns a log line when it did something. macOS and Windows: the user
+/// runs `install-service` (a LaunchAgent bootout takes its whole job down).
+pub fn move_units_on_start() -> Option<String> {
+    if !cfg!(target_os = "linux") || tmuxedo_holder::env_os("NO_MIGRATE").is_some() {
+        return None;
+    }
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let exe = crate::update::current_exe().ok()?;
+    let argv = unit_move_command(&cgroup, systemd_dir().join(LEGACY_RUNNER_UNIT).exists(), &exe)?;
+    Some(
+        match run(&argv[0], &argv[1..].iter().map(String::as_str).collect::<Vec<_>>()) {
+            Ok(()) => format!(
+                "started under {LEGACY_RUNNER_UNIT}: moving to {HOLDER_UNIT}/{RUNNER_UNIT} \
+             (systemctl --user status {UNIT_MOVE_UNIT}); this runner stops and {RUNNER_UNIT} takes over, \
+             sessions stay with the old holder until it exits"
+            ),
+            Err(e) => format!(
+                "started under {LEGACY_RUNNER_UNIT}, could not move the services ({e}); \
+             run `tmuxedo-runner install-service` (systemctl --user reset-failed {UNIT_MOVE_UNIT} to retry)"
+            ),
+        },
+    )
+}
+
 fn linger_hint() {
     let user = std::env::var("USER").unwrap_or_default();
     let out = Command::new("loginctl")
@@ -1009,5 +1061,32 @@ mod tests {
         assert!(holder_plist.contains("<string>holder</string>\n    <string>--wait</string>"));
         assert!(holder_plist.contains("tmuxedo-holder.log"));
         assert!(holder_plist.contains("<string>/Users/u/.local/bin:/usr/bin</string>"));
+    }
+
+    #[test]
+    fn only_a_runner_in_the_aimux_era_unit_moves_the_services_proof_aimux_scrub_runner() {
+        // proof:aimux-scrub/runner
+        let exe = Path::new("/home/u/.local/bin/tmuxedo-runner");
+        let legacy = "0::/user.slice/user-1000.slice/app.slice/aimux-runner.service\n";
+        let cmd = unit_move_command(legacy, true, exe).expect("moves");
+        assert_eq!(
+            &cmd[..4],
+            ["systemd-run", "--user", "--quiet", "--unit=tmuxedo-unit-move"]
+        );
+        assert_eq!(
+            &cmd[cmd.len() - 2..],
+            ["/home/u/.local/bin/tmuxedo-runner", "install-service"]
+        );
+        // Its unit file is gone already (moved by hand): nothing to rewrite.
+        assert_eq!(unit_move_command(legacy, false, exe), None);
+        // Started by tmuxedo-runner.service, from a terminal, or by the old holder's unit.
+        for cg in [
+            "0::/user.slice/user-1000.slice/app.slice/tmuxedo-runner.service\n",
+            "0::/user.slice/user-1000.slice/session-3.scope\n",
+            "0::/user.slice/user-1000.slice/aimux-holder.service\n",
+            "0::/x/aimux-runner.service.d\n",
+        ] {
+            assert_eq!(unit_move_command(cg, true, exe), None, "{cg}");
+        }
     }
 }

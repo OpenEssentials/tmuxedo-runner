@@ -553,6 +553,13 @@ fn run(
         );
         return 1;
     };
+    // Still started by the aimux-era unit (a self-update never rewrote it):
+    // move the services over; that stops this process and tmuxedo-runner starts.
+    if !managed {
+        if let Some(line) = tmuxedo_runner::service::move_units_on_start() {
+            log!("{line}");
+        }
+    }
     // Windows: an update or the installer may have put this binary in a new
     // folder; the logon tasks follow it, and a binary set aside goes.
     #[cfg(windows)]

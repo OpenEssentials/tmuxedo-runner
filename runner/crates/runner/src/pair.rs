@@ -31,6 +31,11 @@ pub const FEATURES: &[&str] = &[
     // An npm install (`@tmuxedo/runner`) turns self-update off; `selfUpdate` in
     // `version --json` says which this install is. Absent from older binaries.
     "npm-update-off",
+    // The rename is done at start: AIMUX_* env is renamed to TMUXEDO_*, an
+    // aimux-era service moves to tmuxedo-holder/tmuxedo-runner, and panes and
+    // chats get only TMUXEDO_* (aimux-scrub/runner). The provisioner and
+    // `ship` read it before they stop passing or accepting the old names.
+    "tmuxedo-env",
 ];
 
 /// `"npm"` when npm manages this binary (self-update is off: `npm update -g
@@ -458,6 +463,8 @@ mod tests {
         // proof:tmuxedo-runner-releases/selfupdate
         let v: Value = serde_json::from_str(&version_json()).unwrap();
         assert!(v["features"].as_array().unwrap().iter().any(|f| f == "npm-update-off"));
+        // proof:aimux-scrub/runner
+        assert!(v["features"].as_array().unwrap().iter().any(|f| f == "tmuxedo-env"));
         assert_eq!(v["selfUpdate"], "on", "a cargo test binary is not an npm install");
         let npm = Path::new(
             "/usr/lib/node_modules/@tmuxedo/runner/node_modules/@tmuxedo/runner-linux-x64/bin/tmuxedo-runner",

@@ -553,10 +553,8 @@ impl Daemon {
     fn chat_env(&self, sid: &str, plugin: &dyn AgentPlugin) -> std::collections::BTreeMap<String, String> {
         let sock = self.opts.runner_socket.to_string_lossy().into_owned();
         let mut env = std::collections::BTreeMap::new();
-        for p in ["TMUXEDO", "AIMUX"] {
-            env.insert(format!("{p}_CHAT_ID"), sid.to_string());
-            env.insert(format!("{p}_SOCKET_PATH"), sock.clone());
-        }
+        env.insert("TMUXEDO_CHAT_ID".to_string(), sid.to_string());
+        env.insert("TMUXEDO_SOCKET_PATH".to_string(), sock);
         for (k, v) in &self.launch.effective_shell().env {
             env.entry(k.clone()).or_insert_with(|| v.clone());
         }

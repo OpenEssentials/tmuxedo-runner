@@ -1187,15 +1187,12 @@ impl Daemon {
     fn pane_env(&self, pane_id: &str) -> BTreeMap<String, String> {
         let sock = self.opts.runner_socket.to_string_lossy().into_owned();
         let (ws, tab) = self.state.workspace_of(pane_id).unwrap_or_default();
-        // TMUXEDO_* and, deprecated (kept while scripts move over), the same
-        // values as AIMUX_*.
+        // Only the TMUXEDO_* names: the pre-rename copies are no longer set.
         let mut env = BTreeMap::new();
-        for p in ["TMUXEDO", "AIMUX"] {
-            env.insert(format!("{p}_PANE_ID"), pane_id.to_string());
-            env.insert(format!("{p}_WORKSPACE_ID"), ws.clone());
-            env.insert(format!("{p}_TAB_ID"), tab.clone());
-            env.insert(format!("{p}_SOCKET_PATH"), sock.clone());
-        }
+        env.insert("TMUXEDO_PANE_ID".into(), pane_id.to_string());
+        env.insert("TMUXEDO_WORKSPACE_ID".into(), ws);
+        env.insert("TMUXEDO_TAB_ID".into(), tab);
+        env.insert("TMUXEDO_SOCKET_PATH".into(), sock);
         // Where a key handed to this pane as a file is (secrets/drop_fifo.rs, §9.3).
         #[cfg(unix)]
         env.insert(
@@ -1215,10 +1212,8 @@ impl Daemon {
             let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
             let pane_path = format!("{}:{path}", shim.display());
             env.insert("PATH".into(), pane_path.clone());
-            for p in ["TMUXEDO", "AIMUX"] {
-                env.insert(format!("{p}_PANE_PATH"), pane_path.clone());
-                env.insert(format!("{p}_SHIM_DIR"), shim.display().to_string());
-            }
+            env.insert("TMUXEDO_PANE_PATH".into(), pane_path.clone());
+            env.insert("TMUXEDO_SHIM_DIR".into(), shim.display().to_string());
             if std::env::var_os("PROMPT_COMMAND").is_none() {
                 env.insert("PROMPT_COMMAND".into(), inject::prompt_command().into());
             }
@@ -1298,11 +1293,9 @@ impl Daemon {
                 .state
                 .pane(pane_id)
                 .map(|p| files.dir_for(std::path::Path::new(&p.pane.cwd)).display().to_string());
-            for p in ["TMUXEDO", "AIMUX"] {
-                env.insert(format!("{p}_FILES_ROOT"), root.clone());
-                if let Some(d) = &dir {
-                    env.insert(format!("{p}_FILES_DIR"), d.clone());
-                }
+            env.insert("TMUXEDO_FILES_ROOT".into(), root);
+            if let Some(d) = dir {
+                env.insert("TMUXEDO_FILES_DIR".into(), d);
             }
         }
         if let Some(p) = self.state.pane(pane_id) {

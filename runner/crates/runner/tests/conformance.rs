@@ -642,7 +642,8 @@ conformance! {
         assert_eq!(tmuxedo_runner::api::cap_text("short".into(), 10), ("short".to_string(), false));
     });
     pane_env_vars => |h| Box::pin(async move {
-        // Every pane gets tmuxedo's environment, plus the deprecated AIMUX_* copies (docs/protocol.md "Methods").
+        // Every pane gets tmuxedo's environment and no pre-rename copies (docs/protocol.md "Methods").
+        // proof:aimux-scrub/runner
         h.ok("pane.split", json!({"target_pane_id": "w1:p1", "direction": "down"})).await;
         h.wait_alive("w1:p2").await;
         let sock = h.sock.to_string_lossy().to_string();
@@ -662,16 +663,26 @@ conformance! {
                 "TMUXEDO_WORKSPACE_ID=w1".to_string(),
                 format!("TMUXEDO_TAB_ID={tab}"),
                 format!("TMUXEDO_SOCKET_PATH={sock}"),
+            ] {
+                assert!(lines.contains(&want.as_str()), "{pane}: {want} missing in {text}");
+            }
+            // The runner sets no pre-rename copy of its values. (An AIMUX_* name
+            // the test process itself inherited, e.g. run inside an old pane,
+            // reaches the in-process holder unchanged and is not the runner's.)
+            for gone in [
                 format!("AIMUX_PANE_ID={pane}"),
                 "AIMUX_WORKSPACE_ID=w1".to_string(),
                 format!("AIMUX_TAB_ID={tab}"),
                 format!("AIMUX_SOCKET_PATH={sock}"),
             ] {
-                assert!(lines.contains(&want.as_str()), "{pane}: {want} missing in {text}");
+                assert!(!lines.contains(&gone.as_str()), "{pane}: {gone} is still set in {text}");
             }
-            // Only tmuxedo's names (and the deprecated AIMUX_* aliases) carry pane ids.
+            // Only tmuxedo's names carry pane ids.
             for l in lines.iter().filter(|l| l.contains('=') && !l.contains(" ")) {
-                assert!(l.starts_with("TMUXEDO_") || l.starts_with("AIMUX_"), "{pane}: unexpected {l} in {text}");
+                assert!(
+                    l.starts_with("TMUXEDO_") || (l.starts_with("AIMUX_") && std::env::var_os(l.split('=').next().unwrap()).is_some()),
+                    "{pane}: unexpected {l} in {text}"
+                );
             }
         }
     });

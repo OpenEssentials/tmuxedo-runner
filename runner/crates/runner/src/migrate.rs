@@ -157,9 +157,54 @@ pub fn ensure_aliases(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The env half of the rename, given the process env: for every `AIMUX_<x>`,
+/// the name to drop and, when `TMUXEDO_<x>` is unset or empty, the
+/// `TMUXEDO_<x>` value to set from it. `TMUXEDO_<x>` wins when both are set.
+pub fn legacy_env_moves(env: &[(String, String)]) -> Vec<(String, Option<(String, String)>)> {
+    let set = |k: &str| env.iter().any(|(n, v)| n == k && !v.is_empty());
+    let mut out: Vec<_> = env
+        .iter()
+        .filter_map(|(k, v)| {
+            let suffix = k.strip_prefix("AIMUX_")?;
+            let new = format!("TMUXEDO_{suffix}");
+            let adopt = (!v.is_empty() && !set(&new)).then(|| (new, v.clone()));
+            Some((k.clone(), adopt))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Rename `AIMUX_*` in this process's env to `TMUXEDO_*` (see
+/// [`legacy_env_moves`]), so this runner, its holder and every pane and chat
+/// they start see only the new names. Runs first in `main` while there is one
+/// thread. A pane started before the rename keeps its own env; the hook there
+/// still finds `AIMUX_SOCKET_PATH` through `tmuxedo_holder::env_os`.
+pub fn adopt_legacy_env() -> Vec<String> {
+    let env: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let mut out = vec![];
+    for (old, adopt) in legacy_env_moves(&env) {
+        std::env::remove_var(&old);
+        match adopt {
+            Some((new, v)) => {
+                std::env::set_var(&new, v);
+                out.push(format!(
+                    "env {old} is deprecated: using it as {new}; rename it where it is set"
+                ));
+            }
+            None => out.push(format!(
+                "env {old} is deprecated and ignored (the TMUXEDO_ name is set)"
+            )),
+        }
+    }
+    out
+}
+
 /// Everything above; returns log lines (callers print them once a logger is up).
 pub fn run() -> Vec<String> {
-    let mut out = vec![];
+    let mut out = adopt_legacy_env();
     if tmuxedo_holder::env_os("NO_MIGRATE").is_some() {
         return out;
     }
@@ -375,5 +420,33 @@ mod tests {
         link_legacy_runner_socket(&ours2, &d2.path().join("aimux/runner.sock"));
         assert!(!ours2.is_symlink());
         assert_eq!(fs::read_to_string(&ours2).unwrap(), "real");
+    }
+
+    #[test]
+    fn legacy_env_is_renamed_and_the_new_name_wins_proof_aimux_scrub_runner() {
+        // proof:aimux-scrub/runner
+        let kv = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let env = vec![
+            kv("AIMUX_SERVER", "https://old"),
+            kv("AIMUX_STATE_DIR", "/s"),
+            kv("TMUXEDO_STATE_DIR", "/t"),
+            kv("AIMUX_NAME", ""),
+            kv("TMUXEDO_CONFIG", ""),
+            kv("AIMUX_CONFIG", "/c"),
+            kv("HOME", "/h"),
+        ];
+        assert_eq!(
+            legacy_env_moves(&env),
+            vec![
+                ("AIMUX_CONFIG".into(), Some(("TMUXEDO_CONFIG".into(), "/c".into()))),
+                ("AIMUX_NAME".into(), None),
+                (
+                    "AIMUX_SERVER".into(),
+                    Some(("TMUXEDO_SERVER".into(), "https://old".into()))
+                ),
+                ("AIMUX_STATE_DIR".into(), None),
+            ]
+        );
+        assert!(legacy_env_moves(&[kv("TMUXEDO_X", "1")]).is_empty());
     }
 }
