@@ -24,13 +24,8 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 export const TICKET_VERSION = 't1';
-/** The audience every newly minted ticket carries. */
+/** The audience every ticket carries; any other is refused. */
 export const TICKET_AUDIENCE = 'tmuxedo-gw';
-/** Audience of tickets minted by a web pod from before the aimux → tmuxedo
- *  rename. Accepted so a rolling deploy (old web, new gateway) keeps working. */
-export const LEGACY_TICKET_AUDIENCE = 'aimux-gw';
-/** Every audience verifyTicket accepts. */
-export const ACCEPTED_TICKET_AUDIENCES: readonly string[] = [TICKET_AUDIENCE, LEGACY_TICKET_AUDIENCE];
 /** Default lifetime. Long enough to dial a socket; nothing more. */
 export const TICKET_TTL_SECONDS = 60;
 /** Clock skew tolerated between web and gateway pods. */
@@ -89,8 +84,7 @@ export interface TicketClaims {
    * at most TICKET_NAME_MAX characters. Absent on older tickets.
    */
   name?: string;
-  /** `tmuxedo-gw` when minted here; a verified legacy ticket may say `aimux-gw`. */
-  aud: typeof TICKET_AUDIENCE | typeof LEGACY_TICKET_AUDIENCE;
+  aud: typeof TICKET_AUDIENCE;
   /** Issued-at and expiry, in whole seconds since the epoch. */
   iat: number;
   exp: number;
@@ -270,7 +264,7 @@ export function verifyTicket(raw: string | null | undefined, secret: string, now
   ) {
     return { ok: false, reason: 'malformed' };
   }
-  if (!ACCEPTED_TICKET_AUDIENCES.includes(claims.aud)) return { ok: false, reason: 'wrong_audience' };
+  if (claims.aud !== TICKET_AUDIENCE) return { ok: false, reason: 'wrong_audience' };
   const t = Math.floor(now.getTime() / 1000);
   if (claims.iat > t + SKEW_SECONDS) return { ok: false, reason: 'not_yet_valid' };
   if (claims.exp + SKEW_SECONDS <= t) return { ok: false, reason: 'expired' };

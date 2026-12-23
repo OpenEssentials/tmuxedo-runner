@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createHmac } from 'node:crypto';
 import { mintTicket, verifyTicket, shareLiveSources, SHARE_LIVE_MAX, ticketName, ticketOwner, TICKET_AUDIENCE, TICKET_NAME_MAX, TICKET_TTL_SECONDS } from '../src/ticket.js';
+import * as ticketModule from '../src/ticket.js';
 
 const SECRET = 'x'.repeat(48);
 const OTHER = 'y'.repeat(48);
@@ -35,18 +36,16 @@ describe('attach tickets', () => {
     expect(r.ok && r.claims.aud).toBe('tmuxedo-gw');
   });
 
-  // A ticket signed by a pre-rename web pod carries aud aimux-gw; a rolling
-  // deploy must not lock those clients out.
+  // A correctly signed ticket, so only the audience decides.
   const signed = (aud: string) => {
     const body = Buffer.from(JSON.stringify({ sub: 'u1', sid: 's1', scope: 'control', aud, iat: Math.floor(now.getTime() / 1000), exp: Math.floor(now.getTime() / 1000) + 60 })).toString('base64url');
     return `t1.${body}.${createHmac('sha256', SECRET).update(`t1.${body}`).digest('base64url')}`;
   };
 
-  it('still verifies a legacy aimux-gw ticket', () => {
-    expect(verifyTicket(signed('aimux-gw'), SECRET, now)).toEqual({ ok: true, claims: expect.objectContaining({ sub: 'u1', aud: 'aimux-gw' }) });
-  });
-
-  it('refuses any other audience', () => {
+  // The pre-rename audience's rollout is over: one audience, and no list of others.
+  it('accepts only the tmuxedo-gw audience proof:aimux-scrub/crypto', () => {
+    expect(Object.keys(ticketModule).filter((k) => /AUDIENCE/.test(k))).toEqual(['TICKET_AUDIENCE']);
+    expect(verifyTicket(signed('tmuxedo-gw'), SECRET, now).ok).toBe(true);
     expect(verifyTicket(signed('other-gw'), SECRET, now)).toEqual({ ok: false, reason: 'wrong_audience' });
   });
 
