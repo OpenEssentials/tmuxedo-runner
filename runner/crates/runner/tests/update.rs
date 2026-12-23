@@ -6,7 +6,7 @@
 //! re-exec resolved `/proc/self/exe` after the swap ("… (deleted)") and
 //! failed with ENOENT, leaving no runner.
 //!
-//! The binary starts under its aimux-era name (`aimux-runner`, with the
+//! The binary starts under its pre-rename name (`aimux-runner`, with the
 //! deprecated AIMUX_* env), as on a machine updated across the rename: it
 //! renames itself to `tmuxedo-runner` first (`aimux-runner` becomes a
 //! symlink), and the update then replaces `tmuxedo-runner`.

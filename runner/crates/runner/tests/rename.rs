@@ -1,6 +1,6 @@
-//! The aimux → tmuxedo rename on a real machine layout, with real processes:
+//! The product rename on a real machine layout, with real processes:
 //!
-//! 1. An aimux-era holder keeps its sessions: a new runner attaches to it at
+//! 1. A pre-rename holder keeps its sessions: a new runner attaches to it at
 //!    the old socket, a new `holder --wait` stands by without binding, and
 //!    takes over only once the old holder is gone; the runner then moves to
 //!    it (the service manager restarts the runner).
@@ -57,7 +57,7 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_aimux_era_holder_keeps_its_sessions_until_it_exits() {
+async fn the_pre_rename_holder_keeps_its_sessions_until_it_exits() {
     let dir = common::tempdir();
     let home = dir.path().join("home");
     let run = dir.path().join("run");
@@ -66,7 +66,7 @@ async fn the_aimux_era_holder_keeps_its_sessions_until_it_exits() {
     let new_sock = run.join("tmuxedo/holder.sock");
     let log = |n: &str| std::fs::File::create(dir.path().join(n)).unwrap();
 
-    // The holder an aimux-era service started (its socket under …/aimux).
+    // The holder a pre-rename service started (its socket under …/aimux).
     let mut old_holder = Killer(
         base(&home, &run)
             .args(["holder", "--socket"])
@@ -115,7 +115,7 @@ async fn the_aimux_era_holder_keeps_its_sessions_until_it_exits() {
     let topo = c.text_t(S, "topology").await;
     assert!(topo["panes"][0]["exited"].is_null(), "{topo}");
     let rl = std::fs::read_to_string(dir.path().join("runner1.log")).unwrap();
-    assert!(rl.contains("using the aimux-era holder"), "{rl}");
+    assert!(rl.contains("using the pre-rename holder"), "{rl}");
     assert!(!new_sock.exists());
 
     // The old holder goes (logout, reboot, or `systemctl --user stop
@@ -137,7 +137,7 @@ async fn the_aimux_era_holder_keeps_its_sessions_until_it_exits() {
     c.send(json!({"t":"attach","req":1,"paneId":"w1:p1"})).await;
     c.bin(S, |f| f.req == 1).await;
     let rl = std::fs::read_to_string(dir.path().join("runner2.log")).unwrap();
-    assert!(!rl.contains("aimux-era holder"), "{rl}");
+    assert!(!rl.contains("pre-rename holder"), "{rl}");
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn first_start_after_self_update_renames_binary_and_directories() {
         "server = \"http://127.0.0.1:9\"\ntoken = \"amr.lookuplookuplookuplookup.secretsecretsecretsecretsecretsecret\"\n",
     )
     .unwrap();
-    // What a self-update from an aimux-era runner leaves: the new bytes under the old name.
+    // What a self-update from a pre-rename runner leaves: the new bytes under the old name.
     // Copied by a child process: a write fd opened here could be inherited by
     // a child the other test forks on a parallel thread, and executing the
     // file while any copy of that fd lives fails with ETXTBSY ("Text file

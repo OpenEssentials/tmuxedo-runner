@@ -8,7 +8,7 @@ import Foundation
 ///     (and, older, `ai.aimux.runner.plist` / `ai.aimux.holder.plist`);
 ///   · `~/.config/tmuxedo/runner.toml` with the server and a BEARER token.
 ///
-/// The plan, the same one `install-service` uses for the aimux → tmuxedo move:
+/// The plan, the same one `install-service` uses for the old name → tmuxedo move:
 ///   · the old RUNNER is stopped and its plist removed: it holds no sessions, and two
 ///     runners for one machine would replace each other (4001) for ever;
 ///   · the old HOLDER is NOT stopped: it keeps every PTY. Its plist is removed so it never

@@ -1,4 +1,4 @@
-//! The aimux → tmuxedo rename, on disk. Runs at the start of every command,
+//! The product rename, on disk. Runs at the start of every command,
 //! is idempotent, and never deletes user data:
 //!
 //! - Directories `~/.local/state/aimux`, `$XDG_CONFIG_HOME/aimux` (or
@@ -9,7 +9,7 @@
 //!   `.migrated-from-aimux` records the move. When both exist, entries missing
 //!   from the new directory are moved over; clashing ones stay where they are
 //!   (logged), and the old directory is only replaced by the symlink once empty.
-//! - The binary: an `aimux-runner` file (what a self-update from an aimux-era
+//! - The binary: an `aimux-runner` file (what a self-update from a pre-rename
 //!   version leaves behind) is renamed to `tmuxedo-runner` beside it, with
 //!   `aimux-runner` (deprecated) and the CLI names `tmuxedo` and `aimux`
 //!   (deprecated) as symlinks to it. Services that still start `aimux-runner`
@@ -123,7 +123,7 @@ pub fn dir_pairs() -> Vec<(PathBuf, PathBuf)> {
     v
 }
 
-/// Rename an aimux-era binary file at `exe` to `tmuxedo-runner` and install
+/// Rename a pre-rename binary file at `exe` to `tmuxedo-runner` and install
 /// the compatibility symlinks. Returns the binary's (new) path when it changed.
 pub fn migrate_binary(exe: &Path) -> Result<Option<PathBuf>, String> {
     let Some(dir) = exe.parent() else { return Ok(None) };
@@ -202,7 +202,7 @@ pub fn run() -> Vec<String> {
     out
 }
 
-/// Point an aimux-era runner socket path at ours, so hooks in panes started
+/// Point a pre-rename runner socket path at ours, so hooks in panes started
 /// before the rename (`AIMUX_SOCKET_PATH`) still reach this runner. Only when
 /// the legacy directory exists and is a separate place.
 pub fn link_legacy_runner_socket(ours: &Path, legacy: &Path) {

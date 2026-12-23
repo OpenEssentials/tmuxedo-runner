@@ -1,5 +1,5 @@
 //! `tmuxedo`: the CLI. The same binary as the runner, dispatched when invoked
-//! as `tmuxedo` (a symlink; `aimux` too, deprecated) or as `tmuxedo-runner cli …`.
+//! as `tmuxedo` (a symlink; the old name too, deprecated) or as `tmuxedo-runner cli …`.
 //!
 //! - `tmuxedo` / `tmuxedo tui` — the terminal UI (see `tui`).
 //! - `tmuxedo login` — device flow (`kind: cli`; the CLI mints its own `tmx_`
@@ -102,7 +102,7 @@ pub struct MintedCliToken {
     pub prefix: String,
 }
 
-/// `tmx_` + base64url(32 bytes), as web's generateApiToken (aimux-era CLIs minted `amx_`, still accepted); prefix = first 12 chars.
+/// `tmx_` + base64url(32 bytes), as web's generateApiToken (pre-rename CLIs minted `amx_`, still accepted); prefix = first 12 chars.
 pub fn mint_cli_token() -> MintedCliToken {
     let token = format!("tmx_{}", b64url(&random_bytes(32)));
     MintedCliToken {
@@ -636,7 +636,7 @@ fn config_cmd(c: ConfigCmd) -> Result<(), String> {
     }
 }
 
-const HELP: &str = "tmuxedo — terminals on your machines, from anywhere (CLI: tmuxedo; `aimux` still works, deprecated)
+const HELP: &str = "tmuxedo — terminals on your machines, from anywhere (CLI: tmuxedo; the old command name still works, deprecated)
 
   tmuxedo [tui] [--observe] [--machine M]         the terminal UI (prefix ctrl-b; ctrl-b d detaches)
   tmuxedo login [--server URL] [--name NAME]     sign this CLI in (device code)

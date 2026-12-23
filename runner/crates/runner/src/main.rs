@@ -1,5 +1,5 @@
 //! `tmuxedo-runner`: one binary, several roles. See `tmuxedo-runner --help`.
-//! Also installed as `tmuxedo` (the CLI) and, deprecated, `aimux-runner` and `aimux`.
+//! Also installed as `tmuxedo` (the CLI) and, deprecated, under the two old names.
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ enum Cmd {
         /// Socket path (default $XDG_RUNTIME_DIR/tmuxedo/holder.sock or ~/.local/state/tmuxedo/holder.sock).
         #[arg(long)]
         socket: Option<PathBuf>,
-        /// While another holder (e.g. one started before the aimux → tmuxedo
+        /// While another holder (e.g. one started before the old name → tmuxedo
         /// rename) still serves sessions, wait for it to exit instead of
         /// failing. The service units use this.
         #[arg(long)]
@@ -198,7 +198,7 @@ enum ManagedAction {
 
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
-    // The aimux → tmuxedo rename on disk (dirs, then this binary's own name),
+    // The product rename on disk (dirs, then this binary's own name),
     // before the binary path is recorded. Not for the hook (it runs on every
     // Claude event) or `version`.
     if !matches!(argv.get(1).map(String::as_str), Some("hook" | "version")) {
@@ -208,7 +208,7 @@ fn main() {
     }
     // Before anything can replace the binary (self-update re-execs this path).
     tmuxedo_runner::update::remember_exe();
-    // `tmuxedo` (a symlink to this binary; `aimux` deprecated) and
+    // `tmuxedo` (a symlink to this binary; the old name deprecated) and
     // `tmuxedo-runner cli …` are the CLI.
     let invoked = argv
         .first()
@@ -484,7 +484,7 @@ fn holder_resume(_fd: i32) -> i32 {
     RESUME_FALLBACK_EXIT
 }
 
-/// Block while another holder serves sessions at `socket` or at the aimux-era
+/// Block while another holder serves sessions at `socket` or at the pre-rename
 /// socket: a holder started before the rename keeps its PTYs until it exits,
 /// and the runner uses it meanwhile (daemon::connect_holder). Taking over only
 /// then means installing the tmuxedo services never ends a session.

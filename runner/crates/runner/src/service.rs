@@ -3,7 +3,7 @@
 //! holder (decision 0001). systemd --user on Linux, LaunchAgents on macOS,
 //! per-user logon tasks on Windows (docs/design/windows.md §5).
 //!
-//! **Moving from the aimux-era services** (`aimux-holder.service` /
+//! **Moving from the pre-rename services** (`aimux-holder.service` /
 //! `aimux-runner.service`, LaunchAgents `ai.aimux.*`) without ending a session:
 //! the old runner is stopped and removed (the runner holds no sessions); the
 //! old holder is disabled and its unit file removed but it is NOT stopped, so
@@ -432,7 +432,7 @@ fn cmd(args: &[&str]) -> Vec<String> {
 }
 
 /// systemd --user: install (or refresh) the tmuxedo units and retire the
-/// aimux-era ones without stopping the old holder.
+/// pre-rename ones without stopping the old holder.
 pub fn systemd_install_plan(dir: &Path, exe: &Path, path: &str, legacy_runner: bool, legacy_holder: bool) -> Vec<Step> {
     let mut s = vec![
         Step::Write(dir.join(HOLDER_UNIT), holder_unit(exe, path)),
@@ -620,7 +620,7 @@ fn linger_hint() {
     }
 }
 
-/// Stop and remove the services, the tmuxedo ones and any aimux-era ones.
+/// Stop and remove the services, the tmuxedo ones and any pre-rename ones.
 pub fn uninstall() -> Result<(), String> {
     if cfg!(windows) {
         return execute(schtasks_uninstall_plan());
@@ -665,7 +665,7 @@ pub fn holder_restartable() -> bool {
 }
 
 /// Restart the holder (ends every session). Used by `update --holder`. An
-/// aimux-era holder that is still serving is stopped too, so the restarted
+/// pre-rename holder that is still serving is stopped too, so the restarted
 /// tmuxedo holder is the only one.
 pub fn restart_holder(holder_pid: Option<u32>) -> Result<(), String> {
     if cfg!(windows) {

@@ -9,7 +9,7 @@
 # machine (device code; you approve it in the browser) and installs the
 # tmuxedo-holder and tmuxedo-runner user services.
 #
-# Upgrading an aimux-era install: the old `aimux-runner` binary becomes a
+# Upgrading a pre-rename install: the old `aimux-runner` binary becomes a
 # symlink to tmuxedo-runner (as do the deprecated `aimux` CLI name), and
 # install-service moves the aimux-holder/aimux-runner services over without
 # ending any terminal session (the old holder keeps its sessions until it
@@ -121,7 +121,7 @@ chmod 0755 "$tmp/$BIN"
 mv -f "$tmp/$BIN" "$BIN_DIR/$BIN"
 say "tmuxedo: installed $BIN_DIR/$BIN"
 # `tmuxedo` is the CLI; `aimux-runner` and `aimux` are deprecated names kept
-# so existing services, scripts and habits keep working. An aimux-era
+# so existing services, scripts and habits keep working. A pre-rename
 # `aimux-runner` file is replaced by the symlink (a running process keeps
 # its own copy).
 ln -sfn "$BIN" "$BIN_DIR/aimux-runner"

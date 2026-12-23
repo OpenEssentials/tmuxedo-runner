@@ -39,7 +39,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 /** The prefix every newly minted token carries. */
 export const TOKEN_PREFIX = 'tmr';
-/** Prefix of tokens minted before the aimux → tmuxedo rename. Still accepted
+/** Prefix of tokens minted before the product rename. Still accepted
  *  ("forever-ish"): runners in the field hold them in their config. */
 export const LEGACY_TOKEN_PREFIX = 'amr';
 /** Every prefix parseToken accepts. */

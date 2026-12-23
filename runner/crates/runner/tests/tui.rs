@@ -1,4 +1,4 @@
-//! Phase 8 gate: the `tmuxedo tui` process (started through the deprecated `aimux` symlink and AIMUX_* env names, which must keep working), driven through a real PTY, against
+//! Phase 8 gate: the `tmuxedo tui` process (started through the deprecated old-name symlink and env names, which must keep working), driven through a real PTY, against
 //! a real runner (holder + daemon in process) behind a small relay that
 //! does what the gateway does for one machine (welcome + cached topology,
 //! `attach` → runner `req` mapping, live output fan-out, INPUT/resize/req

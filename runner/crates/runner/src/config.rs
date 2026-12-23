@@ -1,4 +1,4 @@
-//! `runner.toml`: server URL and the machine's `tmr.` (aimux-era: `amr.`) token (mode 0600).
+//! `runner.toml`: server URL and the machine's `tmr.` (pre-rename: `amr.`) token (mode 0600).
 
 use crate::platform::fs::OpenOptionsExt;
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::path::Path;
 pub struct RunnerConfig {
     /// `https://tmuxedo.dev`
     pub server: String,
-    /// `tmr.<lookup>.<secret>` (or an aimux-era `amr.…`)
+    /// `tmr.<lookup>.<secret>` (or a pre-rename `amr.…`)
     pub token: String,
     #[serde(default)]
     pub name: Option<String>,

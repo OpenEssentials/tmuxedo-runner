@@ -1,5 +1,5 @@
 //! The `tmuxedo` CLI as a real process (invoked through a `tmuxedo` symlink;
-//! tests/tui.rs goes through the deprecated `aimux` one):
+//! tests/tui.rs goes through the deprecated old-name one):
 //! device-flow login against a fake web, `attach` through a fake client
 //! gateway (ticket, hello, attach, output, input with local terminal replies
 //! filtered out, ack flow control, ctrl-b d), and runner API verbs against a

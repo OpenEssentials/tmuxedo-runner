@@ -144,7 +144,7 @@ fn installer_verifies_and_installs_without_enrolling() {
 }
 
 #[test]
-fn installer_upgrades_an_aimux_era_install() {
+fn installer_upgrades_a_pre_rename_install() {
     let dl = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let bin = std::fs::read(BIN).unwrap();

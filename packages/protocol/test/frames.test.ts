@@ -102,7 +102,7 @@ describe('runner frames', () => {
 });
 
 describe('subprotocol names', () => {
-  it('emits tmuxedo.v1 and keeps the legacy aimux.v1 for the gateway', () => {
+  it('emits tmuxedo.v1 and still lists the legacy subprotocol', () => {
     expect(SUBPROTOCOL).toBe('tmuxedo.v1');
     expect(LEGACY_SUBPROTOCOL).toBe('aimux.v1');
   });

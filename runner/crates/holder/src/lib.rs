@@ -29,7 +29,7 @@ pub const BUILD: &str = env!("TMUXEDO_HOLDER_BUILD");
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// The product's name in paths, unit names and env vars (formerly `aimux`).
+/// The product's name in paths, unit names and env vars (see [`LEGACY_NAME`] for the former one).
 pub const NAME: &str = "tmuxedo";
 /// The former name: its paths and `AIMUX_*` env vars are still read (deprecated).
 pub const LEGACY_NAME: &str = "aimux";
@@ -76,7 +76,7 @@ pub fn runtime_dir() -> PathBuf {
     runtime_dir_named(NAME)
 }
 
-/// Where an aimux-era holder and runner put their sockets
+/// Where a pre-rename holder and runner put their sockets
 /// (`$XDG_RUNTIME_DIR/aimux` or `~/.local/state/aimux`); None when the
 /// runtime dir is set explicitly.
 pub fn legacy_runtime_dir() -> Option<PathBuf> {
@@ -116,7 +116,7 @@ fn default_endpoint() -> PathBuf {
     }
 }
 
-/// An aimux-era holder's socket, unless a socket or runtime dir is set
+/// A pre-rename holder's socket, unless a socket or runtime dir is set
 /// explicitly. Such a holder keeps its sessions until it exits: the runner
 /// attaches to it, and a new holder waits for it ([`holder_alive`]) instead
 /// of starting an empty second one.

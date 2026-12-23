@@ -52,7 +52,7 @@ pub struct RunOptions {
     pub http_base: Option<String>,
     pub state_dir: PathBuf,
     pub holder_socket: PathBuf,
-    /// An aimux-era holder's socket, used while that holder lives.
+    /// A pre-rename holder's socket, used while that holder lives.
     pub legacy_holder_socket: Option<PathBuf>,
     pub runner_socket: PathBuf,
     /// Linked to `runner_socket` so panes from before the rename still reach us.
@@ -534,7 +534,7 @@ pub(crate) struct GlanceState {
 }
 
 /// Connect to the holder, starting one if allowed and absent. A holder from
-/// before the aimux → tmuxedo rename that is still alive (it owns the
+/// before the product rename that is still alive (it owns the
 /// sessions started before the update) is used first; a new holder waits
 /// for it to exit (`holder --wait`), so the two never split the sessions.
 pub async fn connect_holder(opts: &RunOptions) -> Result<(HolderClient, mpsc::Receiver<HolderEvent>), String> {
@@ -543,12 +543,12 @@ pub async fn connect_holder(opts: &RunOptions) -> Result<(HolderClient, mpsc::Re
             match HolderClient::connect(legacy, "runner").await {
                 Ok(c) => {
                     log!(
-                        "using the aimux-era holder at {} (its sessions stay; tmuxedo-holder takes over when it exits)",
+                        "using the pre-rename holder at {} (its sessions stay; tmuxedo-holder takes over when it exits)",
                         legacy.display()
                     );
                     return Ok(c);
                 }
-                Err(e) => log!("aimux-era holder at {}: {e}", legacy.display()),
+                Err(e) => log!("pre-rename holder at {}: {e}", legacy.display()),
             }
         }
     }

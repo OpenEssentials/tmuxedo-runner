@@ -1,7 +1,7 @@
 //! Where things live. Every path can be overridden by an env var (tests, pods);
 //! `TMUXEDO_*` is read first, then the deprecated `AIMUX_*`.
 //!
-//! The directories were named `aimux` before the rename; [`crate::migrate`]
+//! The directories carried the old name before the rename; [`crate::migrate`]
 //! moves them on start and leaves the old path as a symlink. Should a move
 //! fail, the functions here keep using the old directory rather than start
 //! from an empty one (a lost runner.toml would unenrol the machine).
@@ -100,7 +100,7 @@ pub fn runner_socket() -> PathBuf {
         .unwrap_or_else(|| tmuxedo_holder::runtime_dir().join("runner.sock"))
 }
 
-/// Where an aimux-era runner bound its socket, if that is a different place.
+/// Where a pre-rename runner bound its socket, if that is a different place.
 /// Panes started before the rename have it in `AIMUX_SOCKET_PATH`; the runner links it to [`runner_socket`].
 pub fn legacy_runner_socket() -> Option<PathBuf> {
     if env_os("RUNNER_SOCKET").is_some() {

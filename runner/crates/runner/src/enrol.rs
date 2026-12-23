@@ -251,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn an_aimux_era_runner_token_is_still_accepted() {
+    fn a_pre_rename_runner_token_is_still_accepted() {
         let token = "amr.abcdefghijklmnopqrstuv.0123456789012345678901234567890123456789abc"; // gitleaks:allow
         let (url, _) = fake_web(vec![
             start_ok(),
