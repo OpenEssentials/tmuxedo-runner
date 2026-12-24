@@ -162,10 +162,10 @@ async fn shell_settings_reach_new_bash_panes_and_reload() {
     let task = tokio::spawn(daemon::run(o));
     let mut c = gw.accept(S).await.unwrap();
     c.hello(S).await;
-    // PATH and AIMUX_PANE_ID (a pre-rename copy the runner sets) are protected: refused.
+    // PATH, TMUXEDO_PANE_ID and the reserved pre-rename AIMUX_PANE_ID are protected: refused.
     c.send(json!({"t": "config", "shell": {
         "aliases": {"c": "echo it's $HOME", "bad name": "x"},
-        "env": {"EDITOR": "vim", "QUOTED": "a'b $X `y`", "PATH": "/evil", "AIMUX_PANE_ID": "x"},
+        "env": {"EDITOR": "vim", "QUOTED": "a'b $X `y`", "PATH": "/evil", "TMUXEDO_PANE_ID": "x", "AIMUX_PANE_ID": "x"},
         "rc": "export FROM_RC=1"
     }}))
     .await;
@@ -182,7 +182,7 @@ async fn shell_settings_reach_new_bash_panes_and_reload() {
     h.wait_alive(&pane).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     h.ok("pane.send_text", json!({"pane_id": pane, "text":
-        "type c; echo \"E=$EDITOR Q=$QUOTED R=$FROM_RC B=$FROM_BASHRC\"; case \":$PATH:\" in *:/evil:*) echo PATH=evil;; *) echo PATH=ok;; esac; echo ID=$AIMUX_PANE_ID; echo DONE-$((6*7))\n"}))
+        "type c; echo \"E=$EDITOR Q=$QUOTED R=$FROM_RC B=$FROM_BASHRC\"; case \":$PATH:\" in *:/evil:*) echo PATH=evil;; *) echo PATH=ok;; esac; echo ID=$TMUXEDO_PANE_ID; echo OLD=${AIMUX_PANE_ID-unset}; echo DONE-$((6*7))\n"}))
         .await;
     // Wait for a marker only the shell's OUTPUT contains: the echoed command line
     // already holds "ID=", "PATH=ok" and "DONE-", so waiting on any of those raced
@@ -193,6 +193,10 @@ async fn shell_settings_reach_new_bash_panes_and_reload() {
     assert!(text.contains("E=vim Q=a'b $X `y` R=1 B=yes"), "{text}");
     assert!(text.contains("\nPATH=ok"), "{text}");
     assert!(text.contains(&format!("ID={pane}")), "protected var kept: {text}");
+    assert!(
+        text.contains("\nOLD=unset"),
+        "no pre-rename copy, none from the config: {text}"
+    );
     let init = std::fs::read_to_string(home.join(".config/tmuxedo/shell-init.sh")).unwrap();
     assert!(!init.contains("bad name") && !init.contains("/evil"), "{init}");
     // A changed setting reaches the running pane with reload-shell.

@@ -999,10 +999,8 @@ async fn pane_env_is_scrubbed_and_carries_the_shims() {
     let shim_s = shim.display().to_string();
     assert!(env["PATH"].starts_with(&format!("{shim_s}:")), "{}", env["PATH"]);
     assert_eq!(env["BROWSER"], format!("{shim_s}/x-www-browser"));
-    for p in ["TMUXEDO", "AIMUX"] {
-        assert_eq!(env[format!("{p}_SHIM_DIR").as_str()], shim_s);
-        assert!(env[format!("{p}_PANE_PATH").as_str()].starts_with(&format!("{shim_s}:")));
-    }
+    assert_eq!(env["TMUXEDO_SHIM_DIR"], shim_s);
+    assert!(env["TMUXEDO_PANE_PATH"].starts_with(&format!("{shim_s}:")));
     if std::env::var_os("PROMPT_COMMAND").is_none() {
         assert_eq!(env["PROMPT_COMMAND"], inject::prompt_command());
     }

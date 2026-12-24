@@ -251,7 +251,7 @@ pub fn valid_env_name(n: &str) -> bool {
 }
 
 /// Variables the runner manages; a config may not override them.
-/// `AIMUX_*` are the pre-rename copies the runner still sets on every pane.
+/// `AIMUX_*` stays reserved: a pane started before the rename still has those names.
 pub fn protected_env(n: &str) -> bool {
     n.starts_with("TMUXEDO_") || n.starts_with("AIMUX_") || n == "BROWSER" || n == "PATH"
 }
