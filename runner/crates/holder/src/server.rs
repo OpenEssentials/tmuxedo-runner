@@ -344,8 +344,10 @@ pub fn run(bound: Bound) -> io::Result<()> {
         _lock,
         shared,
     } = bound;
+    // Here and not at bind: a holder resumed from an older one comes this way too.
     #[cfg(unix)]
     {
+        platform::raise_fd_limit();
         *shared.handoff.lock().unwrap() = Some(platform::handoff_fds(&listener, &_lock));
     }
     for conn in listener.incoming() {

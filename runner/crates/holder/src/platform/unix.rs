@@ -38,6 +38,36 @@ pub fn holder_alive(socket: &Path) -> bool {
     !try_lock(&f)
 }
 
+/// Descriptors the holder asks for. It keeps a few per pane, so the usual soft
+/// limit of 1024 is full at about 330 panes and every new one fails.
+const FD_LIMIT: libc::rlim_t = 65_536;
+
+/// Raise the soft descriptor limit to [`FD_LIMIT`], or to the hard limit where
+/// that is lower; never lower it. Panes inherit it.
+pub fn raise_fd_limit() {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the struct it is given; setrlimit reads it.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) != 0 {
+            return;
+        }
+        let want = FD_LIMIT.min(l.rlim_max);
+        if l.rlim_cur >= want {
+            return;
+        }
+        l.rlim_cur = want;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &l) != 0 {
+            eprintln!(
+                "holder: cannot raise the open file limit to {want}: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// Create `dir` (and parents), mode 0700.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
