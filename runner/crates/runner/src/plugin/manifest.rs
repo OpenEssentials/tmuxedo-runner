@@ -26,6 +26,7 @@ pub const CAPABILITIES: &[&str] = &[
     "prompt.keystroke",
     "usage.report",
     "events.receive",
+    "telemetry.env",
     "live.capture",
     "live.input",
     "live.devices",
@@ -185,6 +186,11 @@ pub struct Manifest {
     /// much of a plan's limits is used. Absent = no gauge.
     #[serde(default)]
     pub usage: Option<UsageSection>,
+    /// The env that turns this CLI's OpenTelemetry export on (`telemetryEnv`,
+    /// docs/design/setup-profiles.md §10). Needs `telemetry.env`, so a runner
+    /// from before this table refuses the plugin instead of ignoring it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetrySection>,
     /// Plugin widgets (`[[widget]]`, `widget.v1`, docs/design/widgets.md §7):
     /// declarative dashboards drawn by `tmuxedo widget <plugin>:<name>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -194,6 +200,9 @@ pub struct Manifest {
 pub use super::manifest_events::{min_gap, EventRouter, EVENTS_CAPABILITY, EVENTS_PER_SECOND, SUBSCRIBABLE_EVENTS};
 pub use super::manifest_live::{
     LiveSection, LIVE_CAPABILITIES, LIVE_CAPTURE, LIVE_DEVICES, LIVE_DEVICE_KINDS, LIVE_INPUT, LIVE_KINDS, PLUGIN_KINDS,
+};
+pub use super::manifest_telemetry::{
+    TelemetrySection, TELEMETRY_CAPABILITY, TELEMETRY_OPTIONS, TELEMETRY_PLACEHOLDERS,
 };
 pub use super::manifest_usage::{
     UsageContextMap, UsageOtlp, UsageSection, UsageSource, UsageWindowMap, USAGE_CAPABILITY, USAGE_SOURCE_KINDS,
@@ -1407,6 +1416,7 @@ impl Manifest {
         self.lint_needs(&mut e);
         self.lint_multi_agent(&mut e);
         self.lint_usage(&mut e);
+        self.lint_telemetry(&mut e);
         self.lint_widgets(&mut e);
         self.lint_events(&mut e);
         e

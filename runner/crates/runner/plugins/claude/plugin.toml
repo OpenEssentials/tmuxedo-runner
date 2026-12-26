@@ -8,7 +8,7 @@ version = "1.0.0"
 contract = ">=1.0, <2"
 publisher = "tmuxedo"
 description = "Anthropic's Claude Code CLI: hooks for status and permission prompts, login health, resume."
-capabilities = ["launch.wrap", "hooks.receive", "prompt.hold", "auth.probe_file", "screen.read", "generate.files", "ui.surfaces", "prompt.keystroke", "usage.report"]
+capabilities = ["launch.wrap", "hooks.receive", "prompt.hold", "auth.probe_file", "screen.read", "generate.files", "ui.surfaces", "prompt.keystroke", "usage.report", "telemetry.env"]
 
 [agent]
 labels = ["claude"]                      # §4 row 1 (process detection: tmuxedo-detect)
@@ -275,3 +275,34 @@ OTEL_EXPORTER_OTLP_METRICS_ENDPOINT = "{otlp.endpoint}"
 OTEL_EXPORTER_OTLP_HEADERS = "Authorization=Bearer {otlp.token}"
 OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE = "delta"
 OTEL_METRIC_EXPORT_INTERVAL = "10000"
+
+# The env that turns Claude Code's OpenTelemetry export on toward the runner's
+# token-less relay while a setup profile has a `telemetry` block
+# (docs/design/setup-profiles.md §10). Names from
+# code.claude.com/docs/en/monitoring-usage. The base endpoint gets
+# /v1/<signal> from the exporter; the relay forwards the body as it is.
+[telemetry.env]
+CLAUDE_CODE_ENABLE_TELEMETRY = "1"
+OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf"
+OTEL_EXPORTER_OTLP_ENDPOINT = "{relay.endpoint}"
+OTEL_RESOURCE_ATTRIBUTES = "{telemetry.resource}"
+
+[telemetry.signals.metrics]
+OTEL_METRICS_EXPORTER = "otlp"
+
+[telemetry.signals.logs]
+OTEL_LOGS_EXPORTER = "otlp"
+
+# Traces are beta and need their own switch as well as the exporter.
+[telemetry.signals.traces]
+CLAUDE_CODE_ENHANCED_TELEMETRY_BETA = "1"
+OTEL_TRACES_EXPORTER = "otlp"
+
+# Assistant responses follow the prompt switch when unset: the profile's
+# option is prompts only.
+[telemetry.options.logPrompts]
+OTEL_LOG_USER_PROMPTS = "1"
+OTEL_LOG_ASSISTANT_RESPONSES = "0"
+
+[telemetry.options.logToolDetails]
+OTEL_LOG_TOOL_DETAILS = "1"

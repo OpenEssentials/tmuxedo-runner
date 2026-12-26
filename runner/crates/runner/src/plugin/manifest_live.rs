@@ -62,6 +62,9 @@ impl Manifest {
         if !self.has(LIVE_CAPTURE) {
             e.push("a live source needs capability live.capture".into());
         }
+        if self.telemetry.is_some() {
+            e.push("a live source has no [telemetry]".into());
+        }
         if self.has(LIVE_DEVICES) && !l.kinds.iter().any(|k| LIVE_DEVICE_KINDS.contains(&k.as_str())) {
             e.push(format!(
                 "capability live.devices needs a device kind in live.kinds ({LIVE_DEVICE_KINDS:?})"

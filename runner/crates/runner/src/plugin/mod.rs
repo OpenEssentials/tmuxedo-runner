@@ -22,6 +22,7 @@ pub mod events;
 pub mod manifest;
 mod manifest_events;
 mod manifest_live;
+mod manifest_telemetry;
 mod manifest_usage;
 mod manifest_widget;
 pub mod sign;

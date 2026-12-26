@@ -261,6 +261,10 @@ pub const CAPABILITIES: &[Capability] = &[
         skill: Teach::NotForAgents("the agent CLI's own usage numbers are read for the person's gauge"),
     },
     Capability {
+        id: "plugin:telemetry.env",
+        skill: Teach::NotForAgents("the runner sets the CLI's telemetry env; nothing for the agent to do"),
+    },
+    Capability {
         id: "plugin:prompt.hold",
         skill: Teach::Section("needs-you"),
     },

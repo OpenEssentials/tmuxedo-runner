@@ -93,7 +93,7 @@ pub struct UsageOtlp {
 /// The placeholders an `otlp.env` value may hold.
 pub const OTLP_PLACEHOLDERS: &[&str] = &["{otlp.endpoint}", "{otlp.token}"];
 
-fn env_name_ok(k: &str) -> bool {
+pub(super) fn env_name_ok(k: &str) -> bool {
     !k.is_empty()
         && k.len() <= 64
         && k.bytes()
