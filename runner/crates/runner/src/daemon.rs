@@ -1474,6 +1474,8 @@ impl Daemon {
                 .unwrap_or(crate::launch_config::DEFAULT_WORK_DIR)
         );
         self.launch = next;
+        // The terminal's env may now name telemetry of the person's own, or no longer.
+        self.telemetry_env_sync(self.plugins.telemetry().cloned());
         if std::mem::take(&mut self.secrets_relaunch_pending) {
             self.secrets_patch_launch();
         }
@@ -4167,8 +4169,7 @@ impl Daemon {
         crate::plugin_wire::save_usage_wishes(&self.opts.state_dir, &self.wire.usage_wanted);
         log!("ai usage: {:?}", self.wire.usage_wanted);
         // Whether the person has telemetry of their own can change too (their settings file).
-        self.plugins.otlp_theirs =
-            crate::usage::otlp_daemon::theirs(&self.plugins, &self.launch.effective_shell().env, &self.opts.home);
+        self.telemetry_env_sync(self.plugins.telemetry().cloned());
         if self.shim_dir.is_some() {
             if let Err(e) = self.plugins.write_settings(&self.opts.state_dir) {
                 log!("config: usage settings: {e}");

@@ -8,6 +8,7 @@ use super::relay::{self, Spec, Stats, TOKEN_UNAVAILABLE};
 use crate::api::ApiErr;
 use crate::daemon::Daemon;
 use crate::log;
+use crate::plugin::TelemetryLaunch;
 use crate::secrets::delivery::{Purpose, Values};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -44,9 +45,11 @@ impl Daemon {
             if let Some(r) = &self.otlp_relay {
                 r.set_off();
             }
+            self.telemetry_env_sync(None);
             return None;
         };
         let Some(r) = self.otlp_relay.clone() else {
+            self.telemetry_env_sync(None);
             return Some(Step::new(ENTRY, StepResult::Skipped).because(
                 "the local OTLP receiver is off on this machine (TMUXEDO_OTLP=0, or hooks are not injected)",
             ));
@@ -56,9 +59,18 @@ impl Daemon {
             Err(e) => {
                 self.telemetry.spec = None;
                 r.set_off();
+                self.telemetry_env_sync(None);
                 return Some(Step::new(ENTRY, StepResult::Failed).because(e));
             }
         };
+        // The agents' env is on with the block, whether or not the header
+        // secrets are in yet (the relay drops until they are).
+        let launch = self
+            .plugins
+            .otlp
+            .as_ref()
+            .map(|o| agent_launch(t, &spec, &o.endpoint, &self.delivery.machine));
+        self.telemetry_env_sync(launch);
         let changed = self.telemetry.spec.as_ref() != Some(&spec);
         let versions: Vec<u64> = spec
             .secrets()
@@ -85,6 +97,36 @@ impl Daemon {
             ENTRY,
             if changed { StepResult::Changed } else { StepResult::Ok },
         ))
+    }
+
+    /// The one place the agents' telemetry env reaches their launch files: on
+    /// a change of the profile's telemetry, or of whose telemetry is their own.
+    /// An agent already running keeps its env; a chat gets it at its next start.
+    pub(crate) fn telemetry_env_sync(&mut self, t: Option<TelemetryLaunch>) {
+        let theirs =
+            crate::usage::otlp_daemon::theirs(&self.plugins, &self.launch.effective_shell().env, &self.opts.home);
+        let moved = theirs != self.plugins.otlp_theirs;
+        let had = self.plugins.telemetry().is_some();
+        self.plugins.otlp_theirs = theirs;
+        let changed = self.plugins.set_telemetry(t);
+        let has = self.plugins.telemetry().is_some();
+        if !(changed || (has && moved)) {
+            return;
+        }
+        if had != has {
+            log!("telemetry: agent env {}", if has { "on" } else { "off" });
+        }
+        if self.shim_dir.is_none() {
+            return;
+        }
+        if let Err(e) = self.plugins.write_shims(&self.opts.state_dir, &self.launch.claude_args) {
+            log!("telemetry: shims: {e}");
+        }
+        if let Err(e) = self.plugins.write_settings(&self.opts.state_dir) {
+            log!("telemetry: settings: {e}");
+        }
+        // Rewritten files lose the guard's hook and the agent-env line.
+        self.secrets_patch_launch();
     }
 
     /// Fetch the header secrets (or switch on straight away when there are none).
@@ -207,5 +249,36 @@ impl Daemon {
             self.send_msg(tokio_tungstenite::tungstenite::Message::Text(f.to_string().into()))
                 .await;
         }
+    }
+}
+
+/// What the agents get from the profile's `telemetry` block `t` (checked as
+/// `spec`): the base URL of the local receiver at `receiver`, the signals, the
+/// options set to true, and the resource attributes plus `tmuxedo.machine.id`.
+pub(crate) fn agent_launch(t: &Value, spec: &Spec, receiver: &str, machine: &str) -> TelemetryLaunch {
+    let start = receiver.find("://").map_or(0, |i| i + 3);
+    let end = receiver[start..].find('/').map_or(receiver.len(), |j| start + j);
+    let options = t["options"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| v.as_bool() == Some(true))
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut resource: std::collections::BTreeMap<String, String> = t["resource"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect();
+    // Unknown until the first welcome: the profile frame after it sets it.
+    if !machine.is_empty() {
+        resource.insert("tmuxedo.machine.id".into(), machine.to_string());
+    }
+    TelemetryLaunch {
+        endpoint: receiver[..end].to_string(),
+        signals: spec.signals.clone(),
+        options,
+        resource,
     }
 }

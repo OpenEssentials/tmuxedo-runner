@@ -81,6 +81,8 @@ if log_dir:
     # What a chat's own env (plan chat-start-env) reached: null when unset.
     with open(os.path.join(log_dir, "env.log"), "a") as f:
         names = ["X_PROBE", "CLAUDE_CODE_OAUTH_TOKEN", "TMUXEDO_CHAT_ID"]
+        # A setup profile's telemetry env (setup-profiles telemetry-env-inject).
+        names += ["CLAUDE_CODE_ENABLE_TELEMETRY", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_LOGS_EXPORTER"]
         f.write(json.dumps({k: os.environ.get(k) for k in names}) + "\n")
 
 

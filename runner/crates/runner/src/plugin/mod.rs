@@ -23,6 +23,7 @@ pub mod manifest;
 mod manifest_events;
 mod manifest_live;
 mod manifest_telemetry;
+pub use manifest_telemetry::TelemetryLaunch;
 mod manifest_usage;
 mod manifest_widget;
 pub mod sign;
@@ -320,14 +321,23 @@ pub trait AgentPlugin: Send + Sync {
 
     /// The whole generated settings document: [`AgentPlugin::hook_settings`],
     /// plus the status line when `usage` is on.
-    fn settings_doc(&self, hook_exe: &Path, usage: bool, otlp: Option<&crate::usage::otlp::Target>) -> Option<Value> {
+    fn settings_doc(
+        &self,
+        hook_exe: &Path,
+        usage: bool,
+        otlp: Option<&crate::usage::otlp::Target>,
+        telemetry: Option<&BTreeMap<String, String>>,
+    ) -> Option<Value> {
         let mut out = self.hook_settings(hook_exe)?;
         if usage {
             if let Some(line) = self.status_line(hook_exe) {
                 out["statusLine"] = line;
             }
         }
-        if let Some(env) = otlp.and_then(|t| self.otlp_env(t)) {
+        if let Some(mut env) = otlp.and_then(|t| self.otlp_env(t)) {
+            if let Some(t) = telemetry {
+                yield_to_telemetry(&mut env, t);
+            }
             out["env"] = Value::Object(env);
         }
         Some(out)
@@ -460,6 +470,7 @@ pub trait AgentPlugin: Send + Sync {
                 set: None,
                 usage: false,
                 otlp: None,
+                telemetry: None,
             },
             None,
         )
@@ -561,7 +572,12 @@ pub trait AgentPlugin: Send + Sync {
             v: tmuxedo_shim::VERSION,
             bin: name.unwrap_or(&l.shim).to_string(),
             opener: None,
-            env: l.env.clone(),
+            env: l
+                .env
+                .iter()
+                .chain(e.telemetry.iter().flatten())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             passthrough: l.passthrough.clone(),
             target_contains: l.target_contains.clone(),
             files: l.files.as_ref().map(|f| tmuxedo_shim::Files {
@@ -604,6 +620,25 @@ pub trait AgentPlugin: Send + Sync {
         let mut env = String::new();
         for (k, v) in &l.env {
             env.push_str(&format!("{k}={}; export {k}\n", sh_quote(v)));
+        }
+        if let Some(t) = &e.telemetry {
+            let exports: String = t
+                .iter()
+                .map(|(k, v)| format!("{k}={}; export {k}\n", sh_quote(v)))
+                .collect();
+            // Telemetry the person exports in their own rc file, which the
+            // runner cannot see, wins too.
+            let own: String = m
+                .usage
+                .as_ref()
+                .and_then(|u| u.source("otlp")?.otlp.as_ref())
+                .map(|o| o.own_env.iter().map(|k| format!("${{{k}-}}")).collect())
+                .unwrap_or_default();
+            if own.is_empty() {
+                env.push_str(&exports);
+            } else {
+                env.push_str(&format!("if [ -z \"{own}\" ]; then\n{exports}fi\n"));
+            }
         }
         let mut guard = String::new();
         if !l.passthrough.is_empty() {
@@ -846,6 +881,18 @@ pub struct ShimEnv<'a> {
     /// person has no telemetry of their own (crate::usage::otlp): the
     /// generated settings' `env` points the agent's metrics at it.
     pub otlp: Option<&'a crate::usage::otlp::Target>,
+    /// The plugin's `[telemetry]` env while a setup profile has telemetry
+    /// ([`Host::telemetry_env_for`]): the shim sets it itself, so the holder's
+    /// `CLAUDE_CODE_*` scrub never sees it.
+    pub telemetry: Option<BTreeMap<String, String>>,
+}
+
+/// The usage receiver's settings `env` without the values telemetry says
+/// otherwise: a CLI applies its settings' `env` over its own environment, so
+/// `OTEL_LOGS_EXPORTER=none` there would turn the profile's logs off. Names
+/// both set alike stay, so metering never depends on the telemetry env.
+fn yield_to_telemetry(env: &mut serde_json::Map<String, Value>, telemetry: &BTreeMap<String, String>) {
+    env.retain(|k, v| telemetry.get(k).is_none_or(|t| v.as_str() == Some(t)));
 }
 
 /// A TOML basic string.
@@ -1048,6 +1095,8 @@ pub struct Host {
     pub otlp: Option<crate::usage::otlp::Target>,
     /// Plugins whose person sends the agent's telemetry somewhere of their own.
     pub otlp_theirs: std::collections::BTreeSet<String>,
+    /// The setup profile's telemetry, while it has some (crate::usage::relay_daemon).
+    telemetry: Option<TelemetryLaunch>,
     state_path: Option<PathBuf>,
     log: VecDeque<LogEntry>,
     next_log: u64,
@@ -1077,6 +1126,7 @@ impl Host {
             set_lines: Default::default(),
             usage_on: Default::default(),
             otlp: None,
+            telemetry: None,
             otlp_theirs: Default::default(),
             state_path: None,
             log: VecDeque::new(),
@@ -1288,6 +1338,7 @@ impl Host {
                     set: self.set_lines.get(p.id()).map(String::as_str),
                     usage: self.usage_enabled(p.id()),
                     otlp: self.otlp_for(p.id()),
+                    telemetry: self.telemetry_env_for(p.id()),
                 },
             )?;
         }
@@ -1314,6 +1365,7 @@ impl Host {
                 set: self.set_lines.get(p.id()).map(String::as_str),
                 usage: self.usage_enabled(p.id()),
                 otlp: self.otlp_for(p.id()),
+                telemetry: self.telemetry_env_for(p.id()),
             };
             // Directory builders carry the skill (Cursor's rule): refresh them.
             if self.hook_exe.is_some() {
@@ -1382,7 +1434,35 @@ impl Host {
     /// The `env` for a chat's settings (crate::chat), as for the panes.
     pub fn otlp_env_for(&self, id: &str) -> Option<serde_json::Map<String, Value>> {
         let t = self.otlp_for(id)?;
-        self.get(id)?.otlp_env(t)
+        let mut env = self.get(id)?.otlp_env(t)?;
+        if let Some(t) = self.telemetry_env_for(id) {
+            yield_to_telemetry(&mut env, &t);
+        }
+        Some(env)
+    }
+
+    /// The `[telemetry]` env an agent of `id` gets: only while the setup
+    /// profile has telemetry, and never when the person sends the agent's
+    /// telemetry somewhere of their own.
+    pub fn telemetry_env_for(&self, id: &str) -> Option<BTreeMap<String, String>> {
+        let t = self.telemetry.as_ref()?;
+        if self.otlp_theirs.contains(id) {
+            return None;
+        }
+        let env = self.get(id)?.manifest().telemetry.as_ref()?.launch_env(t);
+        (!env.is_empty()).then_some(env)
+    }
+
+    /// The profile's telemetry; true when it changed. Shims and settings
+    /// follow on the next [`Host::write_shims`] and [`Host::write_settings`].
+    pub fn set_telemetry(&mut self, t: Option<TelemetryLaunch>) -> bool {
+        let changed = self.telemetry != t;
+        self.telemetry = t;
+        changed
+    }
+
+    pub fn telemetry(&self) -> Option<&TelemetryLaunch> {
+        self.telemetry.as_ref()
     }
 
     /// Rewrite the generated settings files (AI usage went on or off). An
@@ -1400,6 +1480,7 @@ impl Host {
                     set: self.set_lines.get(p.id()).map(String::as_str),
                     usage: self.usage_enabled(p.id()),
                     otlp: self.otlp_for(p.id()),
+                    telemetry: self.telemetry_env_for(p.id()),
                 },
             )?;
         }
@@ -1561,6 +1642,7 @@ pub fn install_plugin(
             set: None,
             usage: false,
             otlp: None,
+            telemetry: None,
         },
     )
 }
@@ -1579,7 +1661,7 @@ pub fn install_plugin_env(plugin: &dyn AgentPlugin, dir: &Path, e: &ShimEnv) -> 
 /// line as [`ShimEnv::usage`] says.
 pub fn write_settings(plugin: &dyn AgentPlugin, e: &ShimEnv) -> std::io::Result<()> {
     let Some(hook_exe) = e.hook_exe else { return Ok(()) };
-    let Some(settings) = plugin.settings_doc(hook_exe, e.usage, e.otlp) else {
+    let Some(settings) = plugin.settings_doc(hook_exe, e.usage, e.otlp, e.telemetry.as_ref()) else {
         return Ok(());
     };
     for (name, g) in &plugin.manifest().generate {
@@ -1629,6 +1711,7 @@ pub fn write_shim(plugin: &dyn AgentPlugin, dir: &Path, args: &[String], skill: 
             set: None,
             usage: false,
             otlp: None,
+            telemetry: None,
         },
     )
 }
@@ -2144,6 +2227,7 @@ mod tests {
                     set: None,
                     usage: false,
                     otlp: None,
+                    telemetry: None,
                 },
                 None,
             )
@@ -2174,6 +2258,7 @@ mod tests {
             set,
             usage: false,
             otlp: None,
+            telemetry: None,
         };
         let spec = claude.shim_spec_for(&env(None), None).unwrap();
         assert_eq!(spec.bin, "claude");

@@ -550,7 +550,14 @@ impl Daemon {
     }
 
     /// The environment a chat child gets on top of the holder's own.
-    fn chat_env(&self, sid: &str, plugin: &dyn AgentPlugin) -> std::collections::BTreeMap<String, String> {
+    /// The setup profile's telemetry env is set after the scrub: the runner sets
+    /// it, and [`Daemon::chat_keep_env`] carries it past the holder's.
+    fn chat_env(
+        &self,
+        sid: &str,
+        plugin: &dyn AgentPlugin,
+        own: Option<&tmuxedo_protocol::chat::ChatEnv>,
+    ) -> std::collections::BTreeMap<String, String> {
         let sock = self.opts.runner_socket.to_string_lossy().into_owned();
         let mut env = std::collections::BTreeMap::new();
         env.insert("TMUXEDO_CHAT_ID".to_string(), sid.to_string());
@@ -564,7 +571,44 @@ impl Daemon {
             env.entry("PATH".to_string()).or_insert(p);
         }
         env.retain(|k, _| !plugin.scrubs(k));
+        env.extend(self.chat_telemetry_env(plugin, own));
         env
+    }
+
+    /// The telemetry env of a chat of `plugin`: none on a holder that would
+    /// drop part of it, and none when the chat's own env names a collector or
+    /// switch of its own.
+    fn chat_telemetry_env(
+        &self,
+        plugin: &dyn AgentPlugin,
+        own: Option<&tmuxedo_protocol::chat::ChatEnv>,
+    ) -> std::collections::BTreeMap<String, String> {
+        let theirs = plugin
+            .manifest()
+            .usage
+            .as_ref()
+            .and_then(|u| u.source("otlp")?.otlp.as_ref())
+            .is_some_and(|o| {
+                own.iter()
+                    .flat_map(|e| e.iter())
+                    .any(|(k, _)| o.own_env.iter().any(|n| n == k))
+            });
+        if theirs || !self.chat_env_supported() {
+            return Default::default();
+        }
+        self.plugins.telemetry_env_for(plugin.id()).unwrap_or_default()
+    }
+
+    /// The names a chat child's holder must not scrub: the caller's own and the
+    /// runner's telemetry env (`CLAUDE_CODE_ENABLE_TELEMETRY`).
+    fn chat_keep_env(&self, plugin: &dyn AgentPlugin, own: Option<&tmuxedo_protocol::chat::ChatEnv>) -> Vec<String> {
+        let mut keep: std::collections::BTreeSet<String> = self
+            .chat_telemetry_env(plugin, own)
+            .into_keys()
+            .filter(|k| plugin.scrubs(k))
+            .collect();
+        keep.extend(own.iter().flat_map(|o| o.names()).map(str::to_owned));
+        keep.into_iter().collect()
     }
 
     /// Does this runner set a chat's own env on its process? Its holder must keep the
@@ -818,7 +862,7 @@ impl Daemon {
         } else {
             resume
         };
-        let mut env = self.chat_env(sid, plugin.as_ref());
+        let mut env = self.chat_env(sid, plugin.as_ref(), self.chats.sessions[sid].own_env.as_ref());
         // Its caller's env, on top of the machine user's (plan chat-start-env). A chat that had
         // one and lost it (the runner restarted) never starts on the machine's own login instead.
         let own = {
@@ -1013,11 +1057,9 @@ impl Daemon {
             cwd: Some(cwd.clone()),
             env,
             // The holder scrubs CLAUDE_CODE_* from what a child inherits; the caller's own
-            // names (CLAUDE_CODE_OAUTH_TOKEN) are kept (chat_env_supported checked it can).
-            keep_env: own
-                .as_ref()
-                .map(|o| o.names().into_iter().map(str::to_owned).collect())
-                .unwrap_or_default(),
+            // names (CLAUDE_CODE_OAUTH_TOKEN) are kept (chat_env_supported checked it can),
+            // and so is the runner's telemetry env.
+            keep_env: self.chat_keep_env(plugin.as_ref(), own.as_ref()),
             cols: 80,
             rows: 24,
         };
@@ -2468,7 +2510,7 @@ impl Daemon {
         }
         // Refuse before anything is created: the login kind and the binary.
         let sid = new_session_id();
-        let mut env = self.chat_env(&sid, plugin.as_ref());
+        let mut env = self.chat_env(&sid, plugin.as_ref(), own_env.as_ref());
         if let Some(o) = &own_env {
             overlay_own_env(&mut env, o);
         }
@@ -3242,7 +3284,7 @@ impl Daemon {
             }
             None => {
                 // Adopt the pane's session as a new chat (login checked at its first start).
-                let env = self.chat_env("x", plugin.as_ref());
+                let env = self.chat_env("x", plugin.as_ref(), None);
                 let login = self.chat_login(plugin.as_ref(), &env);
                 self.chat_login_allowed(plugin.as_ref(), &login)?;
                 let sid = new_session_id();
@@ -3632,7 +3674,7 @@ impl Daemon {
             return Some(tmuxedo_protocol::frames::AgentChat { id: Some(id) });
         }
         self.chat_agent_ok(plugin.as_ref()).ok()?;
-        let env = self.chat_env("x", plugin.as_ref());
+        let env = self.chat_env("x", plugin.as_ref(), None);
         let login = self.chat_login(plugin.as_ref(), &env);
         self.chat_login_allowed(plugin.as_ref(), &login).ok()?;
         Some(tmuxedo_protocol::frames::AgentChat { id: None })

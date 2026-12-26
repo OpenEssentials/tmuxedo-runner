@@ -287,3 +287,116 @@ async fn token_less_exports_are_forwarded_with_the_stored_headers_proof_otlp_rel
     assert!(!ok.contains("s3cret") && !tokened.contains("s3cret"));
     relay.stop();
 }
+
+// ── the agents' env (item telemetry-env-inject) ─────────────────────────────
+use crate::plugin::AgentPlugin;
+
+#[test]
+fn agent_launch_reads_the_profile_block_proof_setup_profiles_telemetry_env_inject() {
+    // proof:setup-profiles/telemetry-env-inject
+    let t = serde_json::json!({
+        "endpoint": "https://otlp.example.invalid",
+        "signals": ["metrics", "logs"],
+        "resource": { "deployment.environment": "prod", "team": "a,b=c d" },
+        "options": { "logPrompts": true, "logToolDetails": false },
+    });
+    let spec = parse(&t).unwrap();
+    let at = "http://127.0.0.1:4318/v1/metrics";
+    let l = super::super::relay_daemon::agent_launch(&t, &spec, at, "m-1");
+    assert_eq!(l.endpoint, "http://127.0.0.1:4318");
+    let claude = crate::plugin::claude();
+    let env = claude.manifest().telemetry.as_ref().unwrap().launch_env(&l);
+    assert_eq!(env["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
+    assert_eq!(env["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://127.0.0.1:4318");
+    assert_eq!(env["OTEL_METRICS_EXPORTER"], "otlp");
+    assert_eq!(env["OTEL_LOGS_EXPORTER"], "otlp");
+    assert_eq!(env["OTEL_LOG_USER_PROMPTS"], "1");
+    assert!(!env.contains_key("OTEL_TRACES_EXPORTER"));
+    assert!(!env.contains_key("OTEL_LOG_TOOL_DETAILS"));
+    assert_eq!(
+        env["OTEL_RESOURCE_ATTRIBUTES"],
+        "deployment.environment=prod,team=a%2Cb%3Dc%20d,tmuxedo.machine.id=m-1"
+    );
+    // Before the welcome there is no machine id, and nothing else: no empty list.
+    let mut bare = t.clone();
+    bare.as_object_mut().unwrap().remove("resource");
+    let l = super::super::relay_daemon::agent_launch(&bare, &spec, at, "");
+    let env = claude.manifest().telemetry.as_ref().unwrap().launch_env(&l);
+    assert!(!env.contains_key("OTEL_RESOURCE_ATTRIBUTES"));
+}
+
+/// The shim exports the env itself, yields to telemetry the person exports, and
+/// the usage settings stop turning logs off without losing what meters.
+#[cfg(unix)]
+#[test]
+fn claude_shim_and_settings_carry_the_telemetry_env_proof_setup_profiles_telemetry_env_inject() {
+    // proof:setup-profiles/telemetry-env-inject
+    use crate::platform::set_mode;
+    let d = tempfile::tempdir().unwrap();
+    let exe = std::path::Path::new("/opt/t/runner");
+    let mut host = crate::plugin::Host::builtin();
+    host.hook_exe = Some(exe.into());
+    host.otlp = Some(crate::usage::otlp::Target {
+        endpoint: "http://127.0.0.1:4318/v1/metrics".into(),
+        token: "tok".into(),
+    });
+    host.set_usage("claude", true);
+    let shim_dir = host.install(d.path(), exe, &[]).unwrap();
+    let shim = shim_dir.join("claude");
+    let before = std::fs::read_to_string(&shim).unwrap();
+    let real = d.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(
+        real.join("claude"),
+        "#!/bin/sh\necho \"${CLAUDE_CODE_ENABLE_TELEMETRY-no} ${OTEL_EXPORTER_OTLP_ENDPOINT-no}\"\n",
+    )
+    .unwrap();
+    set_mode(real.join("claude"), 0o755).unwrap();
+    let run = |own: &[(&str, &str)]| {
+        let out = std::process::Command::new(&shim)
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:{}:/usr/bin:/bin", shim_dir.display(), real.display()),
+            )
+            .envs(own.iter().copied())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let settings = |host: &crate::plugin::Host| -> serde_json::Value {
+        let p = host.get("claude").unwrap();
+        let gen = crate::plugin::gen_paths(p.as_ref(), d.path());
+        serde_json::from_slice(&std::fs::read(&gen["hook-settings"]).unwrap()).unwrap()
+    };
+    assert_eq!(settings(&host)["env"]["OTEL_LOGS_EXPORTER"], "none");
+    assert_eq!(run(&[]), "no no");
+
+    let launch = crate::plugin::TelemetryLaunch {
+        endpoint: "http://127.0.0.1:4318".into(),
+        signals: ["metrics".to_string(), "logs".to_string()].into(),
+        ..Default::default()
+    };
+    assert!(host.set_telemetry(Some(launch.clone())));
+    assert!(!host.set_telemetry(Some(launch)), "unchanged");
+    host.write_shims(d.path(), &[]).unwrap();
+    host.write_settings(d.path()).unwrap();
+    assert_eq!(run(&[]), "1 http://127.0.0.1:4318");
+    // Exported in the person's rc file, where the runner cannot see it.
+    assert_eq!(run(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://mine")]), "no http://mine");
+
+    let s = settings(&host);
+    assert!(s["env"].get("OTEL_LOGS_EXPORTER").is_none(), "{s}");
+    assert_eq!(s["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"], "1", "metering stays on");
+    assert_eq!(s["env"]["OTEL_EXPORTER_OTLP_HEADERS"], "Authorization=Bearer tok");
+    assert!(host.otlp_env_for("claude").unwrap().get("OTEL_LOGS_EXPORTER").is_none());
+    // A plugin without [telemetry] gets nothing; nor does the person's own telemetry.
+    assert!(host.telemetry_env_for("codex").is_none());
+    host.otlp_theirs.insert("claude".into());
+    assert!(host.telemetry_env_for("claude").is_none());
+    host.otlp_theirs.clear();
+    // Off: the shim is the one before.
+    assert!(host.set_telemetry(None));
+    host.write_shims(d.path(), &[]).unwrap();
+    assert_eq!(std::fs::read_to_string(&shim).unwrap(), before);
+}

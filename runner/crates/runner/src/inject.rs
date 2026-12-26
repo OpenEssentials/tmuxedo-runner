@@ -51,7 +51,7 @@ pub fn settings_json(hook_exe: &Path) -> Value {
 /// Claude's generated `--settings` document; `usage` adds the status line.
 pub fn settings_json_with(hook_exe: &Path, usage: bool) -> Value {
     plugin::claude()
-        .settings_doc(hook_exe, usage, None)
+        .settings_doc(hook_exe, usage, None, None)
         .expect("the claude manifest generates hook settings")
 }
 

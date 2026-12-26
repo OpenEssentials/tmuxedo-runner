@@ -2,13 +2,14 @@
 //! `telemetryEnv`): the env that turns the agent CLI's OpenTelemetry export
 //! on and points it at the runner's token-less relay. The names are the CLI's
 //! own, so the runner never hard-codes them; it only fills the placeholders.
-//! Declared and linted here; nothing sets it yet.
+//! [`TelemetrySection::launch_env`] is what the shims and chats set while a
+//! setup profile has telemetry (crate::usage::relay_daemon).
 
 use super::manifest::Manifest;
 use super::manifest_usage::env_name_ok;
 use crate::usage::relay::SIGNALS;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A plugin with `[telemetry]` declares this, so a runner that does not know
 /// the table refuses it (`unknown capability`) instead of ignoring it.
@@ -30,6 +31,56 @@ pub struct TelemetrySection {
     /// Profile option (`logPrompts`, …) → env set when the option is true.
     #[serde(default)]
     pub options: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// What a setup profile's `telemetry` block asks of the agents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelemetryLaunch {
+    /// The relay's base URL (the exporter adds `/v1/<signal>`).
+    pub endpoint: String,
+    pub signals: BTreeSet<String>,
+    /// The options set to true.
+    pub options: BTreeSet<String>,
+    /// OTLP resource attributes.
+    pub resource: BTreeMap<String, String>,
+}
+
+/// An `OTEL_RESOURCE_ATTRIBUTES` value: `%`, `,`, `=`, `;`, quotes, backslash,
+/// spaces and anything outside printable ASCII are percent-encoded.
+fn attr_value(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'%' | b',' | b'=' | b';' | b'"' | b'\\' => format!("%{b:02X}"),
+            0x21..=0x7e => char::from(b).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+impl TelemetrySection {
+    /// The agent env for `t`: `env`, then each asked-for signal's, then each
+    /// true option's, with the placeholders filled in. A value left empty (no
+    /// resource attributes) is not set.
+    pub fn launch_env(&self, t: &TelemetryLaunch) -> BTreeMap<String, String> {
+        let resource = t
+            .resource
+            .iter()
+            .map(|(k, v)| format!("{k}={}", attr_value(v)))
+            .collect::<Vec<_>>()
+            .join(",");
+        std::iter::once(&self.env)
+            .chain(t.signals.iter().filter_map(|s| self.signals.get(s)))
+            .chain(t.options.iter().filter_map(|o| self.options.get(o)))
+            .flatten()
+            .map(|(k, v)| {
+                let v = v
+                    .replace("{relay.endpoint}", &t.endpoint)
+                    .replace("{telemetry.resource}", &resource);
+                (k.clone(), v)
+            })
+            .filter(|(_, v)| !v.is_empty())
+            .collect()
+    }
 }
 
 fn check_env(w: &str, m: &BTreeMap<String, String>, e: &mut Vec<String>) {

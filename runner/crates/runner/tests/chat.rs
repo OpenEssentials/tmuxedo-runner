@@ -4308,3 +4308,88 @@ async fn an_isolated_agent_task_runs_its_agent_through_the_owners_wrapper() {
     assert_eq!(task_wait(&t.h, "i2").await["status"], "done");
     assert!(!Path::new(&work).join(".wrapped").exists());
 }
+
+/// setup-profiles telemetry-env-inject: a profile with `telemetry` puts the
+/// Claude plugin's `[telemetry]` env into the launch shim and a new chat's
+/// process (past the holder's `CLAUDE_CODE_*` scrub); a chat whose own env
+/// names a collector gets none; without the block it is all gone again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn telemetry_env_reaches_shims_and_chats_proof_setup_profiles_telemetry_env_inject() {
+    // proof:setup-profiles/telemetry-env-inject
+    // The runner here is this process: telemetry this session exports would be "the person's own".
+    for k in [
+        "CLAUDE_CODE_ENABLE_TELEMETRY",
+        "OTEL_METRICS_EXPORTER",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    ] {
+        std::env::remove_var(k);
+    }
+    let mut t = Chat::start(Setup {
+        api_key: true,
+        ..Default::default()
+    })
+    .await;
+    let shim = t.dir.path().join("state/shim/claude");
+    assert!(!std::fs::read_to_string(&shim).unwrap().contains("OTEL_"));
+    let profile = |hash: &str, telemetry: Value| {
+        json!({ "t": "profile", "v": 1, "hash": hash.repeat(64), "version": 1,
+                "doc": { "v": 1, "telemetry": telemetry } })
+    };
+    let block = json!({ "endpoint": "http://127.0.0.1:9", "signals": ["logs"] });
+    t.c.send(profile("a", block)).await;
+    let t_log = t.log_dir().join("env.log");
+    let wait_shim = |want: bool| {
+        let shim = shim.clone();
+        async move {
+            let until = Instant::now() + common::patience(S);
+            while std::fs::read_to_string(&shim)
+                .unwrap_or_default()
+                .contains("CLAUDE_CODE_ENABLE_TELEMETRY='1'")
+                != want
+            {
+                assert!(Instant::now() < until, "the shim never changed (telemetry {want})");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    wait_shim(true).await;
+    // The env the `n`th agent started with (written after its argv line, so wait for it).
+    let env_of = |n: usize| {
+        let log = t_log.clone();
+        async move {
+            let until = Instant::now() + common::patience(S);
+            loop {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                if let Some(v) = text.lines().nth(n).and_then(|l| serde_json::from_str::<Value>(l).ok()) {
+                    return v;
+                }
+                assert!(Instant::now() < until, "agent {n} never logged its env: {text}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    t.start_chat(json!({})).await;
+    let got = env_of(0).await;
+    assert_eq!(got["CLAUDE_CODE_ENABLE_TELEMETRY"], "1", "{got}");
+    assert_eq!(got["OTEL_LOGS_EXPORTER"], "otlp", "{got}");
+    let endpoint = got["OTEL_EXPORTER_OTLP_ENDPOINT"].as_str().unwrap();
+    assert!(
+        endpoint.starts_with("http://127.0.0.1:") && !endpoint.contains("/v1/"),
+        "{got}"
+    );
+
+    let own = json!({ "env": { "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:1" } });
+    t.start_chat(own).await;
+    let got = env_of(1).await;
+    assert_eq!(got["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://127.0.0.1:1", "{got}");
+    assert_eq!(got["CLAUDE_CODE_ENABLE_TELEMETRY"], Value::Null, "{got}");
+
+    t.c.send(profile("b", Value::Null)).await;
+    wait_shim(false).await;
+    t.start_chat(json!({})).await;
+    let got = env_of(2).await;
+    assert_eq!(got["CLAUDE_CODE_ENABLE_TELEMETRY"], Value::Null, "{got}");
+    assert_eq!(got["OTEL_EXPORTER_OTLP_ENDPOINT"], Value::Null, "{got}");
+}
