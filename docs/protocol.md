@@ -1727,4 +1727,8 @@ them to the runner, which turns the counters its plugin names into tokens and co
   `{forwarded, dropped, retried, queued, lastError?}` (sent again on the slow tick when they move). A `telemetry`
   field this runner does not know fails the step and names it (`telemetry.<field>: unknown field`). Without
   telemetry in the profile, a token-less request is `401`, as before.
+- **Agent env** (§10): a runner that also lists `telemetry-env` sets each plugin's `[telemetry]` env on its agents
+  while the profile has telemetry. It is dropped from the hello with `chat_env` on a holder that cannot keep a chat's
+  env. `GET /api/machines/{id}/setup` answers it as `agentTelemetry: true | false | null` (`null`: the runner never
+  sent features).
 

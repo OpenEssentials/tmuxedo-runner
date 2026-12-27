@@ -168,6 +168,10 @@ pub const CAPABILITIES: &[Capability] = &[
         ),
     },
     Capability {
+        id: "feature:telemetry-env",
+        skill: Teach::NotForAgents("the runner sets the agent's telemetry env itself; nothing for the agent to do"),
+    },
+    Capability {
         id: "feature:glance",
         skill: Teach::NotForAgents("dashboard thumbnails are drawn from the screen; nothing for the agent to do"),
     },

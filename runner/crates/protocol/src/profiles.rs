@@ -23,6 +23,11 @@ pub const FEATURE: &str = "profiles";
 /// Web and the agent-env side (items `telemetry`, `plugin-telemetry-env`)
 /// point agents at the relay only on a runner that says this.
 pub const FEATURE_OTLP_RELAY: &str = "otlp-relay";
+/// `hello.runner.features`: while the profile has `telemetry`, the runner also
+/// sets each plugin's `[telemetry]` env on its agents (§10). A runner with the
+/// relay alone forwards only what an agent already exports, so web says so.
+/// Dropped from the hello when the holder cannot keep a chat's env.
+pub const FEATURE_TELEMETRY_ENV: &str = "telemetry-env";
 /// The limits web enforces (`PROFILE_LIMITS`); a frame over them is cut here too.
 pub const MAX_ENV: usize = 128;
 pub const MAX_SCRIPTS: usize = 32;

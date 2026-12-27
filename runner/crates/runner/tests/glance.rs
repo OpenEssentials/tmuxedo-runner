@@ -58,6 +58,7 @@ async fn glances_follow_changes_at_most_hz() {
             "names",
             "profiles",
             "otlp-relay",
+            "telemetry-env",
             "chat",
             "chat_env",
             "chat_model",

@@ -626,6 +626,8 @@ pub const RUNNER_FEATURES: &[&str] = &[
     tmuxedo_protocol::profiles::FEATURE,
     // The token-less OTLP relay (§10): telemetry forwarded with the profile's headers.
     tmuxedo_protocol::profiles::FEATURE_OTLP_RELAY,
+    // The agents get the telemetry env that points them at it (plugin `[telemetry]`).
+    tmuxedo_protocol::profiles::FEATURE_TELEMETRY_ENV,
     tmuxedo_protocol::chat::FEATURE_CHAT,
     // A chat's own env (plan chat-start-env): dropped from the hello when the holder
     // cannot keep it (an older holder scrubs CLAUDE_CODE_* from a child's env).
@@ -761,10 +763,12 @@ pub async fn run(opts: RunOptions) -> Result<ExitReason, String> {
         .any(|f| f == tmuxedo_holder::wire::FEATURE_KEEP_ENV)
     {
         if let Some(f) = info.features.as_mut() {
-            f.retain(|x| x != tmuxedo_protocol::chat::FEATURE_CHAT_ENV);
+            f.retain(|x| {
+                x != tmuxedo_protocol::chat::FEATURE_CHAT_ENV && x != tmuxedo_protocol::profiles::FEATURE_TELEMETRY_ENV
+            });
         }
         log!(
-            "holder {} cannot keep a chat's own env: chat_env is off until it restarts",
+            "holder {} cannot keep a chat's own env: chat_env and telemetry-env are off until it restarts",
             holder.version
         );
     }

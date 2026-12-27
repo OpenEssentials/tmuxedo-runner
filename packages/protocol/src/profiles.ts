@@ -531,6 +531,17 @@ export type ProfileFrame = {
 
 export type ProfileStep = { entry: ProfileKey; result: ProfileStepResult; ms: number; error?: string };
 export type ProfileDrift = { entry: ProfileKey; detail: string };
+/** `hello.runner.features`: the runner sets the plugins' telemetry env on its agents (§10). */
+export const FEATURE_TELEMETRY_ENV = 'telemetry-env';
+
+/**
+ * Do a machine's agents get the profile's telemetry? From its runner's hello
+ * features; null when it never sent any, so nothing is known.
+ */
+export function agentTelemetry(features: readonly string[]): boolean | null {
+  return features.length ? features.includes(FEATURE_TELEMETRY_ENV) : null;
+}
+
 /** The runner's OTLP relay counters (§10), present while the profile has telemetry. */
 export type ProfileTelemetryStats = { forwarded: number; dropped: number; retried: number; queued: number; lastError?: string };
 /** runner → gw: how applying a hash went (`at`: ms since the epoch). */
