@@ -21,11 +21,15 @@
 //!
 //! These files are readable by every local user, so they carry no secret
 //! values: secret references and the deny list below never reach them.
+//!
+//! The hash of what the runner last wrote is kept in `applied.json`; a copy
+//! that no longer matches it was edited by hand ([`hand_edited`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tmuxedo_protocol::profiles::{EnvEntry, Profile, Step, StepResult};
 
 /// What a managed step says when the system path does not point at the runner's file.
@@ -247,12 +251,38 @@ pub fn ensure_placeholders(state_dir: &Path, linked: impl Fn(Cli) -> bool) {
     }
 }
 
+fn hash(content: &[u8]) -> String {
+    hex::encode(Sha256::digest(content))
+}
+
+/// The CLIs whose copy is no longer what the runner last wrote (`wrote`: CLI
+/// id to content hash): changed or removed by hand. A new profile alone is not
+/// an edit. The one answer for the drift check and the pass.
+pub fn hand_edited(state_dir: &Path, wrote: &BTreeMap<String, String>) -> Vec<Cli> {
+    Cli::ALL
+        .into_iter()
+        .filter(|&cli| {
+            wrote
+                .get(cli.id())
+                .is_some_and(|h| std::fs::read(target(state_dir, cli)).ok().map(|b| hash(&b)).as_ref() != Some(h))
+        })
+        .collect()
+}
+
 /// The reconcile pass's managed steps (`managed.claude`, `managed.codex`):
 /// `failed` when the write fails; `changed` / `ok` for a CLI the profile
 /// enforces something for, noting when the system path is not linked yet;
 /// `changed` once when that stops (the file is removed, or emptied while
-/// linked); nothing for a CLI that had and has nothing.
-pub fn apply(state_dir: &Path, p: &Profile, linked: impl Fn(Cli) -> bool) -> Vec<Step> {
+/// linked); nothing for a CLI that had and has nothing. Also returns the CLIs
+/// whose hand edit this pass overwrote, and records in `wrote` what it wrote.
+pub fn apply(
+    state_dir: &Path,
+    p: &Profile,
+    linked: impl Fn(Cli) -> bool,
+    wrote: &mut BTreeMap<String, String>,
+) -> (Vec<Step>, Vec<Cli>) {
+    let edited = hand_edited(state_dir, wrote);
+    let mut put_back = vec![];
     let mut steps = vec![];
     for cli in Cli::ALL {
         let real = doc_for(cli, p);
@@ -261,7 +291,16 @@ pub fn apply(state_dir: &Path, p: &Profile, linked: impl Fn(Cli) -> bool) -> Vec
         let before = std::fs::read(target(state_dir, cli)).ok();
         let had_real = before.as_deref().is_some_and(|b| b != placeholder(cli).as_bytes());
         let key = format!("managed.{}", cli.id());
-        let step = match write(state_dir, cli, content.as_deref()) {
+        let written = write(state_dir, cli, content.as_deref());
+        // A failed write keeps no record: the step says so, and the drift check does not retry it for ever.
+        match content.as_deref().filter(|_| written.is_ok()) {
+            Some(c) => wrote.insert(cli.id().into(), hash(c.as_bytes())),
+            None => wrote.remove(cli.id()),
+        };
+        if written.is_ok() && edited.contains(&cli) {
+            put_back.push(cli);
+        }
+        let step = match written {
             Err(e) => Step::new(key, StepResult::Failed).because(e),
             Ok(changed) if real.is_none() => {
                 if !(changed && had_real) {
@@ -280,7 +319,7 @@ pub fn apply(state_dir: &Path, p: &Profile, linked: impl Fn(Cli) -> bool) -> Vec
         };
         steps.push(step);
     }
-    steps
+    (steps, put_back)
 }
 
 /// `tmuxedo-runner managed install` (as root): link each system path to the
@@ -457,6 +496,8 @@ mod tests {
     fn apply_compares_before_it_writes_and_removes_when_unlocked() {
         let d = tempfile::tempdir().unwrap();
         let p = sample();
+        let mut wrote = BTreeMap::new();
+        let mut apply = |dir: &Path, p: &Profile, linked: fn(Cli) -> bool| super::apply(dir, p, linked, &mut wrote).0;
         let steps = apply(d.path(), &p, |_| false);
         assert_eq!(steps.len(), 2);
         assert!(steps.iter().all(|s| s.result == StepResult::Changed));
@@ -500,6 +541,23 @@ mod tests {
         ensure_placeholders(boot.path(), |c| c == Cli::Claude);
         assert!(target(boot.path(), Cli::Claude).exists());
         assert!(!target(boot.path(), Cli::Codex).exists());
+    }
+
+    #[test]
+    fn a_hand_edit_is_told_from_a_new_profile() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wrote = BTreeMap::new();
+        assert!(apply(d.path(), &sample(), |_| false, &mut wrote).1.is_empty());
+        // Another profile rewrites the files: not an edit.
+        let other = profile(json!({"v": 1, "env": {"A": {"value": "1"}}}), &["env.A"]);
+        assert!(hand_edited(d.path(), &wrote).is_empty());
+        assert!(apply(d.path(), &other, |_| false, &mut wrote).1.is_empty());
+        // Changed and removed by hand: both found, put back by the next pass.
+        std::fs::write(target(d.path(), Cli::Claude), "{}").unwrap();
+        std::fs::remove_file(target(d.path(), Cli::Codex)).unwrap();
+        assert_eq!(hand_edited(d.path(), &wrote), Cli::ALL);
+        assert_eq!(apply(d.path(), &other, |_| false, &mut wrote).1, Cli::ALL);
+        assert!(hand_edited(d.path(), &wrote).is_empty());
     }
 
     #[test]

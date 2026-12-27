@@ -12,7 +12,9 @@
 //!   non-zero exit is drift). Drift on a **locked** entry is put back at once
 //!   (a pass that repairs it). Anything else is reported as
 //!   `profile_status {state: "drift", drift: [...]}` with the last pass's
-//!   steps, until an admin repairs it or the machine matches again.
+//!   steps, until an admin repairs it or the machine matches again. A hand
+//!   edit of a managed file ([`crate::managed::hand_edited`]) is put back by a
+//!   pass and reported once, until the next drift check.
 //! - **`profile.apply {repair?}`** (web-only, through `machine.call`): a pass
 //!   now, failed scripts retrying; `repair: true` also puts every drifted
 //!   entry back (plugins set, scripts run again).
@@ -105,6 +107,11 @@ impl crate::daemon::Daemon {
         if self.profile.applied.hash != p.hash {
             return;
         }
+        // A hand-edited managed file: a pass puts it back and notes it; the check after it reports it.
+        if !crate::managed::hand_edited(&self.opts.state_dir, &self.profile.applied.managed).is_empty() {
+            self.profile_pass(false, false).await;
+            return;
+        }
         self.profile.drift_checked = Some(Instant::now());
         let plugins = plugin_drift(&p, |id| self.plugins.loaded(id).map(|_| self.plugins.enabled(id)));
         let env = self.profile_check_env(&p.hash);
@@ -147,7 +154,7 @@ impl crate::daemon::Daemon {
         self.profile_drift_found(hash, found).await;
     }
 
-    async fn profile_drift_found(&mut self, hash: String, found: Vec<Drift>) {
+    async fn profile_drift_found(&mut self, hash: String, mut found: Vec<Drift>) {
         // A pass started or the profile changed meanwhile: its own check follows it.
         let current = self.profile.held.as_ref().is_some_and(|p| p.hash == hash);
         if !current || self.profile.running.is_some() {
@@ -174,6 +181,11 @@ impl crate::daemon::Daemon {
             self.profile_pass(false, false).await;
             return;
         }
+        found.extend(
+            std::mem::take(&mut self.profile.edited)
+                .into_iter()
+                .map(|cli| Drift::new(format!("managed.{cli}"), "edited on this machine; put back")),
+        );
         if found == self.profile.drift {
             return;
         }

@@ -567,7 +567,7 @@ export function profileFrame(e: { hash: string; doc: ProfileDoc; locked?: Record
 }
 
 const cut = (s: unknown, n: number): string | undefined => (typeof s === 'string' ? s.slice(0, n) : undefined);
-const KEY = /^(plugins|env|scripts|models)\.[A-Za-z0-9_-]{1,64}$|^telemetry$/;
+const KEY = /^(plugins|env|scripts|models|managed)\.[A-Za-z0-9_-]{1,64}$|^telemetry$/;
 
 /**
  * A runner's `profile_status`, rebuilt from what is named (the gateway and

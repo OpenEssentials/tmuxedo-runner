@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import {
-  PROFILE_LIMITS, canonicalProfile, effectiveProfileHash, mergeProfiles, parseProfile, profileChanges, profileDigest, profileSecretNames,
+  PROFILE_LIMITS, canonicalProfile, parseProfileStatus, effectiveProfileHash, mergeProfiles, parseProfile, profileChanges, profileDigest, profileSecretNames,
   type ProfileDoc, type ProfileScope,
 } from '../src/profiles';
 
@@ -173,5 +173,17 @@ describe('reconcile frames (fixtures/profiles.json)', async () => {
     const built = profileFrame({ hash: full.hash, doc: full.doc, locked: { 'plugins.claude': 'team', 'env.TEAM': 'team' }, secrets: full.secrets }, full.version);
     expect(built).toEqual(full);
     expect(profileFrame({ hash: full.hash, doc: { v: 1 } }, 1)).toEqual({ t: 'profile', v: 1, hash: full.hash, version: 1, doc: { v: 1 } });
+  });
+});
+
+describe('managed settings entries proof:setup-profiles/status', () => {
+  it('keeps a managed step and drift item', () => {
+    const s = parseProfileStatus({
+      t: 'profile_status', hash: 'a'.repeat(64), state: 'drift', at: 1,
+      steps: [{ entry: 'managed.claude', result: 'changed', ms: 0 }],
+      drift: [{ entry: 'managed.codex', detail: 'edited' }],
+    });
+    expect(s?.steps.map((x) => x.entry)).toEqual(['managed.claude']);
+    expect(s?.drift?.map((x) => x.entry)).toEqual(['managed.codex']);
   });
 });

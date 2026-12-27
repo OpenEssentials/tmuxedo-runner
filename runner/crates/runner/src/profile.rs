@@ -108,6 +108,9 @@ pub struct Applied {
     pub plugins: BTreeMap<String, bool>,
     #[serde(default)]
     pub scripts: BTreeMap<String, ScriptRecord>,
+    /// The hash of each managed file as the runner wrote it (crate::managed).
+    #[serde(default)]
+    pub managed: BTreeMap<String, String>,
 }
 
 pub fn load_applied(state_dir: &Path) -> Applied {
@@ -500,6 +503,8 @@ pub struct ProfileRt {
     pub drift_running: bool,
     /// When drifted locked entries were last put back (once per drift interval).
     pub locked_repaired: Option<Instant>,
+    /// CLIs whose hand-edited managed file a pass put back, not yet reported.
+    pub edited: std::collections::BTreeSet<&'static str>,
     /// Entries the next pass puts back to the profile even when unlocked (repair).
     pub repair: std::collections::BTreeSet<String>,
 }
@@ -627,9 +632,14 @@ impl crate::daemon::Daemon {
 
         // 2b. Managed settings per CLI (crate::managed): the locked entries,
         // enforced where the system path links to the runner's copy.
-        steps.extend(crate::managed::apply(&self.opts.state_dir, &p, |cli| {
-            crate::managed::enforced(&self.opts.state_dir, cli)
-        }));
+        let (managed_steps, edited) = crate::managed::apply(
+            &self.opts.state_dir,
+            &p,
+            |cli| crate::managed::enforced(&self.opts.state_dir, cli),
+            &mut self.profile.applied.managed,
+        );
+        steps.extend(managed_steps);
+        self.profile.edited.extend(edited.iter().map(|c| c.id()));
 
         // 2c. Telemetry: the OTLP relay's collector and headers.
         if let Some(step) = self.telemetry_step(&p) {
