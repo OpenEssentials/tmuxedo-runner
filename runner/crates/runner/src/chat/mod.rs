@@ -2476,7 +2476,9 @@ impl Daemon {
         if mode == AUTO_APPROVE {
             self.auto_approve_gate(p)?;
         }
-        let model = chat_model_param(p, &c, plugin.manifest().name.as_str())?.unwrap_or_default();
+        let model = chat_model_param(p, &c, plugin.manifest().name.as_str())?
+            .or_else(|| self.profile_model(&plugin_id, &c))
+            .unwrap_or_default();
         let mcp = mcp::param(p, &c, plugin.manifest().name.as_str())?;
         let cwd = match str_param(p, "cwd") {
             // An existing folder (`~`, `~/…` or absolute): a chat never creates one.

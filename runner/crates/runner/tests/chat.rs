@@ -637,6 +637,54 @@ async fn a_chat_picks_its_model_and_can_change_it() {
     assert!(!argv.last().unwrap().contains(&"--model".to_string()));
 }
 
+/// setup-profiles profile-model (cortex #21648): the profile's `models.default` is the model a
+/// new chat starts on; a `model` on chat.start wins (design §11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_chat_takes_the_profiles_default_model_proof_setup_profiles_profile_model() {
+    // proof:setup-profiles/profile-model
+    let mut t = Chat::start(Setup {
+        api_key: true,
+        ..Default::default()
+    })
+    .await;
+    let held = t.dir.path().join("state/profile/held.json");
+    let mut version = 0;
+    for (hash, default, params, want) in [
+        (
+            "a",
+            json!({ "claude": "opus", "codex": "gpt-x" }),
+            json!({}),
+            Some("opus"),
+        ),
+        (
+            "b",
+            json!({ "claude": "opus" }),
+            json!({ "model": "sonnet" }),
+            Some("sonnet"),
+        ),
+        // Not a model name (it would read as a flag): the CLI's own default, and the chat starts.
+        ("c", json!({ "claude": "--bad" }), json!({}), None),
+        ("d", json!({ "codex": "gpt-x" }), json!({}), None),
+    ] {
+        version += 1;
+        let hash = hash.repeat(64);
+        t.c.send(json!({ "t": "profile", "v": 1, "hash": hash, "version": version,
+                         "doc": { "v": 1, "models": { "default": default } } }))
+            .await;
+        let until = Instant::now() + common::patience(S);
+        while !std::fs::read_to_string(&held).unwrap_or_default().contains(&hash) {
+            assert!(Instant::now() < until, "profile {version} never held");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let sid = t.start_chat(params).await;
+        let argv = t.argv_wait(version).await.remove(version - 1);
+        let got = argv.iter().position(|a| a == "--model").map(|i| argv[i + 1].clone());
+        assert_eq!(got.as_deref(), want, "profile {version}: {argv:?}");
+        let info = t.h.ok("chat.get", json!({ "session_id": sid })).await;
+        assert_eq!(info["session"]["model"].as_str(), want, "profile {version}: {info}");
+    }
+}
+
 /// chat.models: what each chat agent here runs on, so a caller picks a model from the
 /// machine's own answer instead of probing (feature `chat_model`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -60,6 +60,12 @@ pub enum RefTarget<'a> {
     Agent(&'a str),
 }
 
+/// The profile's `models.default` for a plugin: a name that may go on a command line.
+fn default_model<'a>(p: &'a Profile, plugin: &str) -> Option<&'a str> {
+    let m = p.doc.get("models")?.get("default")?.get(plugin)?.as_str()?.trim();
+    crate::chat::valid_model(m).then_some(m)
+}
+
 /// The profile's env secret refs for `t`: (env name, secret name, locked).
 pub fn secret_refs(p: &Profile, t: RefTarget) -> Vec<(String, String, bool)> {
     p.env
@@ -551,6 +557,15 @@ impl crate::daemon::Daemon {
         save_held(&self.opts.state_dir, &raw);
         self.profile.held = Some(p);
         self.profile_pass(false, false).await;
+    }
+
+    /// The model a new chat of `plugin` starts on when its starter names none
+    /// (design §11). An agent with no model flag keeps its CLI's own.
+    pub(crate) fn profile_model(&self, plugin: &str, c: &crate::plugin::manifest::ChatSection) -> Option<String> {
+        if c.model_flag.is_empty() {
+            return None;
+        }
+        default_model(self.profile.held.as_ref()?, plugin).map(str::to_owned)
     }
 
     /// The gateway (re)connected: say where the machine stands.
