@@ -212,6 +212,16 @@ impl Daemon {
     /// `profile_status.telemetry`: the relay's counters (None while it is off).
     pub(crate) fn telemetry_status(&mut self) -> Option<Value> {
         let s = self.otlp_relay.as_ref()?.stats()?;
+        if let Some(e) = &s.last_error {
+            if self.telemetry.last_sent.as_ref().and_then(|l| l.last_error.as_ref()) != Some(e) {
+                log!(
+                    "telemetry: delivery error: {e} (forwarded {}, retried {}, dropped {})",
+                    s.forwarded,
+                    s.retried,
+                    s.dropped
+                );
+            }
+        }
         self.telemetry.last_sent = Some(s.clone());
         Some(json!(s))
     }
