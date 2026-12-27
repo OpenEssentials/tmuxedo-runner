@@ -685,6 +685,51 @@ async fn a_new_chat_takes_the_profiles_default_model_proof_setup_profiles_profil
     }
 }
 
+/// A new chat with no `model` starts on the setup profile's `models.default` for its
+/// agent (docs/design/setup-profiles.md §10); a `model` on chat.start wins.
+/// proof:setup-profiles/profile-model
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_chat_starts_on_the_profiles_default_model_proof_setup_profiles_profile_model() {
+    let mut t = Chat::start(Setup {
+        api_key: true,
+        ..Default::default()
+    })
+    .await;
+    // (version, models.default, the chat.start params, the `--model` the CLI gets)
+    let cases = [
+        (1, json!({ "claude": "opus" }), json!({}), Some("opus")),
+        (
+            2,
+            json!({ "claude": "opus" }),
+            json!({ "model": "sonnet" }),
+            Some("sonnet"),
+        ),
+        // Another agent's default is not this one's.
+        (3, json!({ "codex": "gpt-x" }), json!({}), None),
+        // A name the CLI cannot be given is skipped: the chat still starts.
+        (4, json!({ "claude": "-x" }), json!({}), None),
+    ];
+    for (n, (version, default, params, want)) in cases.into_iter().enumerate() {
+        let hash = version.to_string().repeat(64);
+        t.c.send(json!({ "t": "profile", "v": 1, "hash": hash, "version": version,
+            "doc": { "v": 1, "models": { "default": default } } }))
+            .await;
+        t.c.text(S, move |v| {
+            v["t"] == "profile_status" && v["hash"] == hash && v["state"] == "applied"
+        })
+        .await;
+        let sid = t.start_chat(params).await;
+        let argv = t.argv_wait(n + 1).await;
+        let last = argv.last().unwrap();
+        let got = last.iter().position(|a| a == "--model").map(|i| last[i + 1].as_str());
+        assert_eq!(got, want, "profile version {version}");
+        let info = t.h.ok("chat.get", json!({ "session_id": sid })).await;
+        if let Some(m) = want {
+            assert_eq!(info["session"]["model"], m);
+        }
+    }
+}
+
 /// chat.models: what each chat agent here runs on, so a caller picks a model from the
 /// machine's own answer instead of probing (feature `chat_model`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
