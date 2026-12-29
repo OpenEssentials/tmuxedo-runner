@@ -193,12 +193,13 @@ impl Sinks {
     }
 
     /// Hand one chat event (`kind`, from a chat of `agent`; `ev` as the chat
-    /// log keeps it) to every add-on that asked for it.
-    pub fn offer(&mut self, kind: &str, agent: &str, ev: &Value) -> Vec<Offer> {
-        self.offer_at(kind, agent, ev, Instant::now())
+    /// log keeps it) to every add-on that asked for it. `vendor` is the agent's
+    /// own session id, empty while the agent has not named one.
+    pub fn offer(&mut self, kind: &str, agent: &str, vendor: &str, ev: &Value) -> Vec<Offer> {
+        self.offer_at(kind, agent, vendor, ev, Instant::now())
     }
 
-    fn offer_at(&mut self, kind: &str, agent: &str, ev: &Value, now: Instant) -> Vec<Offer> {
+    fn offer_at(&mut self, kind: &str, agent: &str, vendor: &str, ev: &Value, now: Instant) -> Vec<Offer> {
         let mut out = vec![];
         let mut body: Option<Vec<u8>> = None;
         for s in &mut self.list {
@@ -216,7 +217,7 @@ impl Sinks {
                 out.push(Offer::Dropped(s.name.clone()));
                 continue;
             }
-            let body = body.get_or_insert_with(|| payload(kind, agent, ev)).clone();
+            let body = body.get_or_insert_with(|| payload(kind, agent, vendor, ev)).clone();
             s.busy.fetch_add(1, Ordering::SeqCst);
             let (busy, failed) = (s.busy.clone(), s.failed.clone());
             let (name, target, dir, env, kind) =
@@ -237,12 +238,17 @@ impl Sinks {
 }
 
 /// `{v: 1, type, at, agent, data}`: data is the chat event without its
-/// chat envelope (`seq`, `at`, `type`).
-pub fn payload(kind: &str, agent: &str, ev: &Value) -> Vec<u8> {
+/// chat envelope (`seq`, `at`, `type`), plus `vendorSessionId`: the id the
+/// agent's own hooks and telemetry use, so a sink can join a reading to them
+/// (`sessionId` is this chat's id, which they never see).
+pub fn payload(kind: &str, agent: &str, vendor: &str, ev: &Value) -> Vec<u8> {
     let mut data = ev.clone();
     if let Some(o) = data.as_object_mut() {
         for k in ["seq", "at", "type"] {
             o.remove(k);
+        }
+        if !vendor.is_empty() {
+            o.insert("vendorSessionId".into(), vendor.into());
         }
     }
     let mut line = json!({ "v": 1, "type": kind, "at": ev["at"], "agent": agent, "data": data }).to_string();

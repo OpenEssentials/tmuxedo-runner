@@ -59,10 +59,13 @@ fn an_addon_command_gets_the_status_events_it_asked_for_proof_agent_events_addon
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&sink).unwrap().permissions().mode() & 0o777, 0o700);
     }
-    assert_eq!(sinks.offer("message.done", "claude", &json!({ "text": "hi" })), vec![]);
-    assert_eq!(sinks.offer("agent.limits", "codex", &limits()), vec![]);
     assert_eq!(
-        sinks.offer("agent.limits", "claude", &limits()),
+        sinks.offer("message.done", "claude", "", &json!({ "text": "hi" })),
+        vec![]
+    );
+    assert_eq!(sinks.offer("agent.limits", "codex", "", &limits()), vec![]);
+    assert_eq!(
+        sinks.offer("agent.limits", "claude", "vendor-1", &limits()),
         vec![Offer::Sent("usage".into())]
     );
     let got = wait_for(&out);
@@ -76,6 +79,8 @@ fn an_addon_command_gets_the_status_events_it_asked_for_proof_agent_events_addon
     assert_eq!(v["at"], "2026-11-27T12:00:00Z");
     assert_eq!(v["data"]["windows"]["five_hour"]["used_pct"], 42);
     assert_eq!(v["data"]["sessionId"], "c1");
+    // The agent's own id: what its hooks report under.
+    assert_eq!(v["data"]["vendorSessionId"], "vendor-1");
     for k in ["seq", "at", "type"] {
         assert!(v["data"].get(k).is_none(), "{k} stays in the envelope");
     }
@@ -93,7 +98,7 @@ fn a_loopback_sink_gets_the_event_posted() {
     let mut sinks = Sinks::default();
     sinks.update(Some(&set(def, &["claude"])), state.path());
     assert_eq!(
-        sinks.offer("agent.limits", "claude", &limits()),
+        sinks.offer("agent.limits", "claude", "", &limits()),
         vec![Offer::Sent("usage".into())]
     );
     let (conn, _) = l.accept().unwrap();
@@ -118,6 +123,7 @@ fn a_loopback_sink_gets_the_event_posted() {
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["type"], "agent.limits");
     assert_eq!(v["data"]["source"], "agent");
+    assert!(v["data"].get("vendorSessionId").is_none());
 }
 
 #[test]
@@ -136,7 +142,7 @@ fn the_rate_limit_drops_what_does_not_fit_and_refills() {
     s.tokens = BURST;
     s.busy.store(IN_FLIGHT, Ordering::SeqCst);
     assert_eq!(
-        sinks.offer("tool.progress", "claude", &json!({ "toolId": "t1" })),
+        sinks.offer("tool.progress", "claude", "", &json!({ "toolId": "t1" })),
         vec![Offer::Dropped("usage".into())]
     );
     assert_eq!(sinks.list[0].dropped, 1);

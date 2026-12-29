@@ -1195,7 +1195,8 @@ impl Daemon {
         fit(&mut v);
         // Add-ons that asked for this status event get it as the log keeps it.
         if !self.addon_events.is_empty() && tmuxedo_protocol::addon::STATUS_EVENTS.contains(&kind) {
-            self.addon_events.offer(kind, &s.meta.plugin, &v);
+            self.addon_events
+                .offer(kind, &s.meta.plugin, &s.meta.vendor_session, &v);
         }
         if !ephemeral {
             if let Err(e) = s.log.append(&v, src) {
