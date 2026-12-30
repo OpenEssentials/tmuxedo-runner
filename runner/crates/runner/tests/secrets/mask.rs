@@ -79,22 +79,27 @@ async fn a_printed_secret_reaches_no_artifact() {
     let h = H::attach_to(&sock).await;
     // A new pane gets it in its environment.
     let split = h
-        .ok("pane.split", json!({"target_pane_id":"w1:p1","direction":"right"}))
+        .ok("pane.split", json!({"target_pane_id":"w1:p1","direction":"down"}))
         .await;
     let pane = split["pane"]["pane_id"].as_str().unwrap().to_string();
     h.wait_alive(&pane).await;
     c.send(json!({"t":"attach","req":7,"paneId": pane})).await;
     c.send(json!({"t":"glance","paneIds":[pane],"hz":2})).await;
+    // Typed only once the shell is at its prompt: input typed ahead is echoed
+    // twice, at columns the test does not choose.
+    c.input(&pane, "echo READY-$((1+1))\n").await;
+    h.wait_text(&pane, "READY-2").await;
     // Raw, base64 (alone and inside a larger blob), canonical and fully
     // escaped percent-encoding; the canonical form is also typed, so the
-    // shell's echo of the command line carries it.
+    // shell's echo of the command line carries it. The pane is split down, so
+    // it keeps 80 columns and the typed lines that hold it do not wrap (wrapped
+    // typed lines are a separate matter, docs/design/secrets-and-env.md §5).
     let canonical = &forms(&secret)[4];
+    c.input(&pane, &format!("u='{canonical}'\n")).await;
     c.input(
         &pane,
-        &format!(
-            "printf 'raw=%s\\n' \"$GH_TOKEN\"; printf %s \"$GH_TOKEN\" | base64; printf 'user:%s' \"$GH_TOKEN\" | base64; \
-             printf %s \"$GH_TOKEN\" | od -An -v -tx1 | tr -d ' \\n' | sed 's/../%&/g'; echo; echo 'url={canonical}'; echo DONE-PRINT-$((40+2))\n"
-        ),
+                    "printf 'raw=%s\\n' \"$GH_TOKEN\"; printf %s \"$GH_TOKEN\" | base64; printf 'user:%s' \"$GH_TOKEN\" | base64; \
+             printf %s \"$GH_TOKEN\" | od -An -v -tx1 | tr -d ' \\n' | sed 's/../%&/g'; echo; echo \"url=$u\"; echo DONE-PRINT-$((40+2))\n",
     )
     .await;
     let frames = c.output_until(0, "DONE-PRINT-42\r\n", S).await;
@@ -137,8 +142,7 @@ async fn a_printed_secret_reaches_no_artifact() {
         .text(S, |v| v["t"] == "topology" && v.to_string().contains("deploy "))
         .await;
     assert_clean("topology", topo.to_string().as_bytes(), &secret);
-    c.input(&pane, &format!("\"$BROWSER\" 'https://example.com/x?t={canonical}'\n"))
-        .await;
+    c.input(&pane, "\"$BROWSER\" \"https://example.com/x?t=$u\"\n").await;
     let ev = c.text(S, |v| v["t"] == "event" && v["type"] == "open_url").await;
     assert_clean("open_url event", ev.to_string().as_bytes(), &secret);
     // Durable events are masked before they reach the on-disk outbox.

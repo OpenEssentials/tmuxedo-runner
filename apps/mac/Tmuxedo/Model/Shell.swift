@@ -22,17 +22,18 @@ enum Shell {
         p.standardError = err
         p.standardInput = FileHandle.nullDevice
         do { try p.run() } catch { return nil }
-        let deadline = DispatchTime.now() + timeout
-        let done = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async { p.waitUntilExit(); done.signal() }
+        // Both pipes are read and the exit awaited off this thread, under ONE deadline: a
+        // grandchild can hold a pipe open long after the child is gone (those reads are
+        // then left behind).
+        let all = DispatchGroup()
+        let outBox = DataBox()
         let errBox = DataBox()
-        let errRead = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async { errBox.set(err.fileHandleForReading.readDataToEndOfFile()); errRead.signal() }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        _ = errRead.wait(timeout: deadline)
-        if done.wait(timeout: deadline) == .timedOut { p.terminate(); return nil }
+        DispatchQueue.global().async(group: all) { p.waitUntilExit() }
+        DispatchQueue.global().async(group: all) { outBox.set(out.fileHandleForReading.readDataToEndOfFile()) }
+        DispatchQueue.global().async(group: all) { errBox.set(err.fileHandleForReading.readDataToEndOfFile()) }
+        if all.wait(timeout: .now() + timeout) == .timedOut { p.terminate(); return nil }
         let s = { (d: Data) in String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
-        return (p.terminationStatus, s(data), s(errBox.get()))
+        return (p.terminationStatus, s(outBox.get()), s(errBox.get()))
     }
 
     private final class DataBox: @unchecked Sendable {

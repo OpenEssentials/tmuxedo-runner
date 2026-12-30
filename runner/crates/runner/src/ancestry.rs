@@ -660,7 +660,8 @@ mod tests {
         let me = std::process::id();
         assert!(System.parent(me).is_some());
         assert_eq!(System.process(me).map(|p| p.pid), Some(me));
-        // This test binary is no agent's hook (an agent may run the suite far above it).
-        assert!(check(&System, Some(me), 1, &claude()).is_err());
+        // Rooted at this process, nothing is above it in the "pane": whatever
+        // runs the suite (an agent too) stays out of the answer.
+        assert_eq!(check(&System, Some(me), me, &claude()), Err(Refusal::NoAgent));
     }
 }

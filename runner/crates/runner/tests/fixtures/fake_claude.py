@@ -74,8 +74,6 @@ if "--version" in argv:
     sys.exit(0)
 log_dir = os.environ.get("FAKE_LOG")
 if log_dir:
-    with open(os.path.join(log_dir, "argv.log"), "a") as f:
-        f.write(json.dumps(argv) + "\n")
     with open(os.path.join(log_dir, "connectors.log"), "a") as f:
         f.write(os.environ.get("ENABLE_CLAUDEAI_MCP_SERVERS", "-") + "\n")
     # What a chat's own env (plan chat-start-env) reached: null when unset.
@@ -84,6 +82,9 @@ if log_dir:
         # A setup profile's telemetry env (setup-profiles telemetry-env-inject).
         names += ["CLAUDE_CODE_ENABLE_TELEMETRY", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_LOGS_EXPORTER"]
         f.write(json.dumps({k: os.environ.get(k) for k in names}) + "\n")
+    # Last: a test that has seen a start here reads the other logs of that start at once.
+    with open(os.path.join(log_dir, "argv.log"), "a") as f:
+        f.write(json.dumps(argv) + "\n")
 
 
 def arg(name):

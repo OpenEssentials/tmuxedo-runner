@@ -1303,6 +1303,8 @@ mod tests {
         }
     }
 
+    // Linux only: `WindowShare` takes a portal nowhere else.
+    #[cfg(target_os = "linux")]
     #[test]
     fn window_share_offers_the_portal_on_wayland() {
         use crate::live_source::{LiveSource as _, Plugged};

@@ -1366,6 +1366,8 @@ mod tests {
         }
     }
 
+    // Linux only: elsewhere the reason is `NOT_HERE`, whatever the desktop.
+    #[cfg(target_os = "linux")]
     #[test]
     fn wayland_only_lists_nothing_and_says_why() {
         let ws = WindowShare::new(Desk::from_env(None, Some("wayland-0")), None);
@@ -1373,6 +1375,8 @@ mod tests {
         assert_eq!(ws.unavailable(), [WAYLAND_ONLY]);
     }
 
+    // Linux only: elsewhere the reason is `NOT_HERE`, whatever the desktop.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_picker_says_why_windows_are_missing() {
         let p = crate::live_source::Plugged::new(

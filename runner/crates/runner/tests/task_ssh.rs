@@ -168,7 +168,9 @@ async fn a_task_uses_only_its_granted_key_while_it_runs() {
     let script = "echo SOCK=${SSH_AUTH_SOCK:+set}; ssh-add -L; \
         ssh-keygen -Y sign -f k1.pub -n file m1.txt >/dev/null 2>&1 && echo SIGNED-ONE; \
         ssh-keygen -Y sign -f k3.pub -n file m3.txt >/dev/null 2>&1 || echo OTHER-REFUSED; \
-        setsid -f sh -c 'echo up > late.up; while [ ! -e go ]; do sleep 0.1; done; ssh-add -L > late.txt 2>&1; \
+        detach() { if command -v setsid >/dev/null; then setsid -f \"$@\"; else \
+            perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV' \"$@\"; fi; }; \
+        detach sh -c 'echo up > late.up; while [ ! -e go ]; do sleep 0.1; done; ssh-add -L > late.txt 2>&1; \
          ssh-keygen -Y sign -f k1.pub -n file m2.txt >/dev/null 2>&1; echo $? > late.rc' </dev/null >/dev/null 2>&1; \
         while [ ! -e late.up ]; do sleep 0.1; done; echo END-ONE";
     h.ok("task.start", task(&work, "t1", &["k1"], script)).await;

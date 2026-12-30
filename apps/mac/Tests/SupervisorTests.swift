@@ -259,3 +259,13 @@ final class SupervisorTests: XCTestCase {
         XCTAssertNotEqual(killpg(p.pid, 0), 0, "the group outlived terminate")
     }
 }
+
+final class ShellTests: XCTestCase {
+    /// A grandchild that keeps the pipes open (a daemon a probe starts) must not hold the
+    /// caller past its timeout: the caller is the app's main thread, or a test that never ends.
+    func testAGrandchildHoldingThePipesDoesNotOutliveTheTimeout() {
+        let t0 = Date()
+        XCTAssertNil(Shell.run("/bin/sh", ["-c", "sleep 20 & echo started"], timeout: 1))
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 10)
+    }
+}

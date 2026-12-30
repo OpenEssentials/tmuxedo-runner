@@ -372,7 +372,10 @@ jobs:
         run: |
           sudo -n "$APP/Contents/MacOS/tmuxedo-helper" setup --owner "$(id -un)"
           id tmuxedo
+      # Streamed (the last "started" line is the hung test), a per-test limit
+      # that names it, and a step limit for a hang outside any test.
       - name: XCTest, three times, with coverage
+        timeout-minutes: 30
         working-directory: apps/mac
         env:
           # xcodebuild passes TEST_RUNNER_<NAME> to the tests as <NAME>.
@@ -382,8 +385,12 @@ jobs:
           set -o pipefail
           xcodebuild test -project Tmuxedo.xcodeproj -scheme Tmuxedo -destination 'platform=macOS' \
             -derivedDataPath build/dd -enableCodeCoverage YES -resultBundlePath build/tests.xcresult \
-            -test-iterations 3 CODE_SIGNING_ALLOWED=NO \
-            | grep -E 'error:|failed|passed|skipped|Executed|TEST (SUCCEEDED|FAILED)' | grep -v '^Test Case .* passed' | tail -200
+            -test-iterations 3 -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee build/xcodebuild.log \
+            | grep --line-buffered -E 'error:|failed|passed|skipped|Executed|TEST (SUCCEEDED|FAILED)|Test Case .* started|exceeded|Restarting' \
+            | grep --line-buffered -v '^Test Case .* passed'
           xcrun xccov view --report --only-targets build/tests.xcresult | tee build/coverage.txt
       - name: launchd end to end (holder survives runner restarts and app updates)
         run: apps/mac/Tools/holder-e2e.sh "$TMUXEDO_RUNNER_BIN"

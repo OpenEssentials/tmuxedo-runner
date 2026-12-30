@@ -21,7 +21,7 @@
 //!   colour where it landed (the test pattern's promise, design §9).
 
 use super::conformance::Report;
-use super::manifest::{Manifest, LIVE_INPUT};
+use super::manifest::{Manifest, LIVE_DEVICES, LIVE_INPUT};
 use crate::live::{LiveManager, LiveOptions};
 use crate::live_source::{builtin_code, Plugged, Sources};
 use serde_json::json;
@@ -78,6 +78,11 @@ fn sources(p: &Plugged) -> Result<String, String> {
         if !why.is_empty() {
             return Ok(format!("none here: {}", why.join(" ")));
         }
+        // A devices source lists what is booted or plugged in: a machine
+        // with the tools and no device lists nothing.
+        if p.devices {
+            return Ok("none here: nothing is booted or plugged in".into());
+        }
         return Err("no source listed (a built-in source lists at least one where it runs)".into());
     }
     for s in &listed {
@@ -120,7 +125,7 @@ fn capture(m: &Manifest) -> Result<String, String> {
 fn host_rules(m: &Manifest) -> Result<String, String> {
     let code = builtin_code(&m.id).ok_or("no built-in code")?;
     let Some(first) = code.sources().into_iter().next() else {
-        return match code.unavailable().is_empty() {
+        return match code.unavailable().is_empty() && !m.has(LIVE_DEVICES) {
             true => Err("no source".into()),
             false => Ok("nothing to share here".into()),
         };

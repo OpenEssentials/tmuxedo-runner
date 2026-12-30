@@ -212,17 +212,20 @@ async fn it_lists_panes_worktrees_files_memory_and_checks() {
         .collect();
     assert_eq!(ids, ["builder", "judge", "tester"]);
 
-    // Claude is there with no login; Cursor isn't there, in the machine's name.
+    // Claude is there with no login (macOS keeps it in the Keychain, which the
+    // runner does not read: signed in there); Cursor isn't there, in the
+    // machine's name.
+    let login_read = !cfg!(target_os = "macos");
     let checks = a["checks"].as_array().unwrap();
     let claude = checks.iter().find(|c| c["plugin"] == "claude").unwrap();
     assert_eq!(claude["installed"], true, "{claude}");
     assert_eq!(claude["version"], "2.1.289");
-    assert_eq!(claude["signed_in"], false);
+    assert_eq!(claude["signed_in"], !login_read, "{claude}");
     let cursor = checks.iter().find(|c| c["plugin"] == "cursor").unwrap();
     assert_eq!(cursor["installed"], false);
     let c = codes(&a);
     assert!(c.contains(&"cli_not_installed".to_string()), "{c:?}");
-    assert!(c.contains(&"cli_signed_out".to_string()), "{c:?}");
+    assert_eq!(c.contains(&"cli_signed_out".to_string()), login_read, "{c:?}");
     let not_there = a["problems"]
         .as_array()
         .unwrap()
