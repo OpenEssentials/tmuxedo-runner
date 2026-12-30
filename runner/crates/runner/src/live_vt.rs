@@ -150,6 +150,9 @@ mod mac {
             .filter(|r| !r.is_null())
     }
 
+    // Every `f!` below names its signature where the pointer lands (the struct
+    // field, or the `let`'s type), so repeating it in the transmute adds nothing.
+    #[allow(clippy::missing_transmute_annotations)]
     fn load() -> Option<Vt> {
         let cf = framework("CoreFoundation")?;
         let cv = framework("CoreVideo")?;

@@ -107,6 +107,9 @@ ENV CARGO_TERM_COLOR=never TMUXEDO_TEST_WAIT_SCALE=4
 # (rebuilding it filled the CI disk). dbus-daemon: the Wayland portal tests talk to a fake
 # portal over a private bus (src/live_wayland.rs, --features wayland). swtpm: the TPM-held
 # ssh key test signs and logs in through a software TPM (tests/secrets/ssh_agent.rs).
+# The workspace clippy also runs for macOS (cargo-zigbuild, zig as the C compiler): `cfg(target_os = "macos")`
+# code is linted nowhere else before the mirror, and the public repository's macOS CI stayed red on it for days,
+# which holds its first v* tag. Lint only: the macOS tests run in the public CI.
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-server libvpx-dev dbus-daemon swtpm \
  && rm -rf /var/lib/apt/lists/*
 # cargo-nextest: one retry per test (.config/nextest.toml, profile ci), so a flake costs seconds rather
@@ -121,6 +124,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=tmuxedo-cargo-registr
     junit() { cp target/nextest/ci/junit.xml "/test-out/$1.xml"; }; \
     cargo fmt --all --check; \
     cargo clippy --locked --workspace --all-targets -- -D warnings; \
+    cargo-zigbuild clippy --locked --workspace --all-targets --target aarch64-apple-darwin -- -D warnings; \
     cargo nextest run --locked --workspace --profile ci; junit workspace; \
     cargo test --locked --workspace --doc; \
     TMUXEDO_REQUIRE_VPX=1 cargo clippy --locked -p tmuxedo-runner --all-targets --features vpx -- -D warnings; \

@@ -381,6 +381,9 @@ mod mac {
         (out.status.success() && !d.is_empty()).then_some(d)
     }
 
+    // Every `f!` below names its signature where the pointer lands (the struct
+    // field, or the `let`'s type), so repeating it in the transmute adds nothing.
+    #[allow(clippy::missing_transmute_annotations)]
     fn load() -> Option<Kit> {
         let dev = developer_dir()?;
         let objc = open("/usr/lib/libobjc.A.dylib")?;
