@@ -241,8 +241,11 @@ async fn a_secret_wrapped_by_a_line_editor_is_masked() {
         .await;
     let pane = split["pane"]["pane_id"].as_str().unwrap().to_string();
     h.wait_alive(&pane).await;
-    h.wait_text(&pane, "$").await;
     c.send(json!({"t":"attach","req":7,"paneId": pane})).await;
+    // Typed only once the shell runs a command: its prompt is `$`, or `#` as
+    // root (CI's build container).
+    c.input(&pane, "echo READY-$((1+1))\n").await;
+    h.wait_text(&pane, "READY-2").await;
     let canonical = &forms(&secret)[4];
     c.input(&pane, &format!("u='{canonical}'\n")).await;
     c.input(
