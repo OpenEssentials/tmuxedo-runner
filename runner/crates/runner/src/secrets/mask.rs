@@ -15,6 +15,9 @@
 //!   [`HOLDBACK`] passes with no new byte, when they are flushed as they are:
 //!   a secret split by a longer pause leaks its tail (documented, §5.2).
 //! - **Overlapping matches** are all masked (the union of their bytes).
+//! - **Line editor wraps.** A second match runs over the stream without the
+//!   bytes a shell adds when it wraps a typed line ([`Scan`]); those bytes
+//!   are never replaced, so the screen keeps its layout.
 
 use base64::Engine;
 use std::collections::BTreeSet;
@@ -277,16 +280,11 @@ impl MaskSet {
     }
 
     fn coverage(&self, buf: &[u8]) -> Vec<bool> {
-        let mut cover = vec![false; buf.len()];
-        let mut s = 0u32;
-        for (i, &b) in buf.iter().enumerate() {
-            s = self.step(s, b);
-            for &l in &self.out[s as usize] {
-                let start = i + 1 - l as usize;
-                cover[start..=i].iter_mut().for_each(|c| *c = true);
-            }
+        let mut scan = Scan::default();
+        for &b in buf {
+            scan.push(self, b);
         }
-        cover
+        scan.cover
     }
 
     /// Replace each masked run with `with` (for text where length does not
@@ -330,17 +328,170 @@ impl MaskSet {
 
     /// Whether `buf` holds any pattern.
     pub fn contains(&self, buf: &[u8]) -> bool {
-        if self.is_empty() {
-            return false;
+        !self.is_empty() && self.coverage(buf).contains(&true)
+    }
+}
+
+/// What a byte of the stream is to the matcher that reads through wraps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    /// Part of the text.
+    Text,
+    /// Added by a line editor at a wrap (or not yet known to be text).
+    Wrap,
+    /// zsh's extra copy of the first character of the next row, printed to
+    /// move the cursor there and printed again: masked with the text.
+    Echo,
+}
+
+/// Where the stream is in a line editor's wrap: ` \r` (bash, macOS's sh), then
+/// for zsh `ESC [ K`, the next character and `\r`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Wrap {
+    #[default]
+    Text,
+    Space,
+    Cr,
+    Esc,
+    Csi,
+    El,
+    /// Holding a character that may be zsh's copy; UTF-8 bytes still to come.
+    Echo(u8),
+}
+
+/// The matching state over a window of the stream. Two walks of the automaton:
+/// one over every byte as it is, one over the text without wrap bytes. A match
+/// by either is covered; wrap bytes never are.
+#[derive(Debug, Default)]
+struct Scan {
+    raw: u32,
+    joined: u32,
+    wrap: Wrap,
+    /// The window's last bytes, not yet known to be text or wrap.
+    pending: Vec<u8>,
+    cover: Vec<bool>,
+    kind: Vec<Kind>,
+}
+
+impl Scan {
+    fn push(&mut self, set: &MaskSet, b: u8) {
+        self.raw = set.step(self.raw, b);
+        self.cover.push(false);
+        self.kind.push(Kind::Wrap);
+        let n = self.cover.len();
+        for &l in &set.out[self.raw as usize] {
+            let l = (l as usize).min(n);
+            self.cover[n - l..].iter_mut().for_each(|c| *c = true);
         }
-        let mut s = 0u32;
-        for &b in buf {
-            s = self.step(s, b);
-            if !self.out[s as usize].is_empty() {
-                return true;
+        match (self.wrap, b) {
+            (Wrap::Text, b' ') => self.hold(b, Wrap::Space),
+            (Wrap::Space, b'\r') => self.skip(Wrap::Cr),
+            (Wrap::Cr, 0x1b) => self.hold(b, Wrap::Esc),
+            (Wrap::Esc, b'[') => self.hold(b, Wrap::Csi),
+            (Wrap::Csi, b'K') => self.skip(Wrap::El),
+            (Wrap::El, 0x20..=0x7e | 0xc2..=0xf4) => {
+                let more = match b {
+                    0xf0.. => 3,
+                    0xe0.. => 2,
+                    0xc2.. => 1,
+                    _ => 0,
+                };
+                self.hold(b, Wrap::Echo(more));
+            }
+            (Wrap::Echo(more @ 1..), 0x80..=0xbf) => self.hold(b, Wrap::Echo(more - 1)),
+            (Wrap::Echo(0), b'\r') => {
+                let end = self.kind.len() - 1;
+                let start = end.saturating_sub(self.pending.len());
+                self.kind[start..end].fill(Kind::Echo);
+                self.pending.clear();
+                self.wrap = Wrap::Text;
+            }
+            _ => {
+                // Not a wrap after all: what was held is text.
+                let held = std::mem::take(&mut self.pending);
+                for (i, &p) in held.iter().enumerate() {
+                    // (Some may have left the window already.)
+                    if let Some(at) = (n - 1 + i).checked_sub(held.len()) {
+                        self.text(set, p, at);
+                    } else {
+                        self.joined = set.step(self.joined, p);
+                    }
+                }
+                self.wrap = Wrap::Text;
+                if b == b' ' {
+                    self.hold(b, Wrap::Space);
+                } else {
+                    self.text(set, b, n - 1);
+                }
             }
         }
-        false
+    }
+
+    fn hold(&mut self, b: u8, next: Wrap) {
+        self.pending.push(b);
+        self.wrap = next;
+    }
+
+    /// The pending bytes and this one are a wrap.
+    fn skip(&mut self, next: Wrap) {
+        self.pending.clear();
+        self.wrap = next;
+    }
+
+    /// The byte at `at` is text: the joined walk reads it.
+    fn text(&mut self, set: &MaskSet, b: u8, at: usize) {
+        self.kind[at] = Kind::Text;
+        self.joined = set.step(self.joined, b);
+        for &l in &set.out[self.joined as usize] {
+            let mut left = l as usize;
+            let mut i = at + 1;
+            while i > 0 && (left > 0 || self.kind[i - 1] != Kind::Text) {
+                i -= 1;
+                match self.kind[i] {
+                    Kind::Text => {
+                        left -= 1;
+                        self.cover[i] = true;
+                    }
+                    Kind::Echo => self.cover[i] = true,
+                    Kind::Wrap => {}
+                }
+            }
+        }
+    }
+
+    /// How many bytes at the end of the window may still turn out to be part
+    /// of a match.
+    fn keep(&self, set: &MaskSet) -> usize {
+        let n = self.kind.len();
+        let mut start = n - (set.depth[self.raw as usize] as usize).min(n);
+        let mut left = set.depth[self.joined as usize] as usize;
+        let mut i = n;
+        while left > 0 && i > 0 {
+            i -= 1;
+            if self.kind[i] == Kind::Text {
+                left -= 1;
+                start = start.min(i);
+            }
+        }
+        // A lone space is not held: no value starts with one.
+        if !matches!(self.wrap, Wrap::Text | Wrap::Space) {
+            start = start.min(n.saturating_sub(self.pending.len()));
+        }
+        // A copy zsh printed just before is masked with what follows it.
+        let mut i = start;
+        while i > 0 && self.kind[i - 1] != Kind::Text {
+            i -= 1;
+            if self.kind[i] == Kind::Echo {
+                start = i;
+            }
+        }
+        n - start
+    }
+
+    /// Forget the first `n` bytes of the window; their cover.
+    fn drain(&mut self, n: usize) -> std::vec::Drain<'_, bool> {
+        self.kind.drain(..n);
+        self.cover.drain(..n)
     }
 }
 
@@ -348,10 +499,9 @@ impl MaskSet {
 #[derive(Debug)]
 pub struct StreamMasker {
     set: Arc<MaskSet>,
-    state: u32,
-    /// Raw bytes not yet released, and whether each is inside a match.
+    /// Raw bytes not yet released; `scan` says which are inside a match.
     held: Vec<u8>,
-    cover: Vec<bool>,
+    scan: Scan,
     held_since: Option<Instant>,
 }
 
@@ -365,9 +515,8 @@ impl StreamMasker {
     pub fn new(set: Arc<MaskSet>) -> Self {
         Self {
             set,
-            state: 0,
             held: vec![],
-            cover: vec![],
+            scan: Scan::default(),
             held_since: None,
         }
     }
@@ -400,7 +549,7 @@ impl StreamMasker {
         for &b in bytes {
             self.push(b);
         }
-        let keep = self.set.depth[self.state as usize] as usize;
+        let keep = self.scan.keep(&self.set);
         let out = self.release(self.held.len() - keep.min(self.held.len()));
         // The wait counts from the last byte that kept a match going: a value
         // echoed a few bytes at a time (a line editor echoing typed input) is
@@ -416,19 +565,13 @@ impl StreamMasker {
     }
 
     fn push(&mut self, b: u8) {
-        self.state = self.set.step(self.state, b);
         self.held.push(b);
-        self.cover.push(false);
-        let n = self.held.len();
-        for &l in &self.set.out[self.state as usize] {
-            let l = (l as usize).min(n);
-            self.cover[n - l..].iter_mut().for_each(|c| *c = true);
-        }
+        self.scan.push(&self.set, b);
     }
 
     fn release(&mut self, n: usize) -> Vec<u8> {
         let mut out: Vec<u8> = self.held.drain(..n).collect();
-        for (b, c) in out.iter_mut().zip(self.cover.drain(..n)) {
+        for (b, c) in out.iter_mut().zip(self.scan.drain(n)) {
             if c {
                 *b = MASK_BYTE;
             }
@@ -439,17 +582,17 @@ impl StreamMasker {
     /// Release everything held (complete matches masked, a partial match
     /// released as it is) and start over at the root.
     pub fn flush(&mut self) -> Vec<u8> {
-        self.state = 0;
         self.held_since = None;
         let n = self.held.len();
-        self.release(n)
+        let out = self.release(n);
+        self.scan = Scan::default();
+        out
     }
 
     /// Drop held bytes (the stream jumped: a gap or a re-attach).
     pub fn reset(&mut self) {
-        self.state = 0;
         self.held.clear();
-        self.cover.clear();
+        self.scan = Scan::default();
         self.held_since = None;
     }
 
@@ -460,13 +603,12 @@ impl StreamMasker {
             return;
         }
         let held = std::mem::take(&mut self.held);
-        let old = std::mem::take(&mut self.cover);
+        let old = std::mem::take(&mut self.scan).cover;
         self.set = set;
-        self.state = 0;
         for &b in &held {
             self.push(b);
         }
-        for (c, o) in self.cover.iter_mut().zip(old) {
+        for (c, o) in self.scan.cover.iter_mut().zip(old) {
             *c |= o;
         }
     }
@@ -579,6 +721,52 @@ mod tests {
         assert_eq!(m.feed(b"!", t), b"**********!");
     }
 
+    /// What readline and zsh really send when they wrap a typed line (20
+    /// columns): bash 3.2 and 5.2, then zsh 5.9.
+    #[test]
+    fn a_value_wrapped_by_a_line_editor_is_masked() {
+        let s = set(&["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"]);
+        for (typed, masked) in [
+            (
+                "u='ABCDEFGHIJKLMNO \rPQRSTUVWXYZabcdefghi \rj'\r\n",
+                "u='*************** \r******************** \r*'\r\n",
+            ),
+            (
+                "u='ABCDEFGHIJKLMNO \r\x1b[KP\rPQRSTUVWXYZabcdefghi \r\x1b[Kj\rj'\r\n",
+                "u='*************** \r\x1b[K*\r******************** \r\x1b[K*\r*'\r\n",
+            ),
+            // zsh wraps just before the value: its copy of the first character.
+            (
+                "printf %s \r\x1b[KA\rABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij\r\n",
+                "printf %s \r\x1b[K*\r************************************\r\n",
+            ),
+        ] {
+            assert_eq!(String::from_utf8_lossy(&s.mask(typed.as_bytes())), masked);
+            assert!(s.contains(typed.as_bytes()));
+            // And a byte at a time through a stream.
+            let mut m = StreamMasker::new(s.clone());
+            let t = Instant::now();
+            let mut out: Vec<u8> = typed.bytes().flat_map(|b| m.feed(&[b], t)).collect();
+            out.extend(m.flush());
+            assert_eq!(String::from_utf8_lossy(&out), masked);
+        }
+        // A value with a space where the line wraps.
+        let s = set(&["pass word-12345"]);
+        assert_eq!(s.mask(b"x=pass  \rword-12345;"), b"x=***** \r**********;");
+        assert_eq!(
+            s.mask(b"x=pass \rword-12345;"),
+            b"x=pass \rword-12345;",
+            "no space, no value"
+        );
+        // Prompts and progress lines are not held.
+        let mut m = StreamMasker::new(set(&["sk-split-secret-value"]));
+        let t = Instant::now();
+        for text in ["$ ", "row 10 \r", "done \r\x1b[K"] {
+            assert_eq!(m.feed(text.as_bytes(), t), text.as_bytes());
+            assert_eq!(m.held(), 0);
+        }
+    }
+
     #[test]
     fn b64_cores_cover_every_alignment() {
         let v = "Zx9-secret-QQ";
@@ -685,6 +873,44 @@ mod tests {
                     };
                     prop_assert!(!contains(&out, &core), "an encoded form survived (kind {})", kind);
                 }
+            }
+
+            /// Wraps anywhere in a value: it is masked, the wrap bytes stay,
+            /// and any split into reads gives the one-shot result.
+            #[test]
+            fn wrapped_values_are_masked_across_any_chunking(
+                v in proptest::collection::vec(0x21u8..0x7f, 8..40),
+                at in proptest::collection::btree_set(0usize..40, 0..4),
+                zsh in any::<bool>(),
+                cuts in proptest::collection::btree_set(0usize..200, 0..12),
+            ) {
+                let set = Arc::new(MaskSet::from_values([v.as_slice()]));
+                let (mut text, mut want) = (b"u=".to_vec(), b"u=".to_vec());
+                for (i, &b) in v.iter().enumerate() {
+                    if at.contains(&i) {
+                        text.extend_from_slice(b" \r");
+                        want.extend_from_slice(b" \r");
+                        if zsh {
+                            text.extend_from_slice(&[0x1b, b'[', b'K', b, b'\r']);
+                            want.extend_from_slice(b"\x1b[K*\r");
+                        }
+                    }
+                    text.push(b);
+                    want.push(MASK_BYTE);
+                }
+                text.push(b'\n');
+                want.push(b'\n');
+                prop_assert_eq!(&set.mask(&text), &want);
+                let mut m = StreamMasker::new(set);
+                let t = Instant::now();
+                let mut out = vec![];
+                let mut from = 0;
+                for c in cuts.into_iter().filter(|c| *c < text.len()).chain([text.len()]) {
+                    out.extend(m.feed(&text[from..c], t));
+                    from = c;
+                }
+                out.extend(m.flush());
+                prop_assert_eq!(out, want);
             }
 
             /// Masking never changes bytes outside matches.

@@ -212,3 +212,55 @@ async fn a_value_printed_before_it_was_secret_is_masked_afterwards() {
     c.close(4003).await;
     let _ = tokio::time::timeout(crate::common::patience(S), task).await;
 }
+
+/// A value typed on a command line that the shell wraps inside it: a line
+/// editor adds ` \r` there (macOS's sh echoes a typed line so), and the screen
+/// rejoins the value. Both the typed line and the same bytes printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_wrapped_by_a_line_editor_is_masked() {
+    let secret = fake_secret();
+    let dir = crate::common::tempdir();
+    let holder = start_holder(dir.path());
+    let gw = FakeGateway::start().await;
+    let o = options(dir.path(), &gw.url, holder);
+    let sock = o.runner_socket.clone();
+    let task = tokio::spawn(daemon::run(o));
+    let mut c = gw.accept(S).await.expect("runner dials out");
+    c.hello(S).await;
+    c.send(json!({"t":"config","shell":{"aliases":{},"env":{"GH_TOKEN": secret},"rc":""}}))
+        .await;
+    crate::wait_file_has(&dir.path().join("state/config.json"), "GH_TOKEN").await;
+    let h = H::attach_to(&sock).await;
+    // Half of 80 columns: the typed value does not fit on its row.
+    let split = h
+        .ok("pane.split", json!({"target_pane_id":"w1:p1","direction":"right"}))
+        .await;
+    let pane = split["pane"]["pane_id"].as_str().unwrap().to_string();
+    h.wait_alive(&pane).await;
+    h.wait_text(&pane, "$").await;
+    c.send(json!({"t":"attach","req":7,"paneId": pane})).await;
+    let canonical = &forms(&secret)[4];
+    c.input(&pane, &format!("u='{canonical}'\n")).await;
+    c.input(
+        &pane,
+        "printf 'w=%.12s \\r%s\\n' \"$GH_TOKEN\" \"${GH_TOKEN#????????????}\"; echo DONE-WRAP-$((40+2))\n",
+    )
+    .await;
+    let frames = c.output_until(0, "DONE-WRAP-42\r\n", S).await;
+    let live: Vec<u8> = frames.iter().flat_map(|f| f.payload.clone()).collect();
+    let assert_rejoined_clean = |what: &str, hay: &str| {
+        // As a screen rejoins the rows.
+        let joined = hay.replace(" \r", "").replace(['\r', '\n'], "");
+        assert_clean(what, joined.as_bytes(), &secret);
+    };
+    assert_rejoined_clean("OUTPUT frames", &String::from_utf8_lossy(&live));
+    for source in ["visible", "recent_unwrapped"] {
+        let r = h.ok("pane.read", json!({"pane_id": pane, "source": source})).await;
+        assert_rejoined_clean(source, r["read"]["text"].as_str().unwrap());
+    }
+    c.send(json!({"t":"attach","req":8,"paneId": pane})).await;
+    let snap = c.bin(S, |f| f.req == 8 && f.kind == DataKind::Snapshot).await;
+    assert_clean("SNAPSHOT", &snap.payload, &secret);
+    c.close(4003).await;
+    let _ = tokio::time::timeout(crate::common::patience(S), task).await;
+}
