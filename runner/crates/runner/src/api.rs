@@ -1275,13 +1275,9 @@ impl Daemon {
                 now(json!({ "type": "pane_process_info", "process_info": {
                     "pane_id": id, "shell_pid": pid, "tty": tty,
                     "foreground_process_group_id": job.as_ref().map(|j| j.pgid),
-                    "foreground_processes": job.map(|j| j.processes.into_iter().map(|pr| {
-                        let argv = (!pr.argv.is_empty()).then_some(&pr.argv);
-                        json!({
-                            "pid": pr.pid, "name": pr.name, "argv0": pr.argv.first(), "argv": argv,
-                            "cmdline": argv.map(|a| a.join(" ")), "cwd": tmuxedo_detect::platform::cwd(pr.pid),
-                        })
-                    }).collect::<Vec<_>>()).unwrap_or_default(),
+                    "foreground_processes": job.map(|j| j.processes.into_iter()
+                        .map(|pr| { let cwd = tmuxedo_detect::platform::cwd(pr.pid); process_entry(pr, cwd) })
+                        .collect::<Vec<_>>()).unwrap_or_default(),
                 }}))
             }
             "pane.clear" => {
@@ -2300,10 +2296,44 @@ impl Daemon {
     }
 }
 
+/// One `pane.process_info` process. The schema wants a string in every field,
+/// and a process that exits while we read it (macOS CI caught a forked
+/// subshell) has no argv or cwd left: those are empty, never null.
+fn process_entry(pr: tmuxedo_detect::platform::Process, cwd: Option<impl serde::Serialize>) -> Value {
+    let cwd = cwd.map_or_else(|| json!(""), |c| json!(c));
+    json!({
+        "pid": pr.pid,
+        "argv0": pr.argv.first().unwrap_or(&pr.name),
+        "cmdline": pr.argv.join(" "),
+        "argv": pr.argv,
+        "name": pr.name,
+        "cwd": cwd,
+    })
+}
+
 fn shell_word(a: &str) -> String {
     if a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:@".contains(c)) && !a.is_empty() {
         a.to_string()
     } else {
         format!("'{}'", a.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod process_entry_tests {
+    use super::*;
+
+    #[test]
+    fn a_process_that_has_gone_still_fits_the_schema() {
+        let gone = tmuxedo_detect::platform::Process {
+            pid: 7,
+            name: "bash".into(),
+            argv: vec![],
+        };
+        let e = process_entry(gone, None::<String>);
+        assert_eq!(
+            e,
+            json!({"pid": 7, "name": "bash", "argv0": "bash", "argv": [], "cmdline": "", "cwd": ""})
+        );
     }
 }

@@ -1367,9 +1367,10 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let p = dir.join("gst-launch-1.0");
         let script = format!(
-            "#!/bin/sh\ntest -e /dev/fd/3 || exit 3\necho \"$@\" > {}\nhead -c 40 /dev/zero | tr '\\000' '\\377'\nexec sleep 30\n",
+            "#!/bin/sh\ntest -e /dev/fd/3 || exit 3\necho \"$@\" > {}\nhead -c 40 /dev/zero | LC_ALL=C tr '\\000' '\\377'\nexec sleep 30\n",
             dir.join("args").display()
         );
+        // `LC_ALL=C`: in a UTF-8 locale macOS's `tr` writes \377 as two bytes.
         // Written by a `cp` child, never through a write fd of ours: a test
         // forking on another thread inherits such an fd until it execs, and
         // running the script meanwhile fails with ETXTBSY ("Text file busy").

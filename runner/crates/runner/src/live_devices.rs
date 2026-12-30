@@ -1301,7 +1301,8 @@ mod tests {
         );
         assert_eq!((list[0].width, list[0].height), fit(400, 800, MAX_W, MAX_H));
         assert!(!devs.view_only(&list[0].id));
-        assert!(devs.view_only("simulator:U1"));
+        // A simulator takes input only where Xcode's frameworks do (CI's Macs).
+        assert_eq!(devs.view_only("simulator:U1"), !sim_hid::supported());
 
         let mut cap = devs.open(&list[0].id).unwrap();
         let frame = std::sync::atomic::AtomicU64::new(0);

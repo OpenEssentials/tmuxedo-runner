@@ -85,6 +85,10 @@ async fn a_task_uses_only_its_granted_key_while_it_runs() {
         return;
     }
     std::env::set_var("TMUXEDO_SSH_CONFIRM_TIMEOUT_MS", "5000");
+    // A Mac (launchd) gives every process the machine user's own agent; the
+    // holder started below would pass it to the task with no grant, which the
+    // test means to see with no agent at all.
+    std::env::remove_var("SSH_AUTH_SOCK");
     let dir = common::tempdir();
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
