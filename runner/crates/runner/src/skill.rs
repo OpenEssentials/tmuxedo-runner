@@ -154,6 +154,12 @@ pub const CAPABILITIES: &[Capability] = &[
         ),
     },
     Capability {
+        id: "feature:chat_labels",
+        skill: Teach::NotForAgents(
+            "a chat's labels are given by whoever starts the chat (the API's `labels`); nothing for the agent in it to do",
+        ),
+    },
+    Capability {
         id: "feature:chat_offer",
         skill: Teach::NotForAgents("re-offering a terminal session as a chat is for the person, not the agent"),
     },

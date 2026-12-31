@@ -86,7 +86,7 @@ struct Chat {
     hello: Value,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Setup {
     api_key: bool,
     /// An OpenAI API key in the shell env (Codex's `api_key` login kind).
@@ -99,6 +99,8 @@ struct Setup {
     /// Web's Auto-approve policy (`chat.autoApprove`), absent = not sent.
     auto: Option<&'static str>,
     tweak: Option<fn(&mut RunOptions)>,
+    /// More variables in the machine's shell env.
+    env: &'static [(&'static str, &'static str)],
 }
 
 impl Chat {
@@ -109,8 +111,25 @@ impl Chat {
         std::fs::create_dir_all(d.join("log")).unwrap();
         std::fs::create_dir_all(d.join("work")).unwrap();
         let holder = start_holder(d);
+        Chat::connect(s, dir, holder, "runner.sock").await
+    }
+
+    /// The runner goes and a new one starts over the same state and holder.
+    async fn restart(self, s: Setup) -> Chat {
+        let Chat { dir, _task, c, h, .. } = self;
+        _task.abort();
+        let _ = _task.await;
+        drop((c, h));
+        let holder = dir.path().join("holder.sock");
+        // The old runner's listener outlives its aborted task: the new one has its own socket.
+        Chat::connect(s, dir, holder, "runner2.sock").await
+    }
+
+    async fn connect(s: Setup, dir: tempfile::TempDir, holder: PathBuf, socket: &str) -> Chat {
+        let d = dir.path();
         let gw = FakeGateway::start().await;
         let mut o = options(d, &gw.url, holder);
+        o.runner_socket = d.join(socket);
         o.home = d.display().to_string();
         o.default_work_dir = d.join("work").display().to_string();
         if let Some(f) = s.tweak {
@@ -141,6 +160,9 @@ impl Chat {
         }
         if s.acp_no_load {
             env["FAKE_ACP_NO_LOAD"] = json!("1");
+        }
+        for (k, v) in s.env {
+            env[*k] = json!(v);
         }
         let mut config = json!({ "t": "config", "shell": { "aliases": {}, "env": env, "rc": "" } });
         if let Some(p) = s.policy {
@@ -1008,6 +1030,92 @@ async fn the_chat_gets_its_env_and_only_it_proof_chat_start_env_cse_runner() {
     assert!(frames.contains("probe ***"), "masked, not dropped: {frames}");
     let m: Value = serde_json::from_str(&meta).unwrap();
     assert_eq!(m["envNames"], json!(["CLAUDE_CODE_OAUTH_TOKEN", "X_PROBE"]));
+}
+
+/// A chat keeps its labels: its agent gets them in `OTEL_RESOURCE_ATTRIBUTES` at the first
+/// start and again when a new runner resumes it, over the machine's own value key by key.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_keeps_its_labels_across_a_restart_proof_launcher_labels_labels_runner() {
+    // proof:launcher-labels/labels-runner
+    std::env::remove_var("OTEL_RESOURCE_ATTRIBUTES");
+    let setup = Setup {
+        api_key: true,
+        env: &[("OTEL_RESOURCE_ATTRIBUTES", "launcher=tmuxedo,team=x")],
+        ..Default::default()
+    };
+    let mut t = Chat::start(setup).await;
+    assert!(t.hello["runner"]["features"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("chat_labels")));
+
+    // Refused before anything is created.
+    for (params, code, name) in [
+        (json!({ "labels": { "team": "y" } }), "label_name_refused", "team"),
+        (json!({ "labels": { "flow": "" } }), "invalid_labels", "flow"),
+        (json!({ "lables": {} }), "unknown_field", "lables"),
+    ] {
+        let r = t.h.raw("chat.start", params).await;
+        assert_eq!(r["error"]["code"], code, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(name), "{r}");
+    }
+    assert!(t.argv_log().is_empty(), "nothing started");
+    assert_eq!(t.h.ok("chat.list", json!({})).await["sessions"], json!([]));
+
+    // What the `n`th agent start had (the env line is written before the argv line).
+    let attrs = |t: &Chat| -> Vec<Value> {
+        std::fs::read_to_string(t.log_dir().join("env.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["OTEL_RESOURCE_ATTRIBUTES"].clone())
+            .collect()
+    };
+    let want = "team=x,flow=a%2Cb%3Dc%20d,launcher=bot";
+    let labels = json!({ "launcher": "bot", "flow": "a,b=c d" });
+
+    let labelled = t.start_chat(json!({ "labels": labels })).await;
+    t.argv_wait(1).await;
+    let plain = t.start_chat(json!({})).await;
+    t.argv_wait(2).await;
+    let with_env = t
+        .start_chat(json!({ "labels": labels, "env": { "X_PROBE": PROBE } }))
+        .await;
+    t.argv_wait(3).await;
+    assert_eq!(attrs(&t), [json!(want), json!("launcher=tmuxedo,team=x"), json!(want)]);
+
+    // Each agent says something, then exits: the next message has to start it again.
+    for sid in [&labelled, &plain, &with_env] {
+        t.send(sid, "hello").await;
+        t.wait_type(sid, "turn.done", 1).await;
+        t.send(sid, "exit").await;
+        let until = Instant::now() + common::patience(S);
+        loop {
+            let g = t.h.ok("chat.get", json!({ "session_id": sid })).await;
+            if g["session"]["status"] == "parked" {
+                break;
+            }
+            assert!(Instant::now() < until, "never parked: {g}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let mut t = t.restart(setup).await;
+    t.attach(&labelled, 1).await;
+    t.send(&labelled, "hello").await;
+    t.argv_wait(4).await;
+    assert_eq!(attrs(&t)[3], want);
+    assert!(t.argv_log()[3].contains(&"--resume".to_string()));
+    t.attach(&plain, 1).await;
+    t.send(&plain, "hello").await;
+    t.argv_wait(5).await;
+    assert_eq!(attrs(&t)[4], "launcher=tmuxedo,team=x");
+    // Its env is gone with the old runner, labels or not.
+    let r =
+        t.h.raw("chat.send", json!({ "session_id": with_env, "text": "hello" }))
+            .await;
+    assert_eq!(r["error"]["code"], "chat_env_lost", "{r}");
+    assert_eq!(t.argv_log().len(), 5);
 }
 
 /// Every file under `dir`.

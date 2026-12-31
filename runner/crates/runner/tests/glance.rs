@@ -62,6 +62,7 @@ async fn glances_follow_changes_at_most_hz() {
             "chat",
             "chat_env",
             "chat_model",
+            "chat_labels",
             "chat_offer",
             "files",
             "needs",

@@ -24,6 +24,7 @@ mod manifest_events;
 mod manifest_live;
 mod manifest_telemetry;
 pub use manifest_telemetry::TelemetryLaunch;
+pub use manifest_telemetry::{merge_resource_attrs, RESOURCE_ATTRS_ENV};
 mod manifest_usage;
 mod manifest_widget;
 pub mod sign;

@@ -57,6 +57,26 @@ fn attr_value(v: &str) -> String {
         .collect()
 }
 
+/// The env name of OTLP resource attributes.
+pub const RESOURCE_ATTRS_ENV: &str = "OTEL_RESOURCE_ATTRIBUTES";
+
+/// `existing` (an [`RESOURCE_ATTRS_ENV`] value) with `set` in it: a key in
+/// `set` replaces the existing one, every other entry stays as written.
+pub fn merge_resource_attrs<'a>(existing: &str, set: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let set: Vec<(&str, &str)> = set.collect();
+    let keeps = |e: &&str| {
+        let key = e.split_once('=').map_or(*e, |(k, _)| k).trim();
+        !e.trim().is_empty() && !set.iter().any(|(k, _)| *k == key)
+    };
+    existing
+        .split(',')
+        .filter(keeps)
+        .map(str::to_owned)
+        .chain(set.iter().map(|(k, v)| format!("{k}={}", attr_value(v))))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 impl TelemetrySection {
     /// The agent env for `t`: `env`, then each asked-for signal's, then each
     /// true option's, with the placeholders filled in. A value left empty (no
@@ -173,6 +193,16 @@ DEMO_LOG_PROMPTS = "1"
         assert_eq!(t.env["OTEL_EXPORTER_OTLP_ENDPOINT"], "{relay.endpoint}");
         assert_eq!(t.signals["logs"]["OTEL_LOGS_EXPORTER"], "otlp");
         assert_eq!(t.options["logPrompts"]["DEMO_LOG_PROMPTS"], "1");
+    }
+
+    #[test]
+    fn merged_resource_attrs_win_by_key_and_keep_the_rest() {
+        let merged = merge_resource_attrs(
+            "launcher=tmuxedo,team=a%2Cb,,flow",
+            [("flow", "a b,c=d"), ("launcher", "x")].into_iter(),
+        );
+        assert_eq!(merged, "team=a%2Cb,flow=a%20b%2Cc%3Dd,launcher=x");
+        assert_eq!(merge_resource_attrs("", [("flow", "f")].into_iter()), "flow=f");
     }
 
     #[test]

@@ -1084,6 +1084,26 @@
        "params": {
         "type": "object",
         "properties": {
+         "labels": {
+          "type": [
+           "object",
+           "null"
+          ],
+          "propertyNames": {
+           "enum": [
+            "host.name",
+            "launcher",
+            "cortex.task",
+            "cortex.account",
+            "flow"
+           ]
+          },
+          "additionalProperties": {
+           "type": "string",
+           "minLength": 1,
+           "maxLength": 256
+          }
+         },
          "agent": {
           "type": "string"
          },

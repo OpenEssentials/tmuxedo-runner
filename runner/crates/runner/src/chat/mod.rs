@@ -34,7 +34,7 @@ use crate::api::{err, respond, ApiErr, ApiResult, ReplyTo};
 use crate::daemon::Daemon;
 use crate::local::LocalReq;
 use crate::plugin::manifest::{ChatSection, AUTO_APPROVE};
-use crate::plugin::AgentPlugin;
+use crate::plugin::{merge_resource_attrs, AgentPlugin, RESOURCE_ATTRS_ENV};
 use crate::util::iso_now;
 use log::EventLog;
 use mask::Masker;
@@ -93,6 +93,30 @@ const CHAT_ENV_RESERVED: &[&str] = &[
     "AIMUX_CHAT_ID",
     "AIMUX_SOCKET_PATH",
 ];
+
+/// The params `chat.start` reads. Any other is refused `unknown_field` with its name, so a
+/// caller built for a newer runner fails loudly instead of getting the old behaviour.
+const CHAT_START_FIELDS: &[&str] = &[
+    "agent",
+    "cwd",
+    "mode",
+    "model",
+    "mcp",
+    "text",
+    "title",
+    "client_msg_id",
+    "by",
+    "fresh_stepup",
+    "env",
+    "labels",
+];
+
+/// Take [`RESOURCE_ATTRS_ENV`] out of a settings document's `env`: a CLI applies that block
+/// over its own environment, which would hide the chat's labels set there.
+fn take_settings_resource_attrs(doc: &mut Value) -> Option<String> {
+    let v = doc.get_mut("env")?.as_object_mut()?.remove(RESOURCE_ATTRS_ENV)?;
+    v.as_str().map(str::to_owned)
+}
 
 /// Set a chat's caller-given env on top of `env` (it wins over the machine's settings).
 fn overlay_own_env(env: &mut BTreeMap<String, String>, own: &tmuxedo_protocol::chat::ChatEnv) {
@@ -179,6 +203,10 @@ pub struct Meta {
     /// A chat with names here and no values (the runner restarted) does not start again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_names: Vec<String>,
+    /// Its labels (`chat.start` `labels`, plan launcher-labels): not secret, so kept here and
+    /// given to the agent in [`RESOURCE_ATTRS_ENV`] at every start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<tmuxedo_protocol::chat::ChatLabels>,
 }
 
 pub(crate) struct OpenNeed {
@@ -829,7 +857,7 @@ impl Daemon {
 
     /// Start (or resume) the session's structured child in the holder.
     async fn chat_spawn(&mut self, sid: &str) -> Result<(), ApiErr> {
-        let (plugin_id, resume, vendor, cwd, mode, model, mcp, transcript) = {
+        let (plugin_id, resume, vendor, cwd, mode, model, mcp, transcript, labels) = {
             let s = self
                 .chats
                 .sessions
@@ -851,6 +879,7 @@ impl Daemon {
                 m.model.clone(),
                 m.mcp.clone(),
                 m.transcript.clone(),
+                m.labels.clone(),
             )
         };
         let plugin = self.chat_plugin(&plugin_id)?;
@@ -943,9 +972,23 @@ impl Daemon {
                 env.insert(k.clone(), v.clone());
             }
         }
+        // Resource attributes go in the process env, never the (shared) settings file.
+        if let Some(v) = doc.as_mut().and_then(take_settings_resource_attrs) {
+            env.insert(RESOURCE_ATTRS_ENV.into(), v);
+        }
         // The caller's env wins over the add-ons' plain variables.
         if let Some(o) = &own {
             overlay_own_env(&mut env, o);
+        }
+        // The chat's labels win by key over whatever the child would otherwise get there
+        // (its env, else what it inherits from the service).
+        if let Some(l) = &labels {
+            let had = env
+                .get(RESOURCE_ATTRS_ENV)
+                .cloned()
+                .or_else(|| std::env::var(RESOURCE_ATTRS_ENV).ok())
+                .unwrap_or_default();
+            env.insert(RESOURCE_ATTRS_ENV.into(), merge_resource_attrs(&had, l.iter()));
         }
         let settings = match &doc {
             Some(v) => self.chat_settings(plugin.as_ref(), auto, &scope, v)?,
@@ -2438,6 +2481,13 @@ impl Daemon {
     /// chat.start, with the agent run under an isolation mode (an agent task's; never
     /// from the API's own params). The mode was checked by the caller.
     pub(crate) async fn chat_start_isolated(&mut self, p: &Value, isolation: &str) -> ApiResult {
+        if let Some(k) = p
+            .as_object()
+            .and_then(|o| o.keys().find(|k| !CHAT_START_FIELDS.contains(&k.as_str())))
+        {
+            return Err(err("unknown_field", format!("chat.start does not know the field {k}")));
+        }
+        let labels = tmuxedo_protocol::chat::parse_chat_labels(p.get("labels")).map_err(|r| err(r.code, r.message))?;
         // A chat's own env (plan chat-start-env): checked by the protocol's rules (the local
         // `tmuxedo api` reaches here without web), set on this chat's agent process only, and
         // refused when this machine's holder cannot keep it (the hello then has no `chat_env`).
@@ -2560,6 +2610,7 @@ impl Daemon {
                 .as_ref()
                 .map(|o| o.names().into_iter().map(str::to_owned).collect())
                 .unwrap_or_default(),
+            labels,
             ..Meta::default()
         };
         let log = EventLog::open(&dir);
@@ -4050,5 +4101,18 @@ mod take_lines_tests {
         assert_eq!(lines[0].len(), 5 * 1024 * 1024 + 1);
         assert_eq!(lines[1], b"{\"after\":1}\n");
         assert!(rest.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn resource_attributes_leave_the_shared_settings_file() {
+        let mut doc = json!({ "env": { "OTEL_RESOURCE_ATTRIBUTES": "team=x", "A": "1" } });
+        assert_eq!(take_settings_resource_attrs(&mut doc).as_deref(), Some("team=x"));
+        assert_eq!(doc, json!({ "env": { "A": "1" } }));
+        assert_eq!(take_settings_resource_attrs(&mut json!({ "hooks": {} })), None);
     }
 }

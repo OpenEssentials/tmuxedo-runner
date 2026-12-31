@@ -634,6 +634,8 @@ pub const RUNNER_FEATURES: &[&str] = &[
     tmuxedo_protocol::chat::FEATURE_CHAT_ENV,
     // A chat's model (`chat.start` / `chat.model` `model`) and `chat.models`: what each agent here can run on.
     tmuxedo_protocol::chat::FEATURE_CHAT_MODEL,
+    // A chat's labels (`chat.start` `labels`, plan launcher-labels): kept and given to its agent.
+    tmuxedo_protocol::chat::FEATURE_CHAT_LABELS,
     tmuxedo_protocol::frames::FEATURE_CHAT_OFFER,
     // Files (Phase 15): dropped from the hello when files are off on this machine.
     tmuxedo_protocol::files::FEATURE_FILES,

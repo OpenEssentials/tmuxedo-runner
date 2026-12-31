@@ -225,7 +225,7 @@ pub fn parse_chat_env(v: Option<&Value>) -> Result<Option<ChatEnv>, ChatEnvRefus
 // the chat's record.
 
 /// The hello feature of a runner that keeps a `chat.start` `labels` on the chat and gives
-/// them to the agent on every start. Not in `RUNNER_FEATURES` until labels work end to end.
+/// them to the agent on every start.
 pub const FEATURE_CHAT_LABELS: &str = "chat_labels";
 /// The only keys a chat's `labels` may carry.
 pub const CHAT_LABEL_KEYS: &[&str] = &["host.name", "launcher", "cortex.task", "cortex.account", "flow"];
