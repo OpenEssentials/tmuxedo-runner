@@ -13,6 +13,36 @@
  */
 import { CHAT_SESSION_ID, DataKind, decodeData, encodeData, FLAG_EPHEMERAL } from './frames.js';
 
+// ── a chat's labels (`chat.start` `labels`, plan launcher-labels) ──
+// Not secret: kept in the chat's record. The same rules as runner/crates/protocol/src/chat.rs
+// `parse_chat_labels`.
+/** The only keys a chat's `labels` may carry. */
+export const CHAT_LABEL_KEYS: readonly string[] = ['host.name', 'launcher', 'cortex.task', 'cortex.account', 'flow'];
+/** A label value is 1 to this many UTF-8 bytes. */
+export const CHAT_LABEL_MAX_VALUE_BYTES = 256;
+
+/**
+ * Why a `chat.start` `labels` is refused, or null when it is fine (absent, null and `{}` are
+ * fine: no labels). `label_name_refused`: a key not on the list; `invalid_labels`: anything else.
+ * The message names the key, never the value.
+ */
+export function chatLabelsRefusal(labels: unknown): { code: 'invalid_labels' | 'label_name_refused'; message: string; name?: string } | null {
+  if (labels === undefined || labels === null) return null;
+  if (typeof labels !== 'object' || Array.isArray(labels)) return { code: 'invalid_labels', message: 'labels must be an object of string to string.' };
+  for (const [name, value] of Object.entries(labels as Record<string, unknown>)) {
+    if (!CHAT_LABEL_KEYS.includes(name)) {
+      const shown = name.slice(0, 64);
+      return { code: 'label_name_refused', message: `labels may not set ${JSON.stringify(shown)}; allowed: ${CHAT_LABEL_KEYS.join(', ')}.`, name: shown };
+    }
+    if (typeof value !== 'string') return { code: 'invalid_labels', message: `label ${name} must be a string.`, name };
+    const n = new TextEncoder().encode(value).length;
+    if (n === 0) return { code: 'invalid_labels', message: `label ${name} may not be empty.`, name };
+    if (n > CHAT_LABEL_MAX_VALUE_BYTES) return { code: 'invalid_labels', message: `label ${name} is over ${CHAT_LABEL_MAX_VALUE_BYTES} bytes.`, name };
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return { code: 'invalid_labels', message: `label ${name} may not contain a control character.`, name };
+  }
+  return null;
+}
+
 // ── a chat's own environment (`chat.start` `env`, plan chat-start-env) ──
 /** Limits on `chat.start` `env`: variables, a value's and the whole env's UTF-8 bytes. */
 export const CHAT_ENV_MAX_VARS = 16;

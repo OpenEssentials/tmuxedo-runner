@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
   CHAT_EVENT_TYPES, CHAT_MAX_SEND_BYTES, CHAT_MAX_TOOL_ATTACHMENTS, CHAT_MAX_TOOL_NAME, CHAT_MAX_TOOL_OUTPUT, CHAT_MAX_TOOL_SUBJECT,
-  decodeChatFrame, encodeChatFrame, parseChatEvent, TOOL_STATUSES, TOOL_VARIANTS,
+  CHAT_LABEL_KEYS, chatLabelsRefusal, decodeChatFrame, encodeChatFrame, parseChatEvent, TOOL_STATUSES, TOOL_VARIANTS,
 } from '../src/chat.js';
 import { DataKind, decodeData, encodeData, parseClientFrame, parseRunnerFrame } from '../src/frames.js';
 
@@ -117,5 +117,18 @@ describe('chat control frames', () => {
     // An odd code is dropped, the frame kept.
     const p = parseRunnerFrame(JSON.stringify({ t: 'chat_attached', req: 1, sessionId: 'c-abcdefgh', ok: false, code: 'NOT A CODE' }));
     expect(p.ok && p.frame).toEqual({ t: 'chat_attached', req: 1, sessionId: 'c-abcdefgh', ok: false, lastSeq: 0 });
+  });
+});
+
+describe('chat labels', () => {
+  it('accepts and refuses the same cases as the runner proof:launcher-labels/labels-proto', () => {
+    for (const k of CHAT_LABEL_KEYS) expect(chatLabelsRefusal({ [k]: 'x' })).toBeNull();
+    for (const none of [undefined, null, {}]) expect(chatLabelsRefusal(none)).toBeNull();
+    expect(chatLabelsRefusal({ nope: 'x' })).toMatchObject({ code: 'label_name_refused', name: 'nope' });
+    for (const bad of [{ flow: '' }, { flow: 1 }, { flow: null }, { flow: 'a\nb' }, { flow: 'a\u007f' }, { flow: 'x'.repeat(257) }, { flow: 'é'.repeat(129) }, [], 's']) {
+      expect(chatLabelsRefusal(bad)?.code, JSON.stringify(bad)).toBe('invalid_labels');
+    }
+    expect(chatLabelsRefusal({ flow: 'x'.repeat(256) })).toBeNull();
+    expect(chatLabelsRefusal({ flow: 'secret\n' })?.message).not.toContain('secret');
   });
 });

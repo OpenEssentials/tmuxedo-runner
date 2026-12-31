@@ -54,6 +54,12 @@ export const CHAT_FEATURE = 'chat';
  */
 export const CHAT_ENV_FEATURE = 'chat_env';
 /**
+ * The hello feature of a runner that keeps a `chat.start` `labels` on the chat and gives it to
+ * the agent on every start (plan launcher-labels). A start with `labels` on a runner without it
+ * is refused (`feature_missing`), never started without them.
+ */
+export const CHAT_LABELS_FEATURE = 'chat_labels';
+/**
  * The hello feature of a runner whose `chat.start` / `chat.model` take a `model`, and that
  * answers `chat.models` (per chat agent: whether it takes a model, its plugin's aliases, and
  * the models its chats on that machine ran on).

@@ -220,6 +220,115 @@ pub fn parse_chat_env(v: Option<&Value>) -> Result<Option<ChatEnv>, ChatEnvRefus
     }
     Ok(Some(ChatEnv(out)))
 }
+// ── a chat's labels (`chat.start` `labels`, plan launcher-labels) ──
+// The same rules as packages/protocol/src/chat.ts `chatLabelsRefusal`. Not secret: kept in
+// the chat's record.
+
+/// The hello feature of a runner that keeps a `chat.start` `labels` on the chat and gives
+/// them to the agent on every start. Not in `RUNNER_FEATURES` until labels work end to end.
+pub const FEATURE_CHAT_LABELS: &str = "chat_labels";
+/// The only keys a chat's `labels` may carry.
+pub const CHAT_LABEL_KEYS: &[&str] = &["host.name", "launcher", "cortex.task", "cortex.account", "flow"];
+/// A label value is 1 to this many UTF-8 bytes.
+pub const CHAT_LABEL_MAX_VALUE_BYTES: usize = 256;
+
+/// A chat's labels, checked: key to value, ordered by key.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ChatLabels(BTreeMap<String, String>);
+
+impl ChatLabels {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Why a `chat.start` `labels` is refused: `label_name_refused` (a key not on the list) or
+/// `invalid_labels` (anything else). It names the key, never the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLabelsRefusal {
+    pub code: &'static str,
+    pub message: String,
+    pub name: Option<String>,
+}
+
+fn labels_refused(code: &'static str, message: String, name: Option<&str>) -> ChatLabelsRefusal {
+    ChatLabelsRefusal {
+        code,
+        message,
+        name: name.map(str::to_owned),
+    }
+}
+
+/// `chat.start` `labels`, checked. Absent, `null` or `{}` is no labels (`None`).
+pub fn parse_chat_labels(v: Option<&Value>) -> Result<Option<ChatLabels>, ChatLabelsRefusal> {
+    let obj = match v {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(o)) => o,
+        Some(_) => {
+            return Err(labels_refused(
+                "invalid_labels",
+                "labels must be an object of string to string.".into(),
+                None,
+            ))
+        }
+    };
+    let mut out = BTreeMap::new();
+    for (name, value) in obj {
+        if !CHAT_LABEL_KEYS.contains(&name.as_str()) {
+            let shown: String = name.chars().take(64).collect();
+            let m = format!(
+                "labels may not set {}; allowed: {}.",
+                Value::String(shown.clone()),
+                CHAT_LABEL_KEYS.join(", ")
+            );
+            return Err(labels_refused("label_name_refused", m, Some(&shown)));
+        }
+        let Some(value) = value.as_str() else {
+            return Err(labels_refused(
+                "invalid_labels",
+                format!("label {name} must be a string."),
+                Some(name),
+            ));
+        };
+        if value.is_empty() {
+            return Err(labels_refused(
+                "invalid_labels",
+                format!("label {name} may not be empty."),
+                Some(name),
+            ));
+        }
+        if value.len() > CHAT_LABEL_MAX_VALUE_BYTES {
+            return Err(labels_refused(
+                "invalid_labels",
+                format!("label {name} is over {CHAT_LABEL_MAX_VALUE_BYTES} bytes."),
+                Some(name),
+            ));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(labels_refused(
+                "invalid_labels",
+                format!("label {name} may not contain a control character."),
+                Some(name),
+            ));
+        }
+        out.insert(name.clone(), value.to_owned());
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ChatLabels(out)))
+}
+
 /// Tool output kept in an event: its head for reads, searches and fetches,
 /// its tail for everything else (`tool.done` `outputKept` says which).
 pub const MAX_TOOL_OUTPUT: usize = 16 * 1024;
@@ -802,6 +911,40 @@ mod tests {
     use super::*;
 
     // proof:chat-start-env/cse-proto
+    #[test]
+    fn labels_proof_launcher_labels_labels_proto_same_cases_as_web() {
+        use serde_json::json;
+        for k in CHAT_LABEL_KEYS {
+            let v = json!({ *k: "x" });
+            assert_eq!(parse_chat_labels(Some(&v)).unwrap().unwrap().get(k), Some("x"), "{k}");
+        }
+        for none in [None, Some(json!(null)), Some(json!({}))] {
+            assert_eq!(parse_chat_labels(none.as_ref()), Ok(None));
+        }
+        let code = |v: Value| parse_chat_labels(Some(&v)).unwrap_err();
+        let e = code(json!({"nope": "x"}));
+        assert_eq!((e.code, e.name.as_deref()), ("label_name_refused", Some("nope")));
+        for bad in [
+            json!({"flow": ""}),
+            json!({"flow": 1}),
+            json!({"flow": null}),
+            json!({"flow": "a\nb"}),
+            json!({"flow": "a\u{7f}"}),
+            json!({"flow": "x".repeat(257)}),
+            json!([]),
+            json!("s"),
+        ] {
+            assert_eq!(code(bad).code, "invalid_labels");
+        }
+        assert!(parse_chat_labels(Some(&json!({"flow": "x".repeat(256)}))).is_ok());
+        let e = code(json!({"flow": "secret\n"}));
+        assert!(!e.message.contains("secret"));
+        let l = parse_chat_labels(Some(&json!({"launcher": "b", "flow": "a"})))
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::to_string(&l).unwrap(), r#"{"flow":"a","launcher":"b"}"#);
+    }
+
     #[test]
     fn chat_env_proof_cse_proto_same_rules_as_web_and_never_shows_a_value() {
         use serde_json::json;
